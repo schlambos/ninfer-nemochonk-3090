@@ -91,6 +91,18 @@ struct ExpertCpuOptions {
     bool balance = false;      // instead, the split whose copies and products end soonest
     std::uint32_t threads = 0; // the CPU pool, the service thread included; 0: pool_cpu_count()
     std::uint32_t first_core = 0; // the pool's first physical core (another pool holds those before)
+    // A narrow call's miss the CPU computed this many times copies into residency instead of
+    // computing again (2: the third computation copies), and the copies a call makes go to its
+    // hottest misses first (the tier's counts among equal pairs), so an expert the split keeps
+    // leaving to the CPU still becomes a resident: copied once, it takes a cache or lent slot
+    // like any other narrow miss the GPU copies. The counts halve every 128 decode passes and
+    // clear at a prompt's first wide call. 0: never.
+    std::uint32_t promote_misses = 0;
+    // Behind a call whose CPU share ran, a round's copies issue one expert at a time: they read
+    // the host memory the next call's products are about to, and a full round queued ahead of
+    // its misses and products slows both. Behind a call without products a round keeps its
+    // whole byte budget.
+    bool pace_rounds = false;
 };
 
 struct ExpertDeliveryOptions {
@@ -157,6 +169,9 @@ struct ExpertDeliveryStats {
     std::uint64_t pairs = 0, pair_hits = 0, admissions = 0;
     // Missing experts and their pairs the CPU computed.
     std::uint64_t cpu_experts = 0, cpu_pairs = 0;
+    // Missing experts kept off the CPU by repeated-computation promotion
+    // (ExpertCpuOptions::promote_misses), copied into residency instead.
+    std::uint64_t cpu_promotions = 0;
     // Misses found already present in a layer bank (a prefetched layer, a repeated wide call).
     std::uint64_t bank_reuses = 0, prefetched_layers = 0;
     // Misses that entered a slot of a lent bank, and experts that left one (for another miss, or
@@ -179,6 +194,7 @@ struct ExpertDeliveryStats {
     now.admissions -= start.admissions;
     now.cpu_experts -= start.cpu_experts;
     now.cpu_pairs -= start.cpu_pairs;
+    now.cpu_promotions -= start.cpu_promotions;
     now.bank_reuses -= start.bank_reuses;
     now.prefetched_layers -= start.prefetched_layers;
     now.lent_admissions -= start.lent_admissions;
@@ -202,6 +218,7 @@ struct ExpertDeliveryStats {
     a.admissions += b.admissions;
     a.cpu_experts += b.cpu_experts;
     a.cpu_pairs += b.cpu_pairs;
+    a.cpu_promotions += b.cpu_promotions;
     a.bank_reuses += b.bank_reuses;
     a.prefetched_layers += b.prefetched_layers;
     a.lent_admissions += b.lent_admissions;

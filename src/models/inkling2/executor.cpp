@@ -1872,6 +1872,16 @@ struct Executor::Impl {
             transport.cpu.share         = 1.0 - double(dma_share);
             transport.cpu.balance       = !options.expert_dma_share;
             transport.cpu.threads       = options.expert_cpu_threads;
+            // Beside an automatic elastic cache with host experts, one sequence and the
+            // measured split - the configuration measured on the 8 GiB laptop - a miss the
+            // CPU computed twice copies into residency on its third computation, the copies
+            // go to the hottest misses first, and rounds pace themselves behind CPU
+            // products. Every other configuration keeps the stock split, order and rounds.
+            if (transport.cpu.balance && growing && !options.expert_cache_bytes &&
+                model.expert_residency() == ExpertResidency::Host && options.sequences == 1) {
+                transport.cpu.promote_misses = 2;
+                transport.cpu.pace_rounds    = true;
+            }
         }
         for (const auto& source : sources) { delivered_experts += source.experts.size(); }
         transport.residents = expert_residents(model.storage_stats().device_bytes(0));

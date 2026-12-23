@@ -80,6 +80,10 @@ constexpr std::uint64_t kAheadBytes = 32ULL << 20;
 // decode cache the surrounding generation built - survive it. Larger wide calls keep the stock
 // two-bank order, prompt learning and prefetch.
 constexpr std::uint32_t kSmallWidePairs = 512;
+// Decode passes between halvings of the CPU-miss promotion counts
+// (ExpertCpuOptions::promote_misses): an expert the CPU stopped computing must earn its
+// promotion again from half its count, not from a stale one.
+constexpr std::uint32_t kCpuMissDecayPasses = 128;
 
 // needed[e] of a call: its pairs routed to expert e, and whether the table entry the split read
 // lies in the persistent cache.
@@ -315,6 +319,9 @@ struct ExpertDelivery::Impl {
         // the bank whose layout they address (-1: none).
         std::vector<std::int32_t> lent_of;
         std::vector<std::int8_t> bank_of;
+        // Narrow calls the CPU computed each expert in since it last landed in a slot
+        // (ExpertCpuOptions::promote_misses); empty where no promotion runs.
+        std::vector<std::uint8_t> cpu_misses;
     };
     struct Bank {
         std::int64_t layer = -1;
@@ -496,6 +503,10 @@ struct ExpertDelivery::Impl {
     bool call_wide              = false;
     bool call_cpu_operands      = false;
     bool call_small_wide        = false;
+    // Whether the served call computed CPU products (a paced round stays behind it), and
+    // the decode passes since the promotion counts last halved.
+    bool call_cpu_active        = false;
+    std::uint32_t cpu_passes    = 0;
     std::vector<unsigned char> call_routed, call_cpu;
     std::vector<std::uint32_t> call_count;
     std::vector<Piece> pieces;
@@ -577,7 +588,8 @@ struct ExpertDelivery::Impl {
         tail = largest_tail;
         bank_size.assign(largest.size(), 0);
         if (options.cpu.products != nullptr &&
-            (options.cpu.product_bytes == 0 || !(options.cpu.share >= 0 && options.cpu.share <= 1))) {
+            (options.cpu.product_bytes == 0 || !(options.cpu.share >= 0 && options.cpu.share <= 1) ||
+             options.cpu.promote_misses > 255)) {
             throw std::invalid_argument("expert delivery: a CPU share needs its products and a share in [0, 1]");
         }
         // The largest expert's bytes, and its file reads' direct covers.
@@ -627,6 +639,9 @@ struct ExpertDelivery::Impl {
             layer.slot_of.assign(count, -1);
             layer.lent_of.assign(count, -1);
             layer.bank_of.assign(count, -1);
+            if (options.cpu.promote_misses != 0 && layer.cpu) {
+                layer.cpu_misses.assign(count, 0);
+            }
             const auto bytes = count * spec.aliases.size() * sizeof(void*);
             layer.mirror = std::make_unique<PinnedHostBuffer>(bytes);
             std::memset(layer.mirror->data(), 0, bytes);
@@ -1131,6 +1146,7 @@ struct ExpertDelivery::Impl {
     void point_slot(std::size_t li, std::int32_t e, std::int32_t slot) {
         leave(li, e);
         point(li, e, [&](std::size_t b) { return slot_blob(slot, b); });
+        if (!layers[li].cpu_misses.empty()) { layers[li].cpu_misses[std::size_t(e)] = 0; }
     }
     void point_bank(std::size_t li, std::int32_t e, int bank) {
         leave(li, e);
@@ -1150,6 +1166,7 @@ struct ExpertDelivery::Impl {
         std::byte* base = lent_base(l);
         point(li, e, [&](std::size_t b) { return base + slot_offset[b]; });
         layers[li].lent_of[std::size_t(e)] = l;
+        if (!layers[li].cpu_misses.empty()) { layers[li].cpu_misses[std::size_t(e)] = 0; }
         auto& slot = lent_slots[std::size_t(l)];
         slot.layer = std::int32_t(li);
         slot.expert = e;
@@ -1600,6 +1617,9 @@ struct ExpertDelivery::Impl {
         const std::uint64_t round_base = 2 * half_bytes;
         const std::uint64_t room = direct ? round_window : (staging ? round_staging->size() : 0);
         std::uint64_t round_bytes = 0;
+        // A paced round behind a call whose CPU share ran issues one expert: its copies read
+        // the host memory the next call's products are about to (ExpertCpuOptions::pace_rounds).
+        const std::uint64_t budget = options.cpu.pace_rounds && call_cpu_active ? 0 : kRoundBytes;
         for (; issued < queued.size(); ++issued) {
             const auto& d = queued[issued];
             const auto& expert = layers[d.layer].source.experts[std::size_t(d.expert)];
@@ -1616,7 +1636,7 @@ struct ExpertDelivery::Impl {
                     file_bytes += direct_cover(extent.offset, extent.bytes);
                 }
             }
-            if (issued != 0 && round_bytes + bytes > kRoundBytes) { break; }
+            if (issued != 0 && round_bytes + bytes > budget) { break; }
             if (file_bytes != 0 && staged != 0 &&
                 (staged + file_bytes > room || staged + file_bytes > kRoundFileBytes)) {
                 break;
@@ -1746,8 +1766,13 @@ struct ExpertDelivery::Impl {
 
     // The CPU's share of a call's misses that neither a slot nor the layer's bank holds:
     // the experts with the fewest pairs (a copy serves all of an expert's pairs at once, the CPU's
-    // work grows with each). Marks them in call_cpu.
-    std::vector<std::int32_t> cpu_share(std::size_t li, const std::uint32_t* needed, int held) {
+    // work grows with each). Marks them in call_cpu. With promotion (a narrow call), the copies go
+    // to the hottest misses first (the tier's counts among equal pairs), and a miss the CPU already
+    // computed promote_misses times copies whatever the split says: left to the split alone it
+    // would compute on the CPU every token and never enter a slot or a lent bank, which only
+    // copies fill.
+    std::vector<std::int32_t> cpu_share(std::size_t li, const std::uint32_t* needed, int held,
+                                        bool promoting, ExpertDeliveryStats& delta) {
         const auto& layer = layers[li];
         ExpertOrder order;
         for (int e = 0; e < int(layer.source.experts.size()); ++e) {
@@ -1758,14 +1783,28 @@ struct ExpertDelivery::Impl {
             order.emplace_back(int(needed[e] & kCountMask), e);
         }
         rank_expert_misses(order);
+        std::size_t gpu_least = 0;
+        if (promoting && !layer.cpu_misses.empty()) {
+            std::sort(order.begin(), order.end(), [&](const auto& a, const auto& b) {
+                if (a.first != b.first) { return a.first > b.first; }
+                const float ca = tier->count(li, a.second), cb = tier->count(li, b.second);
+                return ca != cb ? ca > cb : a.second < b.second;
+            });
+            const auto rest = std::stable_partition(order.begin(), order.end(), [&](const auto& p) {
+                const auto e = std::size_t(p.second);
+                return layer.cpu_misses[e] >= options.cpu.promote_misses && layer.lent_of[e] < 0;
+            });
+            gpu_least = std::size_t(rest - order.begin());
+            delta.cpu_promotions += gpu_least;
+        }
         std::size_t count = 0;
         if (options.cpu.balance) {
             std::vector<int> pairs;
             pairs.reserve(order.size());
             for (const auto& [n, e] : order) { pairs.push_back(n); }
-            count = split.cpu_count(pairs, megabytes(li));
+            count = split.cpu_count(pairs, megabytes(li), gpu_least);
         } else {
-            count = std::min(order.size(),
+            count = std::min(order.size() - gpu_least,
                              std::size_t(std::lround(double(order.size()) * options.cpu.share)));
         }
         std::vector<std::int32_t> out;
@@ -1942,6 +1981,19 @@ struct ExpertDelivery::Impl {
             const auto l = layer.lent_of[std::size_t(e)];
             if (call_routed[std::size_t(e)] && l >= 0) { lent_slots[std::size_t(l)].used = stamp; }
         }
+        // A call that came with the CPU's operands (a decode or verification call on the products
+        // the CPU reproduces) leaves the CPU its share of the misses however many experts it routes.
+        const bool cpu_operands = layer.cpu && (request.flags & kCpuCall);
+        const bool small_wide   = wide && !cpu_operands && request.width <= kSmallWidePairs;
+        // A prompt's first wide call clears the promotion counts: what the last reply kept
+        // computing on the CPU is no evidence about this one. A small wide call inside a reply
+        // (a thinking-control feed) is not a prompt and clears nothing.
+        if (options.cpu.promote_misses != 0 && wide && !small_wide && !previous_wide) {
+            cpu_passes = 0;
+            for (auto& l : layers) {
+                std::fill(l.cpu_misses.begin(), l.cpu_misses.end(), std::uint8_t{0});
+            }
+        }
         // Only wide calls in a row to two layers set a successor: the narrow calls between prompts
         // and a prompt span's repeated calls to one layer leave the order of its passes.
         if (wide && previous_wide && previous_layer >= 0 && previous_layer != std::int64_t(li)) {
@@ -1959,10 +2011,6 @@ struct ExpertDelivery::Impl {
                 if (!bank_lent[b]) { lend_bank(int(b)); }
             }
         }
-        // A call that came with the CPU's operands (a decode or verification call on the products
-        // the CPU reproduces) leaves the CPU its share of the misses however many experts it routes.
-        const bool cpu_operands = layer.cpu && (request.flags & kCpuCall);
-        const bool small_wide   = wide && !cpu_operands && request.width <= kSmallWidePairs;
         const int held = bank_holding(li);
         int k = held;
         if (wide && per_bank) {
@@ -1985,13 +2033,28 @@ struct ExpertDelivery::Impl {
         }
         const bool lent = !wide && any_lent();
         std::vector<std::int32_t> lent_taken;
-        const auto cpu = cpu_operands ? cpu_share(li, needed, held) : std::vector<std::int32_t>{};
+        const bool promoting = options.cpu.promote_misses != 0 && cpu_operands && !wide;
+        if (promoting && new_pass && ++cpu_passes >= kCpuMissDecayPasses) {
+            cpu_passes = 0;
+            for (auto& l : layers) {
+                for (auto& c : l.cpu_misses) { c >>= 1; }
+            }
+        }
+        const auto cpu = cpu_operands ? cpu_share(li, needed, held, promoting, delta)
+                                      : std::vector<std::int32_t>{};
+        call_cpu_active = !cpu.empty();
         if (!cpu.empty()) { cpu_until = started + std::chrono::milliseconds(500); }
         std::vector<std::int32_t> to_bank;
         for (int e = 0; e < experts; ++e) {
             if (!(needed[e] & kMiss)) { continue; }
             ++delta.misses;
-            if (call_cpu[std::size_t(e)]) { continue; }
+            if (call_cpu[std::size_t(e)]) {
+                if (promoting && !layer.cpu_misses.empty()) {
+                    auto& misses = layer.cpu_misses[std::size_t(e)];
+                    if (misses < std::uint8_t{255}) { ++misses; }
+                }
+                continue;
+            }
             const auto s = layer.slot_of[std::size_t(e)];
             if (s >= 0 && !slots[std::size_t(s)].pending) {
                 // Promoted or landed after the split read its entry.
@@ -2594,6 +2657,10 @@ void ExpertDelivery::invalidate() {
     p.set_free();
     p.previous_layer = -1;
     p.previous_wide  = false;
+    p.cpu_passes     = 0;
+    for (auto& layer : p.layers) {
+        std::fill(layer.cpu_misses.begin(), layer.cpu_misses.end(), std::uint8_t{0});
+    }
     p.last_narrow = -1;
     p.all_resident   = false;
     if (p.host_flag) {

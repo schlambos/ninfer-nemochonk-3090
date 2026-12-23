@@ -946,6 +946,121 @@ int cpu_share(DeviceContext& device, bool disk, double share, const std::filesys
     return ok ? 0 : 1;
 }
 
+// A miss the CPU computes again and again promotes into residency on its third computation
+// (ExpertCpuOptions::promote_misses): with every miss left to the CPU and the tier's rounds
+// off, only promotion can admit it. The counts halve after 128 decode passes, so an expert
+// computed once and then left alone must earn its promotion again. With promotion off the
+// same expert computes on the CPU forever and never enters a slot.
+int cpu_miss_promotion(DeviceContext& device, const std::filesystem::path& path) {
+    const auto scenario = [&](std::uint32_t promote_misses) {
+        Fixture fixture(false, path);
+        PairEcho echo;
+        ExpertDeliveryOptions options;
+        options.copy_kernel        = copy_kernel;
+        options.pair_capacity      = kPairs;
+        options.top_k              = 4;
+        options.cache_bytes        = 6ULL << 20;
+        options.tier.every         = 0; // no rounds: promotion alone can admit a CPU miss
+        options.cpu.products       = &echo;
+        options.cpu.input_bytes    = kPairs * 4;
+        options.cpu.product_bytes  = kPairs * 4;
+        options.cpu.share          = 1.0;
+        options.cpu.threads        = 2;
+        options.cpu.promote_misses = promote_misses;
+        ExpertDelivery delivery(device.rank(0), fixture.paths, std::move(fixture.layers), options);
+        // Experts 0..2 of every layer start resident; every other miss is the CPU's.
+        std::vector<std::vector<std::uint64_t>> profile(kLayers,
+                                                        std::vector<std::uint64_t>(kExperts, 0));
+        for (auto& layer : profile) {
+            layer[0] = 100;
+            layer[1] = 99;
+            layer[2] = 98;
+        }
+        delivery.prime(&profile);
+        DeviceBuffer ids(kPairs * 4), failures(8), visited(8), cpu_pairs(8);
+        failures.fill();
+        visited.fill();
+        cpu_pairs.fill();
+        std::vector<std::int32_t> routes(kPairs);
+        const auto pass = [&](std::initializer_list<int> set) {
+            std::vector<int> v(set);
+            for (int p = 0; p < kPairs; ++p) { routes[p] = v[std::size_t(p) % v.size()]; }
+            ids.copy_from_host(routes.data(), ids.bytes);
+            const auto before = delivery.stats();
+            for (int l = 0; l < kLayers; ++l) {
+                const auto* id = static_cast<const std::int32_t*>(ids.p);
+                const ExpertDelivery::Input input{id, kPairs * 4};
+                const auto call = delivery.begin(l, id, kPairs, device.stream, {&input, 1});
+                inspect<<<kPairs, 32, 0, device.stream>>>(
+                    delivery.tables(l), call.cached_ids, kPairs, l,
+                    static_cast<unsigned long long*>(failures.p),
+                    static_cast<unsigned long long*>(visited.p));
+                delivery.await(device.stream);
+                inspect<<<kPairs, 32, 0, device.stream>>>(
+                    delivery.tables(l), call.missing_ids, kPairs, l,
+                    static_cast<unsigned long long*>(failures.p),
+                    static_cast<unsigned long long*>(visited.p));
+                partition<<<kPairs / 256, 256, 0, device.stream>>>(
+                    id, call.cached_ids, call.missing_ids,
+                    static_cast<const std::int32_t*>(call.products), call.cpu, kPairs,
+                    static_cast<unsigned long long*>(failures.p),
+                    static_cast<unsigned long long*>(cpu_pairs.p));
+                CUDA_CHECK(cudaGetLastError());
+            }
+            delivery.drain();
+            return delivery.stats() - before;
+        };
+        bool ok = true;
+        const auto expect = [&](bool condition, const char* what) {
+            if (!condition) {
+                std::printf("cpu miss promotion (%u): %s\n", promote_misses, what);
+                ok = false;
+            }
+        };
+        if (promote_misses == 0) {
+            for (int i = 0; i < 4; ++i) {
+                const auto d = pass({0, 1, 2, 15});
+                expect(d.cpu_experts == kLayers && d.cpu_promotions == 0 && d.misses == kLayers &&
+                           d.admissions + d.lent_admissions == 0,
+                       "without promotion the miss stays on the CPU");
+            }
+        } else {
+            const auto p1 = pass({0, 1, 2, 15});
+            const auto p2 = pass({0, 1, 2, 15});
+            const auto p3 = pass({0, 1, 2, 15});
+            const auto p4 = pass({0, 1, 2, 15});
+            expect(p1.cpu_experts == kLayers && p1.cpu_promotions == 0, "first miss on the CPU");
+            expect(p2.cpu_experts == kLayers && p2.cpu_promotions == 0, "second miss on the CPU");
+            expect(p3.cpu_experts == 0 && p3.cpu_promotions == kLayers &&
+                       p3.admissions + p3.lent_admissions == kLayers,
+                   "third miss copies into residency");
+            expect(p4.misses == 0 && p4.cpu_experts == 0, "the promoted expert hits");
+            // Expert 14 computes once, decays over 128 hit-only passes, and must earn its
+            // promotion again: two more CPU passes before the third copies.
+            const auto d0 = pass({0, 1, 2, 14});
+            expect(d0.cpu_experts == kLayers, "expert 14 first miss on the CPU");
+            for (int i = 0; i < 128; ++i) { (void)pass({0, 1, 2}); }
+            const auto d1 = pass({0, 1, 2, 14});
+            const auto d2 = pass({0, 1, 2, 14});
+            const auto d3 = pass({0, 1, 2, 14});
+            const auto d4 = pass({0, 1, 2, 14});
+            expect(d1.cpu_experts == kLayers && d2.cpu_experts == kLayers,
+                   "the decayed count earns promotion again");
+            expect(d3.cpu_experts == 0 && d3.cpu_promotions == kLayers &&
+                       d3.admissions + d3.lent_admissions == kLayers,
+                   "expert 14 promotes after decay");
+            expect(d4.misses == 0 && d4.cpu_experts == 0, "expert 14 hits after promotion");
+        }
+        unsigned long long bad = 0;
+        failures.copy_to_host(&bad, 8);
+        expect(bad == 0 && echo.bad == 0, "every pair's bytes and products are exact");
+        return ok;
+    };
+    const bool ok = scenario(2) && scenario(0);
+    std::printf("cpu miss promotion %s\n", ok ? "PASS" : "FAIL");
+    return ok ? 0 : 1;
+}
+
 // An elastic cache of one pool under a graph captured before it changes: narrow passes over
 // experts 0..4 of every layer (four times) and 5..7 (once) fill it; giving back all but two
 // granules keeps the most routed experts that fit; giving back everything leaves every expert to
@@ -1451,6 +1566,7 @@ int main(int argc, char** argv) {
             if (argc == 2 && std::string(argv[1]) == "--preload-only") { continue; }
             failures += admission_boundaries(device);
             failures += tier_policy(device);
+            failures += cpu_miss_promotion(device, path);
             failures += slot_pools(device);
             failures += alignment(device);
             for (bool disk : {false, true}) {
