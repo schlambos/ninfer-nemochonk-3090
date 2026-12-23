@@ -33,18 +33,28 @@ int main() {
     LookupGate bad;
     for (int i = 0; i < 16; ++i) { bad.observe_round(0, 2 * kPlain); }
     expect(bad.reprice(kPlain, 0, 0) && !bad.open, "bad rounds close the gate");
-    // While closed, only every 64th closed step reprobes, at two drafts.
+    // While closed, only every kReprobeInterval closed steps reprobes, at two drafts.
     expect(bad.width(7) == 2, "reprobe on the first closed step");
     bad.observe_closed();
     expect(bad.width(7) == 0, "closed between reprobes");
-    for (int i = 0; i < 63; ++i) { bad.observe_closed(); }
-    expect(bad.width(7) == 2, "reprobe every 64 closed steps");
+    for (std::uint64_t i = 0; i < LookupGate::kReprobeInterval - 1; ++i) { bad.observe_closed(); }
+    expect(bad.width(7) == 2, "reprobe every kReprobeInterval closed steps");
     expect(bad.width(1) == 1, "reprobe respects narrower widest");
     // A good reprobe round reopens it and resets the closed-step cadence.
-    for (int i = 0; i < 24; ++i) { bad.observe_round(2, 1.2 * kPlain); }
-    expect(bad.reprice(kPlain, 0, 0) && bad.open && bad.closed_steps == 0,
-           "good reprobe reopens");
+    for (int i = 0; i < 12; ++i) {
+        bad.observe_round(2, 1.2 * kPlain);
+        (void)bad.reprice(kPlain, 0, 0);
+    }
+    expect(bad.open && bad.closed_steps == 0, "good reprobe reopens");
     expect(bad.width(7) == 7, "reopened at full width");
+    // Two consecutive net-losing rounds close an open gate even after a lucky initial reprobe.
+    LookupGate lucky;
+    lucky.observe_round(2, 1.5 * kPlain);
+    expect(!lucky.reprice(kPlain, 0, 0) && lucky.open, "lucky first round stays open");
+    lucky.observe_round(0, 2.5 * kPlain);
+    expect(!lucky.reprice(kPlain, 0, 0) && lucky.open, "one bad round tolerates noise");
+    lucky.observe_round(0, 2.5 * kPlain);
+    expect(lucky.reprice(kPlain, 0, 0) && !lucky.open, "two consecutive bad rounds close gate");
     // The measured round replaces the prediction terms once rounds exist.
     LookupGate measured;
     measured.observe_round(7, kPlain);

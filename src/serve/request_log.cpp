@@ -497,6 +497,25 @@ ninfer::RuntimeHostWorkStats host_work_delta(const ninfer::RuntimeHostWorkStats&
                                                          current.context_progress_invocations),
         .stats_publication_invocations = monotonic_delta(previous.stats_publication_invocations,
                                                          current.stats_publication_invocations),
+        .decode_graph_launch_ns =
+            monotonic_delta(previous.decode_graph_launch_ns, current.decode_graph_launch_ns),
+        .decode_graph_launch_calls =
+            monotonic_delta(previous.decode_graph_launch_calls, current.decode_graph_launch_calls),
+        .decode_eager_launch_ns =
+            monotonic_delta(previous.decode_eager_launch_ns, current.decode_eager_launch_ns),
+        .decode_eager_launch_calls =
+            monotonic_delta(previous.decode_eager_launch_calls, current.decode_eager_launch_calls),
+        .decode_embed_gather_ns =
+            monotonic_delta(previous.decode_embed_gather_ns, current.decode_embed_gather_ns),
+        .decode_sample_launch_ns =
+            monotonic_delta(previous.decode_sample_launch_ns, current.decode_sample_launch_ns),
+        .decode_accept_ns = monotonic_delta(previous.decode_accept_ns, current.decode_accept_ns),
+        .decode_chained_steps =
+            monotonic_delta(previous.decode_chained_steps, current.decode_chained_steps),
+        .decode_sync_fallback_steps = monotonic_delta(previous.decode_sync_fallback_steps,
+                                                      current.decode_sync_fallback_steps),
+        .decode_chained_rewinds =
+            monotonic_delta(previous.decode_chained_rewinds, current.decode_chained_rewinds),
     };
 }
 
@@ -1126,6 +1145,30 @@ std::string format_throughput_json(const std::string& server_instance_id, std::u
                   microseconds_per(host.context_progress_ns, host.context_progress_invocations)},
                  {"stats_publication",
                   microseconds_per(host.stats_publication_ns, host.stats_publication_invocations)}}},
+           {"inter_step",
+            Json{{"graph_launch_ns", host.decode_graph_launch_ns},
+                 {"graph_launch_calls", host.decode_graph_launch_calls},
+                 {"graph_launch_us_per_call",
+                  microseconds_per(host.decode_graph_launch_ns, host.decode_graph_launch_calls)},
+                 {"eager_launch_ns", host.decode_eager_launch_ns},
+                 {"eager_launch_calls", host.decode_eager_launch_calls},
+                 {"eager_launch_us_per_call",
+                  microseconds_per(host.decode_eager_launch_ns, host.decode_eager_launch_calls)},
+                 {"embed_gather_ns", host.decode_embed_gather_ns},
+                 {"embed_gather_us_per_round",
+                  microseconds_per(host.decode_embed_gather_ns, report.decode_rounds)},
+                 {"sample_launch_ns", host.decode_sample_launch_ns},
+                 {"sample_launch_us_per_round",
+                  microseconds_per(host.decode_sample_launch_ns, report.decode_rounds)},
+                 {"accept_ns", host.decode_accept_ns},
+                 {"accept_us_per_round",
+                  microseconds_per(host.decode_accept_ns, report.decode_rounds)},
+                 {"device_wait_ns", host.decode_device_wait_ns},
+                 {"device_wait_us_per_round",
+                  microseconds_per(host.decode_device_wait_ns, report.decode_rounds)},
+                 {"chained_steps", host.decode_chained_steps},
+                 {"sync_fallback_steps", host.decode_sync_fallback_steps},
+                 {"chained_rewinds", host.decode_chained_rewinds}}},
     };
     record["context_cache"] = Json{
         {"captures", Json{{"completed", monotonic_delta(previous.active_captures_completed,

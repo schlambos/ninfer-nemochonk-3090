@@ -22,6 +22,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace ninfer;
@@ -1889,47 +1890,77 @@ int fxs_cpu_miss_promotion(DeviceContext& device, const std::filesystem::path& p
             CUDA_CHECK(cudaGetLastError());
         }
         delivery.drain();
+        // Simulate a short end-of-token slack window (real LM head + sampling is ~840 us)
+        // so EOT slack estimation passes deterministically in the synthetic 4-layer fixture.
+        std::this_thread::sleep_for(std::chrono::microseconds(250));
         return delivery.stats() - before;
     };
 
-    // Lend banks via 2 quiet hit-only passes before exercising CPU-miss promotion.
+    // Lend banks via 3 quiet hit-only passes before exercising async FXS CPU-miss promotion.
     (void)run_pass({0, 1, 2, 3});
     (void)run_pass({0, 1, 2, 3});
     (void)run_pass({0, 1, 2, 3});
 
-    // Expert 15 is host-resident: miss 1 & 2 go to CPU, miss 3 promotes into VRAM, pass 4 hits VRAM.
+    // Expert 15 is host-resident: miss 1 & 2 go to CPU (skipped as one-off), miss 3 is STILL
+    // served on CPU (cpu_promotions == 0) and nominates all 4 layers for async EOT background
+    // promotion. Default fxs_bg_fills_per_token=2 promotes 2 layers after pass 3 and the other
+    // 2 layers after pass 4; pass 5 hits VRAM on all 4 layers with useful_fills/useful_hits.
     const auto p1 = run_pass({0, 1, 2, 15});
     const auto p2 = run_pass({0, 1, 2, 15});
     const auto p3 = run_pass({0, 1, 2, 15});
     const auto p4 = run_pass({0, 1, 2, 15});
+    const auto p5 = run_pass({0, 1, 2, 15});
 
     // Expert 14: miss once on CPU, run 128 hit-only passes to decay counter (1 >> 1 == 0),
-    // then verify miss 1 & 2 after decay still route to CPU before miss 3 promotes.
+    // then verify miss 1 & 2 after decay still skip as one-off before miss 3 nominates & promotes.
     const auto d0 = run_pass({0, 1, 2, 14});
-    for (int i = 0; i < 128; ++i) { (void)run_pass({0, 1, 2, 3}); }
+    for (int i = 0; i < 128; ++i) {
+        std::vector<int> v{0, 1, 2, 3};
+        for (int p = 0; p < kPairs; ++p) { routes[p] = v[std::size_t(p) % v.size()]; }
+        ids.copy_from_host(routes.data(), ids.bytes);
+        for (int l = 0; l < kLayers; ++l) {
+            const auto* id = static_cast<const std::int32_t*>(ids.p);
+            const ExpertDelivery::Input input{id, kPairs * 4};
+            (void)delivery.begin(l, id, kPairs, device.stream, {&input, 1});
+            delivery.await(device.stream);
+        }
+        delivery.drain();
+    }
+    std::this_thread::sleep_for(std::chrono::microseconds(250));
     const auto d1 = run_pass({0, 1, 2, 14});
     const auto d2 = run_pass({0, 1, 2, 14});
     const auto d3 = run_pass({0, 1, 2, 14});
     const auto d4 = run_pass({0, 1, 2, 14});
+    const auto d5 = run_pass({0, 1, 2, 14});
 
     unsigned long long bad = 0;
     failures.copy_to_host(&bad, sizeof(bad));
     const bool ok =
         !bad && !echo.bad &&
-        p1.cpu_experts == kLayers && p2.cpu_experts == kLayers &&
-        p3.cpu_experts == 0 && (p3.admissions + p3.lent_admissions) == kLayers &&
-        p4.misses == 0 && p4.cpu_experts == 0 &&
-        d0.cpu_experts == kLayers && d1.cpu_experts == kLayers && d2.cpu_experts == kLayers &&
-        d3.cpu_experts == 0 && (d3.admissions + d3.lent_admissions) == kLayers &&
-        d4.misses == 0 && d4.cpu_experts == 0;
-    std::printf("fxs cpu-miss promo bad=%llu echo_bad=%llu p=[%llu,%llu,%llu,%llu] "
-                "d=[%llu,%llu,%llu,%llu,%llu] %s\n",
+        p1.cpu_experts == kLayers && p1.cpu_promotions == 0 && p1.fxs_bg_issued == 0 &&
+        p2.cpu_experts == kLayers && p2.cpu_promotions == 0 && p2.fxs_bg_issued == 0 &&
+        p3.cpu_experts == kLayers && p3.cpu_promotions == 0 &&
+        p3.fxs_bg_nominations == kLayers && p3.fxs_bg_issued == 2 && p3.fxs_bg_completed == 2 &&
+        p4.cpu_experts == kLayers - 2 && p4.fxs_bg_useful_fills == 2 &&
+        p4.fxs_bg_issued == 2 && p4.fxs_bg_completed == 2 &&
+        p5.misses == 0 && p5.cpu_experts == 0 && p5.fxs_bg_useful_fills == 2 &&
+        p5.fxs_bg_useful_hits == kLayers &&
+        d0.cpu_experts == kLayers && d1.cpu_experts == kLayers && d1.fxs_bg_issued == 0 &&
+        d2.cpu_experts == kLayers && d2.fxs_bg_issued == 0 &&
+        d3.cpu_experts == kLayers && d3.fxs_bg_nominations == kLayers &&
+        d3.fxs_bg_issued == 2 && d3.fxs_bg_completed == 2 &&
+        d4.cpu_experts == kLayers - 2 && d4.fxs_bg_issued == 2 && d4.fxs_bg_completed == 2 &&
+        d5.misses == 0 && d5.cpu_experts == 0;
+    std::printf("fxs cpu-miss bg promo bad=%llu echo_bad=%llu p_cpu=[%llu,%llu,%llu,%llu,%llu] "
+                "p_bg=[%llu,%llu] d_cpu=[%llu,%llu,%llu,%llu,%llu,%llu] %s\n",
                 bad, (unsigned long long)echo.bad,
                 (unsigned long long)p1.cpu_experts, (unsigned long long)p2.cpu_experts,
-                (unsigned long long)p3.cpu_experts, (unsigned long long)p4.misses,
-                (unsigned long long)d0.cpu_experts, (unsigned long long)d1.cpu_experts,
-                (unsigned long long)d2.cpu_experts, (unsigned long long)d3.cpu_experts,
-                (unsigned long long)d4.misses, ok ? "PASS" : "FAIL");
+                (unsigned long long)p3.cpu_experts, (unsigned long long)p4.cpu_experts,
+                (unsigned long long)p5.misses, (unsigned long long)p3.fxs_bg_completed,
+                (unsigned long long)p4.fxs_bg_completed, (unsigned long long)d0.cpu_experts,
+                (unsigned long long)d1.cpu_experts, (unsigned long long)d2.cpu_experts,
+                (unsigned long long)d3.cpu_experts, (unsigned long long)d4.cpu_experts,
+                (unsigned long long)d5.misses, ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }
 

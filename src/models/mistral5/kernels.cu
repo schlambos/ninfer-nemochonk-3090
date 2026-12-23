@@ -40,6 +40,13 @@ __device__ __forceinline__ float4 quad(const B* x, int i) {
     return {a.x, a.y, b.x, b.y};
 }
 
+// Clamps a single device-sampled token id into [0, vocab) before feeding embed_kernel on device
+// (non-finite -1 sentinel maps to 0 so speculative chained execution can never OOB-read embedding).
+__global__ void clamp_token_kernel(const int* __restrict__ src, int* __restrict__ dst, int vocab) {
+    const int v = *src;
+    *dst        = (v >= 0 && v < vocab) ? v : 0;
+}
+
 // Both readers of the token embedding load a row before they use any of it, since the table may be
 // in host memory (Residency::Mapped).
 __global__ void embed_kernel(const int* ids, Weight embedding, float* residual) {
@@ -680,6 +687,11 @@ void draft_cache(Attention a, void* cache, const int* position, int n, cudaStrea
 void residual_norm(const B* residual, const B* a, const B* b, Weight norm, B* sum, B* out, int n,
                    cudaStream_t stream) {
     residual_kernel<<<n, 256, 0, stream>>>(residual, a, b, norm, sum, out);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void clamp_token(const int* src, int* dst, int vocab, cudaStream_t stream) {
+    clamp_token_kernel<<<1, 1, 0, stream>>>(src, dst, vocab);
     CUDA_CHECK(cudaGetLastError());
 }
 

@@ -60,6 +60,14 @@ struct Piece {
     bool logits;
 };
 
+struct StepHostTimings {
+    std::uint64_t graph_launch_ns    = 0;
+    std::uint64_t graph_launch_calls = 0;
+    std::uint64_t eager_launch_ns    = 0;
+    std::uint64_t eager_launch_calls = 0;
+    std::uint64_t embed_gather_ns    = 0;
+};
+
 class Executor {
 public:
     static constexpr std::uint32_t kMaxLogitRows = 256;
@@ -105,6 +113,14 @@ public:
 
     void forward_pieces(std::span<const Piece> pieces);
     void decode(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> tokens);
+    // Device-chained single-token decode (Item 4): consumes the previous step's sampled device
+    // token id on-stream without host readback, backing up `recurrence` into verification_trail
+    // slot 0 so rollback_chained() can restore exact state if the async readback terminates or
+    // triggers a control span.
+    [[nodiscard]] bool can_decode_chained(std::uint32_t slot) const noexcept;
+    void decode_chained(std::uint32_t slot, const std::int32_t* device_token);
+    void rollback_chained(std::uint32_t slot);
+    [[nodiscard]] StepHostTimings step_host_timings() const noexcept;
     Tensor logits(std::uint32_t rows) const;
 
     std::uint32_t draft_tokens() const { return options().mtp_tokens; }

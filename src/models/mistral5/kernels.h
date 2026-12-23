@@ -36,6 +36,7 @@ void vision_merge(const B* x, B* out, int n, int grid_width, cudaStream_t stream
 void vision_attention_simt(const B* q, const B* k, const B* v, B* out, int n, cudaStream_t stream);
 void overlay(float* streams, const B* vectors, int n, cudaStream_t stream);
 void save_embeddings(const float* streams, B* out, int n, cudaStream_t stream);
+void clamp_token(const int* src, int* dst, int vocab, cudaStream_t stream);
 void embed(const int* tokens, Weight embedding, float* streams, int n, cudaStream_t stream);
 // A write of the wide residual: each stream kept by its retention gate plus `update` (and `extra`,
 // when given) by its write gate.

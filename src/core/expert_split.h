@@ -25,6 +25,8 @@ public:
     TimeFit(double a, double b);
     void add(double x, double t, double weight = 1.0);
     [[nodiscard]] double at(double x) const { return a_ + b_ * x; }
+    [[nodiscard]] double intercept() const noexcept { return a_; }
+    [[nodiscard]] double slope() const noexcept { return b_; }
 
 private:
     double prior_, a_, b_;
@@ -45,6 +47,19 @@ public:
     // A call's copies of `megabytes` took `microseconds`; its CPU products of `work` took theirs.
     void copied(double megabytes, double microseconds) { copy_.add(megabytes, microseconds); }
     void computed(double work, double microseconds) { cpu_.add(work, microseconds); }
+    // Read-only live fitted lines and cost estimates (microseconds), adapted from AW1 e336bd3ec.
+    [[nodiscard]] double copy_us(double megabytes) const noexcept { return copy_.at(megabytes); }
+    [[nodiscard]] double cpu_us(double megabytes, int pairs = 1) const noexcept {
+        return cpu_.at(cpu_work(megabytes, pairs));
+    }
+    [[nodiscard]] double cpu_marginal_us(double megabytes, int pairs = 1) const noexcept {
+        const double delta = cpu_.at(cpu_work(megabytes, pairs)) - cpu_.at(0.0);
+        return delta > 0.0 ? delta : 0.0;
+    }
+    [[nodiscard]] double copy_intercept_us() const noexcept { return copy_.intercept(); }
+    [[nodiscard]] double copy_slope_us_per_mb() const noexcept { return copy_.slope(); }
+    [[nodiscard]] double cpu_intercept_us() const noexcept { return cpu_.intercept(); }
+    [[nodiscard]] double cpu_slope_us_per_mb() const noexcept { return cpu_.slope(); }
 
 private:
     TimeFit copy_{10.0, 50.0}; // about 20 GB/s

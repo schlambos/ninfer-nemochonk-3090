@@ -145,6 +145,20 @@ struct RuntimeHostWorkStats {
     std::uint64_t admission_policy_invocations  = 0;
     std::uint64_t context_progress_invocations  = 0;
     std::uint64_t stats_publication_invocations = 0;
+
+    // CUPTI-free inter-step decode host timers (Impl-3 step-2 design / Basalt-Ada window_clock):
+    // separates CUDA graph/eager launch, embedding gather/H2D, sample launch, and accept/output
+    // host work, plus device-chained plain step counters.
+    std::uint64_t decode_graph_launch_ns    = 0;
+    std::uint64_t decode_graph_launch_calls = 0;
+    std::uint64_t decode_eager_launch_ns    = 0;
+    std::uint64_t decode_eager_launch_calls = 0;
+    std::uint64_t decode_embed_gather_ns    = 0;
+    std::uint64_t decode_sample_launch_ns   = 0;
+    std::uint64_t decode_accept_ns          = 0;
+    std::uint64_t decode_chained_steps      = 0;
+    std::uint64_t decode_sync_fallback_steps = 0;
+    std::uint64_t decode_chained_rewinds    = 0;
 };
 
 // Qwen3.8-Flash-Next's n-gram table reads, monotonic. A batch is the rows of one pass; its latency
@@ -192,6 +206,38 @@ struct ExpertResidencyStats {
     // Eager await after prior GPU work finishes; graph replay has no host wait.
     std::uint64_t bank_wait_ns = 0;
     std::uint64_t prefetched_layers = 0;
+    // Per-call forced promotion (gpu_least) count, delivery serve/post time, live ExpertSplit
+    // fitted lines, and asynchronous FXS background promotion observability (AW1 e336bd3ec).
+    std::uint64_t cpu_promotions          = 0;
+    std::uint64_t serve_ns                = 0;
+    std::uint64_t post_ns                 = 0;
+    double split_copy_a_us                = 0.0;
+    double split_copy_b_us_per_mb         = 0.0;
+    double split_cpu_a_us                 = 0.0;
+    double split_cpu_b_us_per_mb          = 0.0;
+    double split_copy_1exp_us             = 0.0;
+    double split_cpu_1exp_us              = 0.0;
+    double eot_gap_us                     = 0.0;
+    std::uint64_t fxs_bg_nominations      = 0;
+    std::uint64_t fxs_bg_candidates       = 0;
+    std::uint64_t fxs_bg_issued           = 0;
+    std::uint64_t fxs_bg_completed        = 0;
+    std::uint64_t fxs_bg_cancelled        = 0;
+    std::uint64_t fxs_bg_copied_bytes     = 0;
+    std::uint64_t fxs_bg_useful_hits      = 0;
+    std::uint64_t fxs_bg_useful_fills     = 0;
+    std::uint64_t fxs_bg_unused_evictions = 0;
+    std::uint64_t fxs_bg_skip_one_off     = 0;
+    std::uint64_t fxs_bg_skip_resident    = 0;
+    std::uint64_t fxs_bg_skip_pending     = 0;
+    std::uint64_t fxs_bg_skip_duplicate   = 0;
+    std::uint64_t fxs_bg_skip_unprofitable = 0;
+    std::uint64_t fxs_bg_skip_busy_victim = 0;
+    std::uint64_t fxs_bg_skip_rounds_busy = 0;
+    std::uint64_t fxs_bg_skip_no_slack    = 0;
+    std::uint64_t fxs_bg_skip_budget      = 0;
+    std::uint64_t fxs_bg_skip_no_host_slot = 0;
+    std::uint32_t fxs_bg_pending          = 0;
 };
 
 } // namespace ninfer

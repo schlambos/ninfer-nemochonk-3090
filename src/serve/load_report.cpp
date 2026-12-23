@@ -129,6 +129,41 @@ std::string make_stats_report(const LoadCapacity& capacity, const LoadSample& sa
         e["fxs_swaps"] = stats.experts.fxs_swaps;
         e["fxs_d2h_bytes"] = stats.experts.fxs_d2h_bytes;
         e["tier_cost_ratio"] = stats.experts.tier_cost_ratio;
+        e["cpu_promotions"] = stats.experts.cpu_promotions;
+        e["serve_ns"] = stats.experts.serve_ns;
+        e["post_ns"] = stats.experts.post_ns;
+        e["split"] = Json{
+            {"copy_intercept_us", stats.experts.split_copy_a_us},
+            {"copy_slope_us_per_mb", stats.experts.split_copy_b_us_per_mb},
+            {"cpu_intercept_us", stats.experts.split_cpu_a_us},
+            {"cpu_slope_us_per_mb", stats.experts.split_cpu_b_us_per_mb},
+            {"copy_1exp_us", stats.experts.split_copy_1exp_us},
+            {"cpu_1exp_us", stats.experts.split_cpu_1exp_us},
+            {"eot_gap_us", stats.experts.eot_gap_us},
+        };
+        e["fxs_bg"] = Json{
+            {"nominations", stats.experts.fxs_bg_nominations},
+            {"candidates", stats.experts.fxs_bg_candidates},
+            {"issued", stats.experts.fxs_bg_issued},
+            {"completed", stats.experts.fxs_bg_completed},
+            {"cancelled", stats.experts.fxs_bg_cancelled},
+            {"copied_bytes", stats.experts.fxs_bg_copied_bytes},
+            {"useful_hits", stats.experts.fxs_bg_useful_hits},
+            {"useful_fills", stats.experts.fxs_bg_useful_fills},
+            {"unused_evictions", stats.experts.fxs_bg_unused_evictions},
+            {"pending", stats.experts.fxs_bg_pending},
+            {"skips",
+             Json{{"one_off", stats.experts.fxs_bg_skip_one_off},
+                  {"resident", stats.experts.fxs_bg_skip_resident},
+                  {"pending", stats.experts.fxs_bg_skip_pending},
+                  {"duplicate", stats.experts.fxs_bg_skip_duplicate},
+                  {"unprofitable", stats.experts.fxs_bg_skip_unprofitable},
+                  {"busy_victim", stats.experts.fxs_bg_skip_busy_victim},
+                  {"rounds_busy", stats.experts.fxs_bg_skip_rounds_busy},
+                  {"no_slack", stats.experts.fxs_bg_skip_no_slack},
+                  {"budget", stats.experts.fxs_bg_skip_budget},
+                  {"no_host_slot", stats.experts.fxs_bg_skip_no_host_slot}}},
+        };
     }
     Json entries = Json::array();
     for (std::uint32_t i = 0; i < stats.queue_entries; ++i) {
