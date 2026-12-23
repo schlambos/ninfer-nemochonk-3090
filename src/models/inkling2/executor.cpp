@@ -1714,6 +1714,8 @@ struct Executor::Impl {
     // whole-layer banks together, so the cache keeps most of its slots while a span runs; beside
     // a fixed cache, half the memory left. None when the cache would hold every expert, or when
     // the span's other chunks would copy no more than its calls displace from an automatic cache.
+    // Where that finds no span beside an automatic elastic cache with host experts, a fallback
+    // below still admits two chunks whose calls the cache can lend whole and take back after.
     [[nodiscard]] std::uint32_t plan_span() const {
         if (span_capacity == 0) { return 0; }
         const std::uint64_t bank = expert_bank_bytes();
@@ -1745,24 +1747,49 @@ struct Executor::Impl {
                 return tokens;
             }
         }
+        // Two-chunk fallback beside an automatic elastic cache with host experts: the eighth
+        // rule above keeps most slots while a span runs, which on a small device rejects even
+        // two chunks whose calls fit the room the cache gets (extra <= room), memory it lends
+        // the span and takes back after it (borrow_span/give_back). Admit that one span where
+        // the profitability test above still passes with its calls displacing their own bytes;
+        // wider spans, fixed caches and disk experts keep the rules above. The banks are not
+        // the cache's to lend, so they stay out of this bound as they are out of `room`.
+        if (growing && model.expert_residency() == ExpertResidency::Host) {
+            const auto tokens = std::uint32_t(std::min<std::uint64_t>(
+                span_capacity, std::uint64_t(2) * options.prefill_chunk));
+            if (tokens > options.prefill_chunk) {
+                const std::uint64_t extra = span_buffers(tokens);
+                const std::uint64_t others =
+                    (tokens + options.prefill_chunk - 1) / options.prefill_chunk - 1;
+                if (extra <= room && others * (all - cache) > extra) { return tokens; }
+            }
+        }
         return 0;
     }
 
     // Beside an elastic expert cache, before a span of `n` tokens: its span_buffers, the cache
     // giving memory back when the device keeps less than them and launch_reserve(). Empty when the
-    // cache has no more to give. Outside capture.
+    // cache has no more to give or the allocation still fails; a refused loan first grows the
+    // cache back, so the capacity a shrink released is not stranded from the chunks that run
+    // instead. Outside capture.
     DeviceBuffer borrow_span(std::uint32_t n) {
         const std::size_t bytes = span_buffers(n), need = bytes + launch_reserve();
         std::size_t free = 0, total = 0;
         CUDA_CHECK(cudaMemGetInfo(&free, &total));
+        bool lent = false;
         while (free < need) {
-            if (delivery->shrink_cache(std::max(need - free, std::size_t(64) << 20)) == 0) { return {}; }
+            if (delivery->shrink_cache(std::max(need - free, std::size_t(64) << 20)) == 0) {
+                if (lent) { delivery->grow_cache(); }
+                return {};
+            }
+            lent = true;
             CUDA_CHECK(cudaMemGetInfo(&free, &total));
         }
         try {
             return DeviceBuffer(bytes);
         } catch (const std::runtime_error&) {
             (void)cudaGetLastError(); // the failed allocation's error
+            if (lent) { delivery->grow_cache(); }
             return {};
         }
     }
