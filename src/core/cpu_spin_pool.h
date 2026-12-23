@@ -110,10 +110,13 @@ struct RowTask {
     int begin = 0, end = 0;
 };
 
-// The parts' rows as about three tasks per thread of about equal work; a task stays in its part
-// and starts at a multiple of `quantum` rows.
+// The parts' rows as about `per_thread` tasks per thread of about equal work (three by
+// default); a task stays in its part and starts at a multiple of `quantum` rows. A caller
+// whose threads differ in speed (performance and efficiency cores) asks for more, smaller
+// tasks, so the last claim leaves a shorter slowest-thread tail: Sluice's fixed 32-row
+// chunk stealing (thehun927/cascade-sm86 src/cpu_iq4_worker.cpp) at task granularity.
 [[nodiscard]] std::vector<RowTask> row_tasks(std::span<const RowPart> parts, std::uint32_t threads,
-                                             int quantum);
+                                             int quantum, std::uint32_t per_thread = 3);
 
 class CpuSpinPool {
 public:

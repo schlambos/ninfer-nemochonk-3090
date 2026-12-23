@@ -1821,8 +1821,8 @@ struct Executor::Impl {
     // cache has no more to give or the allocation still fails; a refused loan first grows the
     // cache back, so the capacity a shrink released is not stranded from the chunks that run
     // instead. Outside capture.
-    DeviceBuffer borrow_span(std::uint32_t n) {
-        const std::size_t bytes = span_buffers(n), need = bytes + launch_reserve();
+    DeviceBuffer borrow_span_bytes(std::size_t bytes) {
+        const std::size_t need = bytes + launch_reserve();
         std::size_t free = 0, total = 0;
         CUDA_CHECK(cudaMemGetInfo(&free, &total));
         bool lent = false;
@@ -1984,6 +1984,14 @@ struct Executor::Impl {
                 transport.cpu.bg_fills_per_token = 1;
                 transport.cpu.bg_fill_max_bytes  = 8ULL << 20;
                 transport.cpu.pace_rounds        = true;
+                // Tier policy from the donor grid replayed offline on this model's routing
+                // profile (Sluice's continuous-LRFU direction - faster forgetting, less
+                // admission hysteresis than the stock 0.95 / 1.5x + 2, which Sluice measured
+                // freezing a small cache; Basalt-Ada's 256-token half-life mapped worst and
+                // Strata's 0.7 churned copies this host pays for): decay 0.90, 1.25x + 1.
+                transport.tier.decay      = 0.90F;
+                transport.tier.gain_ratio = 1.25F;
+                transport.tier.min_gain   = 1.0F;
             }
         }
         for (const auto& source : sources) { delivered_experts += source.experts.size(); }
@@ -4315,12 +4323,20 @@ struct Executor::Impl {
         // span, adapted) instead of a shrink/grow cycle per span: reuse is ordered
         // behind the last span's work on the stream, and release_prompt_memory() at
         // the first decode call gives them back.
+        // The first chunk's call buffers take the workspace, whose mapped chunk share
+        // (ensure_workspace_for above) already holds one chunk call and its visits'
+        // scratch, as a non-span chunk runs; only the later chunks' buffers are borrowed,
+        // so a span shrinks the expert cache by one call less and the prompt keeps the
+        // experts that shrink would have evicted and its banks then recopied.
+        const bool first_in_workspace = span_borrow && n > c;
+        const std::size_t borrow_bytes =
+            span_buffers(std::size_t(n)) - (first_in_workspace ? call_bytes(c) : 0);
         DeviceBuffer* borrowed = nullptr;
         if (span_borrow) {
-            if (span_held.p && span_held.bytes < span_buffers(std::size_t(n))) {
+            if (span_held.p && span_held.bytes < borrow_bytes) {
                 give_back(span_held);
             }
-            if (!span_held.p) { span_held = borrow_span(std::uint32_t(n)); }
+            if (!span_held.p) { span_held = borrow_span_bytes(borrow_bytes); }
             borrowed = &span_held;
             if (!borrowed->p) {
                 // The cache cannot lend the span's buffers now: its chunks one after another,
@@ -4342,9 +4358,10 @@ struct Executor::Impl {
         stage(tokens, pos, {});
         workspace->reset();
         auto scope        = workspace->scope();
-        std::size_t taken = 0;
-        const auto take   = [&](std::size_t bytes) -> void* {
-            if (!borrowed) { return workspace->alloc_bytes(bytes).data; }
+        std::size_t taken    = 0;
+        bool first_call      = first_in_workspace;
+        const auto take      = [&](std::size_t bytes) -> void* {
+            if (!borrowed || first_call) { return workspace->alloc_bytes(bytes).data; }
             void* at = static_cast<std::byte*>(borrowed->p) + taken;
             taken += round_up(bytes, kAlign);
             return at;
@@ -4369,6 +4386,7 @@ struct Executor::Impl {
             call.plane          = std::int64_t(call.t) * hidden;
             call.spark_rows     = call.t;
             place_call(call, take);
+            first_call = false;
             embed(call, {}, d_ids + row);
         }
         for (std::size_t v = 0; v < main_visits; ++v) {

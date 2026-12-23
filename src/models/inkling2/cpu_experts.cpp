@@ -126,7 +126,10 @@ ExpertCpuProducts::Done CpuExperts::compute(const Work& work) {
     }
     const std::uint32_t threads      = work.pool ? work.pool->threads() : 1;
     const std::vector<float>& scales = gate_up_scales_.at(work.layer);
-    auto tasks                       = row_tasks(parts, threads, 32);
+    // Six tasks per thread instead of three: this pool spans performance and efficiency
+    // cores of about a third the speed, so finer claims shorten the slowest-worker's tail
+    // (Sluice's 32-row chunk stealing; the gate phase's 32-row quantum already matches it).
+    auto tasks = row_tasks(parts, threads, 32, 6);
     run(work.pool, tasks.size(), [&](std::size_t index) {
         const RowTask& task = tasks[index];
         Job& job            = jobs_[task.part];
@@ -155,7 +158,7 @@ ExpertCpuProducts::Done CpuExperts::compute(const Work& work) {
     const auto rows_done = work.pool ? work.pool->finished() : Clock::now();
     const auto middle    = Clock::now();
     const RowPart down{hidden_, cost};
-    tasks = row_tasks(std::span(&down, 1), threads, kRowQuantum);
+    tasks = row_tasks(std::span(&down, 1), threads, kRowQuantum, 6);
     run(work.pool, tasks.size(), [&](std::size_t index) {
         const int begin = tasks[index].begin;
         const int end   = tasks[index].end;
