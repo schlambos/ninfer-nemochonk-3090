@@ -1984,14 +1984,14 @@ struct Executor::Impl {
                 transport.cpu.bg_fills_per_token = 1;
                 transport.cpu.bg_fill_max_bytes  = 8ULL << 20;
                 transport.cpu.pace_rounds        = true;
-                // Tier policy from the donor grid replayed offline on this model's routing
-                // profile (Sluice's continuous-LRFU direction - faster forgetting, less
-                // admission hysteresis than the stock 0.95 / 1.5x + 2, which Sluice measured
-                // freezing a small cache; Basalt-Ada's 256-token half-life mapped worst and
-                // Strata's 0.7 churned copies this host pays for): decay 0.90, 1.25x + 1.
-                transport.tier.decay      = 0.90F;
-                transport.tier.gain_ratio = 1.25F;
-                transport.tier.min_gain   = 1.0F;
+                // Stock tier policy (decay 0.95, 1.5x + 2). The deep-port donor-grid
+                // values (0.90 / 1.25x + 1) measured negative in isolation on this
+                // host (sustained hit 83.6% -> 80.5%, round bytes 11.34 -> 38.40 GB,
+                // bg fills 188 -> 0) and are reverted; the assignments restate the
+                // ExpertTier defaults explicitly at this gate.
+                transport.tier.decay      = 0.95F;
+                transport.tier.gain_ratio = 1.5F;
+                transport.tier.min_gain   = 2.0F;
             }
         }
         for (const auto& source : sources) { delivered_experts += source.experts.size(); }
