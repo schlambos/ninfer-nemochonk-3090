@@ -505,7 +505,12 @@ struct ExpertDelivery::Impl {
     std::atomic<bool> stopping{false};
     std::atomic<std::uint32_t> finished{0}; // the last request whose service, post work included, ended
     std::thread service;
-    mutable std::mutex mutex;
+    // Guards failure, counters and allocation (read by stats()/memory() off the service
+    // thread). Recursive: shrink_cache()/grow_cache() hold it across shrink()/grow(),
+    // whose land()/cancel_bg_queued() publish those same counters through
+    // set_bg_pending()/set_lent_count()/add(); with a plain mutex a shrink that lands
+    // or cancels a background fill self-deadlocks.
+    mutable std::recursive_mutex mutex;
     std::exception_ptr failure;
     ExpertDeliveryStats counters;
     ExpertDeliveryMemory allocation;
