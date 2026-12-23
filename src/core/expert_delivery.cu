@@ -74,6 +74,12 @@ constexpr std::size_t kRoundSegments = 256;
 constexpr std::uint64_t kRoundFileBytes = 8ULL << 20;
 // A batch of the copies that bring in the next layer's bank, of which two are in flight at most.
 constexpr std::uint64_t kAheadBytes = 32ULL << 20;
+// A wide call of at most this many pairs without the CPU's operands (a thinking-control feed, a
+// short prompt tail) is small: its routes carry too little signal to re-place the cache or to
+// speculate the next layer's bank, and its visits keep one bank so the other's lent slots - the
+// decode cache the surrounding generation built - survive it. Larger wide calls keep the stock
+// two-bank order, prompt learning and prefetch.
+constexpr std::uint32_t kSmallWidePairs = 512;
 
 // needed[e] of a call: its pairs routed to expert e, and whether the table entry the split read
 // lies in the persistent cache.
@@ -489,6 +495,7 @@ struct ExpertDelivery::Impl {
     int call_bank               = 0;
     bool call_wide              = false;
     bool call_cpu_operands      = false;
+    bool call_small_wide        = false;
     std::vector<unsigned char> call_routed, call_cpu;
     std::vector<std::uint32_t> call_count;
     std::vector<Piece> pieces;
@@ -1955,15 +1962,23 @@ struct ExpertDelivery::Impl {
         // A call that came with the CPU's operands (a decode or verification call on the products
         // the CPU reproduces) leaves the CPU its share of the misses however many experts it routes.
         const bool cpu_operands = layer.cpu && (request.flags & kCpuCall);
+        const bool small_wide   = wide && !cpu_operands && request.width <= kSmallWidePairs;
         const int held = bank_holding(li);
         int k = held;
         if (wide && per_bank) {
-            // The wide call's bank: a lent one is taken back first.
-            if (k < 0) { k = pick_bank(-1); }
+            // The wide call's bank: a lent one is taken back first. A small wide call fills the
+            // bank that is not lent while one is, visit after visit, so the lent bank's slots
+            // stay the decode cache they were; it gives up the next layer's prefetched bank
+            // (post work skips it too), whose overlap a call this short barely uses.
+            if (k < 0) {
+                k = small_wide && bank_state.size() == 2 && bank_lent[0] != bank_lent[1]
+                        ? (bank_lent[0] ? 1 : 0)
+                        : pick_bank(-1);
+            }
             if (bank_lent[std::size_t(k)]) { reclaim_bank(k, delta); }
             // When a full layer resumes a known prompt order, the next layer needs the
             // other bank. Take it back before this call binds any of its lent rows.
-            if (bank_state.size() == 2 && bank_lent[std::size_t(1 - k)] &&
+            if (bank_state.size() == 2 && bank_lent[std::size_t(1 - k)] && !small_wide &&
                 routes == std::uint32_t(experts) && layer.successor >= 0 && !cpu_operands) {
                 reclaim_bank(1 - k, delta);
             }
@@ -2049,6 +2064,7 @@ struct ExpertDelivery::Impl {
         call_bank = (held >= 0 || !to_bank.empty()) ? k : -1;
         call_wide         = wide;
         call_cpu_operands = cpu_operands;
+        call_small_wide   = small_wide;
         if (!to_bank.empty()) { fill_bank(k, li, to_bank); }
         const bool timed = options.cpu.balance && !cpu.empty() && !pieces.empty();
         const auto copied_before = delta.copied_bytes;
@@ -2114,7 +2130,10 @@ struct ExpertDelivery::Impl {
         }
         const std::size_t li = call_layer;
         auto& layer = layers[li];
-        if (options.top_k != 0 && pool_of(li).count != 0) {
+        // A small wide call's routes stay out of the tier: joined and settled, a control feed's
+        // near-uniform experts would evict the surrounding decode's hot set at the reply's first
+        // token, for a placement the decode's own rounds reach within a few passes anyway.
+        if (!call_small_wide && options.top_k != 0 && pool_of(li).count != 0) {
             std::lock_guard lock(mutex);
             tier->prompt(li, std::span(call_count.data(), layer.source.experts.size()),
                          float(options.top_k));
@@ -2145,9 +2164,12 @@ struct ExpertDelivery::Impl {
         }
         // A wide call with the CPU's operands does not bring in the next layer's bank: the next
         // call's misses are then split between the CPU and the bus by the measured times (a
-        // decode round of many requests), where the whole layer would cross the bus.
+        // decode round of many requests), where the whole layer would cross the bus. A small
+        // wide call does not either: the bank it would fill is the lent decode cache its visits
+        // preserve, and its own short compute hides little of the next layer's copies.
         // Its copies have a stream of their own, so the calls that follow do not wait for them.
-        if (bank_state.size() == 2 && layer.successor >= 0 && !call_cpu_operands) {
+        if (bank_state.size() == 2 && layer.successor >= 0 && !call_cpu_operands &&
+            !call_small_wide) {
             const auto next = std::size_t(layer.successor);
             const bool held = std::any_of(bank_state.begin(), bank_state.end(),
                                           [&](const Bank& b) { return b.layer == std::int64_t(next); });
