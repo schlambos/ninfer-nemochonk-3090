@@ -183,7 +183,11 @@ struct HostCopies {
 
 // One block: a shared histogram of the call's experts, then each pair's cached/missing id and each
 // set's experts (their count, then the experts ascending) by the table entry the expert has now.
-// It writes the mask and `copies` into mapped host memory and publishes the request itself.
+// It writes the mask and `copies` into mapped host memory and publishes the request itself in
+// two halves: the mask and the copies first (publish_inputs), so the service thread starts on
+// the call's misses and CPU share while this kernel finishes the device-side lists and pair
+// sets below, then publish_final. The service overwrites none of those outputs and uploads no
+// table until the final half (Impl::wait_split_final), so the split it acts on is the mask's.
 // Tables change only at missing entries or at experts absent from this call, so cached consumers
 // can read them while the host prepares the rest. An entry in a lent bank (`lent`: [bank][low,
 // high), empty when not lent) hits in a narrow call only: a wide call, which routes half the
@@ -220,19 +224,49 @@ __global__ void split_routes(const std::int32_t* ids, std::uint32_t pairs, int e
         return !wide && ((address >= lent_low[0] && address < lent_high[0]) ||
                          (address >= lent_low[1] && address < lent_high[1]));
     };
+    // The host mask first: each routed expert's count and hit, the hit kept in its count's
+    // top bit for the sets and pairs below (the same expert-to-thread mapping the ballot
+    // passes use, so no count crosses threads before the sync at the copies).
+    for (int e = threadIdx.x; e < experts; e += blockDim.x) {
+        const std::uint32_t count = counts[e];
+        const bool in_cache       = count != 0 && hit(tables[e]);
+        needed[e] = count == 0 ? 0u : (count & kCountMask) | (in_cache ? kHit : kMiss);
+        if (in_cache) { counts[e] = count | kInCache; }
+    }
+    __syncthreads();
+    // 16-byte words where both ends and the length allow, else 4-byte words or bytes: a warp's
+    // writes into mapped memory cross the bus as fewer, wider writes.
+    for (int c = 0; c < 1 + kCpuInputs; ++c) {
+        const std::byte* source = copies.source[c];
+        std::byte* target       = copies.target[c];
+        const std::uint32_t n   = copies.bytes[c];
+        const auto ends = reinterpret_cast<std::uintptr_t>(source) |
+                          reinterpret_cast<std::uintptr_t>(target) | n;
+        if ((ends & 15) == 0) {
+            for (std::uint32_t i = threadIdx.x; i < n / 16; i += blockDim.x) {
+                reinterpret_cast<uint4*>(target)[i] = reinterpret_cast<const uint4*>(source)[i];
+            }
+        } else if ((ends & 3) == 0) {
+            for (std::uint32_t i = threadIdx.x; i < n / 4; i += blockDim.x) {
+                reinterpret_cast<std::uint32_t*>(target)[i] =
+                    reinterpret_cast<const std::uint32_t*>(source)[i];
+            }
+        } else {
+            for (std::uint32_t i = threadIdx.x; i < n; i += blockDim.x) { target[i] = source[i]; }
+        }
+    }
+    // The host reads the mask and the copies once it sees the inputs-ready half.
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0) { handshake::publish_inputs(mailbox, tag, pairs, flags); }
     // Each warp ballots its experts of a block-wide pass; earlier warps and passes place them.
-    // A routed expert's count keeps its hit in the top bit for the pairs below.
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     for (int first = 0; first < experts; first += blockDim.x) {
         const int e               = first + threadIdx.x;
         const std::uint32_t count = e < experts ? counts[e] : 0;
-        const bool in_cache       = count != 0 && hit(tables[e]);
+        const bool in_cache       = (count & kInCache) != 0;
         const unsigned hits       = __ballot_sync(~0u, in_cache);
         const unsigned misses     = __ballot_sync(~0u, count != 0 && !in_cache);
-        if (e < experts) {
-            needed[e] = count == 0 ? 0u : (count & kCountMask) | (in_cache ? kHit : kMiss);
-            if (in_cache) { counts[e] = count | kInCache; }
-        }
         if (lane == 0) {
             sets[0][warp] = __popc(hits);
             sets[1][warp] = __popc(misses);
@@ -267,34 +301,12 @@ __global__ void split_routes(const std::int32_t* ids, std::uint32_t pairs, int e
         cached[p]  = cached_pair ? e : -1;
         missing[p] = valid && !cached_pair ? e : -1;
     }
-    // 16-byte words where both ends and the length allow, else 4-byte words or bytes: a warp's
-    // writes into mapped memory cross the bus as fewer, wider writes.
-    for (int c = 0; c < 1 + kCpuInputs; ++c) {
-        const std::byte* source = copies.source[c];
-        std::byte* target       = copies.target[c];
-        const std::uint32_t n   = copies.bytes[c];
-        const auto ends = reinterpret_cast<std::uintptr_t>(source) |
-                          reinterpret_cast<std::uintptr_t>(target) | n;
-        if ((ends & 15) == 0) {
-            for (std::uint32_t i = threadIdx.x; i < n / 16; i += blockDim.x) {
-                reinterpret_cast<uint4*>(target)[i] = reinterpret_cast<const uint4*>(source)[i];
-            }
-        } else if ((ends & 3) == 0) {
-            for (std::uint32_t i = threadIdx.x; i < n / 4; i += blockDim.x) {
-                reinterpret_cast<std::uint32_t*>(target)[i] =
-                    reinterpret_cast<const std::uint32_t*>(source)[i];
-            }
-        } else {
-            for (std::uint32_t i = threadIdx.x; i < n; i += blockDim.x) { target[i] = source[i]; }
-        }
-    }
-    // The host reads the mask and the copies once it sees the request.
     __threadfence_system();
     __syncthreads();
     if (threadIdx.x == 0) {
         cached_experts[0]  = std::int32_t(listed[0]);
         missing_experts[0] = std::int32_t(listed[1]);
-        handshake::publish(mailbox, tag, pairs, flags);
+        handshake::publish_final(mailbox);
     }
 }
 
@@ -521,6 +533,17 @@ struct ExpertDelivery::Impl {
     bool call_wide              = false;
     bool call_cpu_operands      = false;
     bool call_small_wide        = false;
+    // The served call's handshake sequence and whether its split's final half has been
+    // seen: serve() starts at the inputs-ready half and waits for the final half before
+    // overwriting the split's device outputs or uploading tables it reads.
+    std::uint32_t call_sequence = 0;
+    bool call_final_seen        = true;
+
+    void wait_split_final() {
+        if (call_final_seen) { return; }
+        while (!handshake->final_ready(call_sequence)) { spin_hint(); }
+        call_final_seen = true;
+    }
     // Whether the served call computed CPU products or issued demand copies, the decode passes
     // since CPU-miss counts last halved, bounded per-token background candidates, reserved
     // background fills awaiting post(), and end-of-token slack measurements.
@@ -2307,6 +2330,9 @@ struct ExpertDelivery::Impl {
         if (used > options.cpu.product_bytes) {
             throw std::logic_error("expert delivery: CPU products exceed their buffer");
         }
+        // The split's own writes to these buffers precede its final half; overwrite them
+        // only past it (the CPU products above ran from the inputs-ready half alone).
+        wait_split_final();
         // The missing set without the CPU's experts: per pair, then as a list.
         auto* missing = static_cast<std::int32_t*>(host_missing->data());
         auto* listed      = missing + options.pair_capacity;
@@ -2345,6 +2371,8 @@ struct ExpertDelivery::Impl {
     }
 
     void serve(const CudaHostHandshake::Request& request) {
+        call_sequence   = request.sequence;
+        call_final_seen = false;
         const auto started = std::chrono::steady_clock::now();
         ExpertDeliveryStats delta;
         const std::size_t li = request.tag;
@@ -2600,6 +2628,7 @@ struct ExpertDelivery::Impl {
                      cudaMemcpyHostToDevice);
             ranges_dirty = false;
         }
+        wait_split_final();
         upload_tables();
         step("serving, copies by kernel: launching the call's copy kernel",
              "serving, copies by the copy engine: launching the call's copies");
@@ -2788,6 +2817,7 @@ struct ExpertDelivery::Impl {
         }
         discard_transfers();
         if (request) {
+            while (!handshake->final_ready(request->sequence)) { spin_hint(); }
             // Captured decode can finish safely; the caller checks before publishing output.
             if (copy_kernel) {
                 try {
@@ -2824,7 +2854,7 @@ struct ExpertDelivery::Impl {
         std::uint32_t served = 0;
         auto active_until = std::chrono::steady_clock::now();
         while (!stopping.load(std::memory_order_acquire)) {
-            const auto request = handshake->pending(served);
+            const auto request = handshake->pending_inputs(served);
             const auto now     = std::chrono::steady_clock::now();
             if (spinning && now >= cpu_until) {
                 pool->spin(false);
@@ -2832,11 +2862,13 @@ struct ExpertDelivery::Impl {
             }
             if (!request) {
                 if (now < active_until) {
-                    for (int spin = 0; spin < 256 && !handshake->pending(served).has_value();
+                    for (int spin = 0; spin < 256 && !handshake->pending_inputs(served).has_value();
                          ++spin) {
                         spin_hint();
                     }
-                    if (!handshake->pending(served).has_value()) { std::this_thread::yield(); }
+                    if (!handshake->pending_inputs(served).has_value()) {
+                        std::this_thread::yield();
+                    }
                 } else {
                     std::this_thread::sleep_for(std::chrono::microseconds(20));
                 }

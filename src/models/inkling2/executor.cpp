@@ -383,8 +383,18 @@ struct Executor::Impl {
     std::unique_ptr<PinnedHostBuffer> h_staging;
     std::unique_ptr<CudaCompletionEvent> staged;
     DeviceBuffer logits_bf16;
+    // Beside an elastic expert cache the workspace arena is non-owning over this
+    // fixed-address growable region (declared first so the arena dies before it): a
+    // decode call's planned prefix (workspace_baseline) stays mapped between prompts
+    // and the prompt-sized tail's pages hold expert slots instead. Empty otherwise.
+    GrowableRegion workspace_region;
     std::unique_ptr<WorkspaceArena> workspace;
     std::size_t workspace_bytes = 0;
+    std::size_t workspace_baseline = 0;
+    bool workspace_elastic = false, workspace_full = true;
+    // A prompt span's borrowed buffers held across consecutive spans until the first
+    // decode call gives them back (release_prompt_memory).
+    DeviceBuffer span_held;
     std::uint64_t kv_bytes      = 0;
     int decode_splits_full = 1, decode_splits_sliding = 1;
     std::map<std::uint32_t, GraphEntry> graphs;
@@ -778,7 +788,43 @@ struct Executor::Impl {
                     "prompt chunk");
             }
         }
-        workspace = std::make_unique<WorkspaceArena>(workspace_bytes);
+        // The Mistral 5 fixed-workspace borrow (a2fe6867f, 585f17951) adapted to this
+        // arena: beside an elastic expert cache, reserve the workspace's whole address
+        // range and map only a decode call's planned prefix, so plan_delivery below
+        // sizes the expert cache into the tail's physical pages too. A prompt call maps
+        // the tail back (ensure_workspace_full, shrinking the cache as back() does for
+        // the KV caches) and holds it across consecutive prompt calls; the first decode
+        // call gives it back and regrows the cache (release_prompt_memory). Drafters
+        // and the vision tower keep the fixed arena: the decode-row plan does not
+        // cover their calls.
+        workspace_elastic = growing && !tower && !options.dspine && !options.dflash2 &&
+                            !options.dspark && !model.expert_banks().empty() &&
+                            vmm::granularity(device_id) != 0;
+        if (workspace_elastic) {
+            workspace_region = GrowableRegion(workspace_bytes, {.device = device_id});
+            // A verification holds at most kMaxVectorColumns rows in all, a decode step
+            // at most decode_rows(): the prefix covers the wider of the two.
+            const std::size_t baseline_rows =
+                std::max<std::size_t>(std::size_t(decode_rows()),
+                                      std::size_t(gguf::kMaxVectorColumns));
+            workspace_baseline =
+                std::min(workspace_bytes, round_up(plan_workspace_for(baseline_rows),
+                                                   workspace_region.granule()));
+            if (!workspace_region.map(0, workspace_baseline)) {
+                throw InsufficientMemory(
+                    "Inkling 2: no device memory for the decode workspace prefix");
+            }
+            workspace_full = workspace_baseline >= workspace_bytes;
+            workspace      = std::make_unique<WorkspaceArena>(
+                DeviceSpan{workspace_region.data(), workspace_bytes});
+            std::fprintf(stderr,
+                         "Inkling 2: elastic workspace %zu MiB at a fixed address, %zu MiB "
+                         "mapped for decode, %zu MiB lent to the expert cache between prompts\n",
+                         workspace_bytes >> 20, workspace_baseline >> 20,
+                         (workspace_bytes - workspace_baseline) >> 20);
+        } else {
+            workspace = std::make_unique<WorkspaceArena>(workspace_bytes);
+        }
         if (options.dspine || options.dflash2) { make_spine(); }
         allocate_expert_peers();
         if (!model.expert_banks().empty()) { plan_delivery(); }
@@ -1802,6 +1848,40 @@ struct Executor::Impl {
         delivery->grow_cache();
     }
 
+    // Before a prompt-shaped call beside an elastic workspace: the tail mapped again,
+    // the expert cache giving memory back as it does for the KV caches in back(). Held
+    // across consecutive prompt calls. Outside capture (prompt calls run eagerly).
+    void ensure_workspace_full() {
+        if (!workspace_elastic || workspace_full) { return; }
+        CUDA_CHECK(ninfer::wait_for_stream(stream));
+        const std::size_t need = workspace_bytes - workspace_baseline;
+        std::size_t free = 0, total = 0;
+        CUDA_CHECK(cudaMemGetInfo(&free, &total));
+        if (delivery && free < need + launch_reserve()) {
+            delivery->shrink_cache(need + launch_reserve() - free);
+        }
+        while (!workspace_region.map(workspace_baseline, need)) {
+            if (!delivery || delivery->shrink_cache(std::max(need, std::size_t(64) << 20)) == 0) {
+                throw InsufficientMemory(
+                    "Inkling 2: no device memory left to map the workspace tail");
+            }
+        }
+        workspace_full = true;
+    }
+
+    // At the first decode-shaped call after a prompt: any held span buffers and the
+    // workspace tail go back to the expert cache, which regrows into them. The decode
+    // graphs captured against the fixed workspace address stay valid: a decode or
+    // verification call's allocations lie within the mapped prefix by the plan above.
+    void release_prompt_memory() {
+        if (span_held.p) { give_back(span_held); }
+        if (!workspace_elastic || !workspace_full) { return; }
+        CUDA_CHECK(ninfer::wait_for_stream(stream));
+        workspace_region.unmap(workspace_baseline, workspace_bytes - workspace_baseline);
+        workspace_full = false;
+        if (delivery) { delivery->grow_cache(); }
+    }
+
     void plan_delivery() {
         std::vector<ExpertDeliveryLayer> sources;
         for (const auto& bank : model.expert_banks()) { sources.push_back(bank.delivery); }
@@ -2320,7 +2400,13 @@ struct Executor::Impl {
     }
 
     std::size_t plan_workspace() const {
-        const std::size_t t = max_moe_tokens();
+        return plan_workspace_for(std::size_t(max_moe_tokens()));
+    }
+
+    // The workspace a call of `t` MoE tokens can reach, by the same terms as the largest
+    // call's plan (every t-sized term below is nondecreasing in t): a decode or
+    // verification call stays within plan_workspace_for(decode_rows()).
+    std::size_t plan_workspace_for(std::size_t t) const {
         const std::size_t h = hidden;
         const std::size_t q_floats = std::size_t(query_heads) * kD;
         const std::size_t width    = config.moe_intermediate_size;
@@ -4098,6 +4184,7 @@ struct Executor::Impl {
             throw std::invalid_argument("inkling2 forward: context capacity exceeded");
         }
         back(sequence, first + std::uint32_t(t));
+        ensure_workspace_full();
         std::vector<std::int32_t> pos(t), starts;
         for (int i = 0; i < t; ++i) { pos[i] = std::int32_t(first) + i; }
         if (branching) {
@@ -4199,10 +4286,19 @@ struct Executor::Impl {
             throw std::invalid_argument("inkling2 forward: context capacity exceeded");
         }
         back(sequence, start + std::uint32_t(n));
-        DeviceBuffer borrowed;
+        ensure_workspace_full();
+        // The span's buffers held across consecutive spans (585f17951's held borrowed
+        // span, adapted) instead of a shrink/grow cycle per span: reuse is ordered
+        // behind the last span's work on the stream, and release_prompt_memory() at
+        // the first decode call gives them back.
+        DeviceBuffer* borrowed = nullptr;
         if (span_borrow) {
-            borrowed = borrow_span(std::uint32_t(n));
-            if (!borrowed.p) {
+            if (span_held.p && span_held.bytes < span_buffers(std::size_t(n))) {
+                give_back(span_held);
+            }
+            if (!span_held.p) { span_held = borrow_span(std::uint32_t(n)); }
+            borrowed = &span_held;
+            if (!borrowed->p) {
                 // The cache cannot lend the span's buffers now: its chunks one after another,
                 // which compute the same bits.
                 if (score.take != nullptr) {
@@ -4224,8 +4320,8 @@ struct Executor::Impl {
         auto scope        = workspace->scope();
         std::size_t taken = 0;
         const auto take   = [&](std::size_t bytes) -> void* {
-            if (!borrowed.p) { return workspace->alloc_bytes(bytes).data; }
-            void* at = static_cast<std::byte*>(borrowed.p) + taken;
+            if (!borrowed) { return workspace->alloc_bytes(bytes).data; }
+            void* at = static_cast<std::byte*>(borrowed->p) + taken;
             taken += round_up(bytes, kAlign);
             return at;
         };
@@ -4273,7 +4369,6 @@ struct Executor::Impl {
             final_head(call, call.t, 0, call.t, logits_out());
             score.hand(at, row_logits(std::size_t(call.t)));
         }
-        give_back(borrowed);
         positions[sequence]  = start + std::uint32_t(n);
         ring_floor[sequence] = start + std::uint32_t(n);
     }
@@ -4343,6 +4438,7 @@ struct Executor::Impl {
         for (const CallPiece& pc : pieces) {
             back(pc.sequence, std::uint32_t(pc.first + pc.t));
         }
+        ensure_workspace_full();
         const int t = int(tokens.size());
         stage(tokens, pos, {});
         workspace->reset();
@@ -4557,6 +4653,7 @@ struct Executor::Impl {
             pos[i] = std::int32_t(positions[sequences[i]]);
             seq[i] = std::int32_t(sequences[i]);
         }
+        release_prompt_memory();
         for (int i = 0; i < b; ++i) { back(sequences[i], positions[sequences[i]] + 1); }
         stage(tokens, pos, seq);
         // Steps of more rows than the vector kernels take launch without a graph.
@@ -4608,6 +4705,7 @@ struct Executor::Impl {
                 seq[at] = std::int32_t(s);
             }
         }
+        release_prompt_memory();
         for (int j = 0; j < n; ++j) { back(sequences[j], positions[sequences[j]] + row_widths[j]); }
         stage(tokens, pos, seq);
         // A full visit's attention reads each key tile once for up to four rows of a sequence.

@@ -90,7 +90,8 @@ std::string CudaHostHandshake::describe() const {
     };
     const std::int64_t since = phase_since_ns_.load(std::memory_order_relaxed);
     return owner_ + ": requested " + word(box.requested) + " (tag " + std::to_string(box.tag) +
-           ", width " + std::to_string(box.width) + "), prepared " + word(box.prepared) +
+           ", width " + std::to_string(box.width) + "), inputs " + word(box.inputs_ready) +
+           ", prepared " + word(box.prepared) +
            ", completed " + word(box.completed) + ", retired " + word(box.retired) +
            ", released " + word(box.released) + "; " + phase_.load(std::memory_order_acquire) +
            " for " + std::to_string((steady_ns() - since) / 1'000'000'000) + " s";
@@ -145,6 +146,17 @@ std::optional<CudaHostHandshake::Request> CudaHostHandshake::pending(std::uint32
     const auto sequence = Atomic(box.requested).load(cuda::memory_order_acquire);
     if (sequence == last) { return std::nullopt; }
     return Request{sequence, box.tag, box.width, box.flags};
+}
+std::optional<CudaHostHandshake::Request>
+CudaHostHandshake::pending_inputs(std::uint32_t last) const noexcept {
+    auto& box = *static_cast<Mailbox*>(host_);
+    const auto sequence = Atomic(box.inputs_ready).load(cuda::memory_order_acquire);
+    if (sequence == last) { return std::nullopt; }
+    return Request{sequence, box.tag, box.width, box.flags};
+}
+bool CudaHostHandshake::final_ready(std::uint32_t sequence) const noexcept {
+    return Atomic(static_cast<Mailbox*>(host_)->requested).load(cuda::memory_order_acquire) ==
+           sequence;
 }
 void CudaHostHandshake::prepared(std::uint32_t sequence) noexcept {
     Atomic(static_cast<Mailbox*>(host_)->prepared).store(sequence, cuda::memory_order_release);
