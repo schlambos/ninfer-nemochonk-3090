@@ -39,6 +39,8 @@ struct Options {
     // MMQ integer kernels, Q8_0 weights against Q8_1 inputs.
     bool fast_prefill{};
     std::shared_ptr<RouteTrace> trace;
+    // --engram-graft PATH: the cross-tokenizer Engram graft sidecar. Empty: off.
+    std::string engram_graft;
 };
 
 struct Memory {

@@ -1,4 +1,5 @@
 #include "models/mistral5/executor.h"
+#include "models/mistral5/engram_graft.h"
 
 #include "core/decode_graph.h"
 #include "models/weight_read_ahead.h"
@@ -219,6 +220,9 @@ struct Executor::Impl {
     bool fp16; // wide calls on FP16 tensor cores (Volta, Turing)
     Memory memory;
     Blas blas;
+    // --engram-graft: the donor table, both tokenizers and the adapter weights. Null without
+    // the flag, and every grafted path below is skipped when it is null.
+    std::unique_ptr<EngramGraft> graft;
     // Beside an automatic cache of host or disk experts the attention caches grow with their
     // sequences, and the expert cache is elastic (ExpertDeliveryOptions::elastic): it gives memory
     // back when a sequence needs more rows and takes it again when one is reset.
@@ -448,6 +452,14 @@ struct Executor::Impl {
         reserve(handle_workspace, 8U << 20);
         check_blas(cublasSetStream(blas.handle, stream));
         check_blas(cublasSetWorkspace(blas.handle, handle_workspace.p, handle_workspace.bytes));
+        if (!options.engram_graft.empty()) {
+            graft = std::make_unique<EngramGraft>(options.engram_graft, model, options.sequences,
+                                                  blas.handle);
+            std::fprintf(stderr,
+                         "Mistral 5: Engram graft, %.1f MiB VRAM, %.1f MiB host, %d slot(s)\n",
+                         double(graft->device_bytes()) / 1048576.0,
+                         double(graft->host_bytes()) / 1048576.0, graft->meta().n_slots);
+        }
         if (!tensor_cores) { reserve(products32, kernels::product_space * sizeof(float)); }
         if (options.fast_prefill && integer_dense()) {
             std::int64_t most = 0;
@@ -1846,7 +1858,12 @@ struct Executor::Impl {
         };
         keeps_decoded  = model.coded && n > chunk;
         integer_layers = options.fast_prefill && prompting && q8_weights.p != nullptr;
-        for (const Layer& l : model.layers) {
+        for (std::size_t index = 0; index < model.layers.size(); ++index) {
+            const Layer& l = model.layers[index];
+            if (graft) {
+                const int slot = graft->slot_for_layer(int(index));
+                if (slot >= 0) { graft->apply(slot, residual, n, 1e-5F, stream); }
+            }
             decoded.clear();
             decoded_end = 0;
             rounded.clear();
@@ -2005,6 +2022,12 @@ struct Executor::Impl {
             CUDA_CHECK(cudaMemcpyAsync(position.p, at.data(), step_chunks * sizeof(int),
                                        cudaMemcpyHostToDevice, stream));
         }
+        if (graft) {
+            graft->observe(slot, input, seq.position);
+            const std::array<EngramSeg, 1> segs{
+                EngramSeg{slot, 0, n, 0, std::int64_t(seq.position)}};
+            graft->begin_call(input, segs);
+        }
         const int staged = stage_rows(input);
         const auto t_launch0 = time_decode ? SteadyClock::now() : SteadyClock::time_point{};
         if (time_decode) {
@@ -2014,7 +2037,8 @@ struct Executor::Impl {
                         .count()),
                 std::memory_order_relaxed);
         }
-        if (slot == 0 && !staged && !first && rows == input.size() && input.size() <= graphs.size() &&
+        if (!graft && slot == 0 && !staged && !first && rows == input.size() &&
+            input.size() <= graphs.size() &&
             (n == 1 || (verifies && !seq.trail_offset)) && seq.next_image == seq.items.size()) {
             graphs[n - 1].launch(stream);
             if (time_decode) {
@@ -2039,6 +2063,7 @@ struct Executor::Impl {
                 stat_eager_launch_calls.fetch_add(1, std::memory_order_relaxed);
             }
         }
+        if (graft) { graft->end_call(); }
         if (borrowed) {
             const bool keep_span_after =
                 prompt_active && !verifies && rows == 0 && trail_idle_for_span(verifies);
@@ -2088,7 +2113,23 @@ struct Executor::Impl {
                                        cudaMemcpyHostToDevice, stream));
             CUDA_CHECK(cudaMemcpyAsync(position.p, at.data(), count * sizeof(int),
                                        cudaMemcpyHostToDevice, stream));
+            if (graft) {
+                std::vector<EngramSeg> segs;
+                segs.reserve(static_cast<std::size_t>(count));
+                for (int j = 0; j < count; ++j) {
+                    const std::uint32_t slot = slots[first + static_cast<std::size_t>(j)];
+                    const Part& part         = parts[j];
+                    graft->observe(slot,
+                                   ids.subspan(static_cast<std::size_t>(part.first),
+                                               static_cast<std::size_t>(part.n)),
+                                   static_cast<std::uint32_t>(at[j]));
+                    segs.push_back(
+                        EngramSeg{slot, part.first, part.n, part.first, std::int64_t(at[j])});
+                }
+                graft->begin_call(ids, segs);
+            }
             run(Parts(parts).first(count), n, limit, n, int(row), stage_rows(ids));
+            if (graft) { graft->end_call(); }
             for (int j = 0; j < count; ++j) {
                 parts[j].sequence->position += std::uint32_t(parts[j].n);
             }
@@ -2258,7 +2299,7 @@ void Executor::warm_up() {
                          p.stream);
     CUDA_CHECK(ninfer::wait_for_stream(p.stream));
     for (std::uint32_t i = 0; i < options().sequences; ++i) { reset(i); }
-    if (options().cuda_graphs) {
+    if (options().cuda_graphs && !p.graft) {
         CUDA_CHECK(ninfer::wait_for_stream(p.stream));
         const auto record = [&](auto&& body) {
             DecodeGraphDefinition definition;
@@ -2410,6 +2451,7 @@ void Executor::decode(Indices slots, Tokens input) {
 
 bool Executor::can_decode_chained(std::uint32_t slot) const noexcept {
     const auto& p = *impl_;
+    if (p.graft) { return false; } // grafted decode is eager: the rows are staged per token
     if (slot != 0 || slot >= p.sequences.size() || p.model.rows != nullptr ||
         p.model.mtp.has_value() || p.graphs.empty() || p.verification_trail.p == nullptr ||
         p.verification_trail.lent_bytes != 0 || p.span_held) {
