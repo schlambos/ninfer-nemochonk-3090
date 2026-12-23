@@ -171,7 +171,13 @@ EngramGraft::EngramGraft(const fs::path& path, const Model& model, std::uint32_t
     dev_rows_ = DeviceBuffer(kEngramTile * row_dim * sizeof(std::uint16_t));
     dev_keep_ = DeviceBuffer(kEngramTile * sizeof(float));
     dev_kv_   = DeviceBuffer(kEngramTile * (kEngramStreams + 1) * hidden * sizeof(float));
-    device_bytes_ += dev_rows_.bytes + dev_keep_.bytes + dev_kv_.bytes;
+    dev_gates_ = DeviceBuffer(kEngramTile * sizeof(float));
+    host_gates_.assign(kEngramTile, 0.0F);
+    device_bytes_ += dev_rows_.bytes + dev_keep_.bytes + dev_kv_.bytes + dev_gates_.bytes;
+    if (const char* path = std::getenv("NINFER_ENGRAM_TRACE"); path && *path) {
+        trace_.open(path, std::ios::out | std::ios::trunc);
+        trace_ << "# sequence position keep gate row_sum row_ids[24]\n";
+    }
 }
 
 EngramGraft::~EngramGraft() = default;
@@ -409,8 +415,8 @@ void EngramGraft::load_table() {
     scale_offset_  = base + s.at("data_offsets").at(0).get<std::uint64_t>();
 
     qwen4_exp::NgramReadOptions options;
-    options.residency    = qwen4_exp::NgramResidency::Disk;
-    options.io           = qwen4_exp::NgramIo::Buffered;
+    options.residency    = NgramResidency::Disk;
+    options.io           = NgramIo::Buffered;
     options.budget_bytes = spec_.ram_mib << 20;
     options.depth        = 64;
     options.dedupe       = true;
@@ -563,11 +569,17 @@ void EngramGraft::apply(int slot, float* residual, int rows, float rms_eps, cuda
     auto* host_rows = static_cast<std::uint16_t*>(host_rows_->data());
     auto* host_keep = static_cast<float*>(host_keep_->data());
     std::vector<std::int32_t> donor_ids;
+    std::vector<float> row_sums;
+    std::vector<std::int64_t> row_positions;
+    std::vector<std::uint32_t> row_sequences;
 
     for (int t0 = 0; t0 < rows; t0 += kEngramTile) {
         const int tn = std::min(kEngramTile, rows - t0);
         ids_scratch_.clear();
         row_ids_scratch_.assign(static_cast<std::size_t>(tn) * n_cols, -1);
+        row_sums.assign(static_cast<std::size_t>(tn), 0.0F);
+        row_positions.assign(static_cast<std::size_t>(tn), -1);
+        row_sequences.assign(static_cast<std::size_t>(tn), 0);
         std::fill(host_keep, host_keep + tn, 0.0F);
         const bool skip = spec_.prefill_only && rows == 1;
         if (!skip) {
@@ -579,6 +591,8 @@ void EngramGraft::apply(int slot, float* residual, int rows, float rms_eps, cuda
                 }
                 if (!seg) { continue; }
                 const std::int64_t position = seg->pos0 + (seg->tok_offset + (r - seg->row0));
+                row_positions[static_cast<std::size_t>(local)] = position;
+                row_sequences[static_cast<std::size_t>(local)] = seg->sequence;
                 const bool dead = !bridge(seg->sequence, position, call_tokens_, seg->pos0, donor_ids);
                 if (dead) {
                     ++dead_rows_;
@@ -618,8 +632,11 @@ void EngramGraft::apply(int slot, float* residual, int rows, float rms_eps, cuda
                     for (int blk = 0; blk < meta_.head_dim / 32; ++blk) {
                         const float scale = e8m0_to_float(s[blk]);
                         for (int j = 0; j < 32; ++j) {
+                            const float value =
+                                lut[w[blk * 32 + j]] * scale;
+                            row_sums[static_cast<std::size_t>(local)] += value;
                             out[static_cast<std::size_t>(c) * meta_.head_dim + blk * 32 + j] =
-                                float_to_half(lut[w[blk * 32 + j]] * scale);
+                                float_to_half(value);
                         }
                     }
                 }
@@ -631,7 +648,9 @@ void EngramGraft::apply(int slot, float* residual, int rows, float rms_eps, cuda
         CUDA_CHECK(cudaMemcpyAsync(dev_keep_.p, host_keep, static_cast<std::size_t>(tn) * sizeof(float),
                                    cudaMemcpyHostToDevice, stream));
         const float alpha = 1.0F, beta = 0.0F;
-        CUDA_CHECK(cublasSetStream(blas_, stream));
+        if (cublasSetStream(blas_, stream) != CUBLAS_STATUS_SUCCESS) {
+            throw std::runtime_error("engram graft: cuBLAS stream refused");
+        }
         const auto status = cublasGemmEx(blas_, CUBLAS_OP_T, CUBLAS_OP_N, static_cast<int>(kv_rows), tn,
                                          row_dim, &alpha, slot_[slot].kv.p, CUDA_R_16F, row_dim,
                                          dev_rows_.p, CUDA_R_16F, row_dim, &beta, dev_kv_.p, CUDA_R_32F,
@@ -645,8 +664,26 @@ void EngramGraft::apply(int slot, float* residual, int rows, float rms_eps, cuda
                            static_cast<const float*>(dev_keep_.p), tn, hidden, rms_eps, slot_[slot].tau,
                            slot_[slot].alpha, spec_.stream_mask[0], spec_.stream_mask[1],
                            spec_.stream_mask[2],
-                           residual + static_cast<std::size_t>(t0) * kEngramStreams * hidden, stream);
+                           residual + static_cast<std::size_t>(t0) * kEngramStreams * hidden,
+                           static_cast<float*>(dev_gates_.p), stream);
+        CUDA_CHECK(cudaMemcpyAsync(host_gates_.data(), dev_gates_.p,
+                                   static_cast<std::size_t>(tn) * sizeof(float),
+                                   cudaMemcpyDeviceToHost, stream));
         CUDA_CHECK(cudaStreamSynchronize(stream));
+        for (int local = 0; local < tn; ++local) {
+            const float gate = host_gates_[static_cast<std::size_t>(local)];
+            if (gate > 0.0F) { ++gate_fires_; }
+            if (trace_.is_open()) {
+                trace_ << row_sequences[static_cast<std::size_t>(local)] << ' '
+                       << row_positions[static_cast<std::size_t>(local)] << ' '
+                       << host_keep[local] << ' ' << gate << ' '
+                       << row_sums[static_cast<std::size_t>(local)];
+                const std::int32_t* ids =
+                    row_ids_scratch_.data() + static_cast<std::size_t>(local) * n_cols;
+                for (int c = 0; c < n_cols; ++c) { trace_ << ' ' << ids[c]; }
+                trace_ << '\n';
+            }
+        }
     }
 }
 

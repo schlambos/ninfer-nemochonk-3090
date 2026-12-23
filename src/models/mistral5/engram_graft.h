@@ -31,6 +31,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <span>
 #include <string>
@@ -176,7 +177,10 @@ private:
 
     // Staging for one tile.
     std::unique_ptr<PinnedHostBuffer> host_rows_, host_keep_;
-    DeviceBuffer dev_rows_, dev_keep_, dev_kv_;
+    DeviceBuffer dev_rows_, dev_keep_, dev_kv_, dev_gates_;
+    std::vector<float> host_gates_;
+    // NINFER_ENGRAM_TRACE=path: one line per applied row (position, keep, gate, row sum, row ids).
+    std::ofstream trace_;
     std::vector<std::uint64_t> ids_scratch_;
     std::vector<std::uint8_t> raw_weights_, raw_scales_;
     std::vector<std::int32_t> row_ids_scratch_;
@@ -187,8 +191,9 @@ private:
 };
 
 // The injection kernel (donor's `engram_graft_apply`), over kv [rows][(kStreams + 1) * width].
+// `gates` (optional, [rows]) receives each row's thresholded gate of the masked stream.
 void engram_graft_apply(const float* kv, const float* gate_w, const float* keep, int rows, int width,
                         float rms_eps, float tau, float alpha, float s0, float s1, float s2,
-                        float* streams, cudaStream_t stream);
+                        float* streams, float* gates, cudaStream_t stream);
 
 } // namespace ninfer::models::mistral5
