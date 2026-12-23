@@ -352,10 +352,12 @@ void CpuSpinPool::work(int cpu) {
             continue;
         }
         std::unique_lock lock(mutex_);
+        wake_line_.sleeping.fetch_add(1, std::memory_order_seq_cst);
         wake_.wait(lock, [&] {
             return wake_line_.stop.load() || wake_line_.spinning.load() ||
                    wake_line_.posted.load() != seen;
         });
+        wake_line_.sleeping.fetch_sub(1, std::memory_order_seq_cst);
     }
 }
 

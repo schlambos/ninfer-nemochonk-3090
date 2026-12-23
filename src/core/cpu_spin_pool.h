@@ -167,11 +167,19 @@ public:
         // A claim runs a job only when the run size names the ticket's generation.
         job_.size.store(generation << 32 | count, std::memory_order_release);
         ticket_.store(generation << 32, std::memory_order_release);
-        {
-            std::lock_guard lock(mutex_);
-            wake_line_.posted.store(generation, std::memory_order_release);
+        // Spinning workers poll `posted`, so posting needs no lock or notify while none
+        // sleeps. A worker counts itself in `sleeping` under the mutex before it waits and
+        // rechecks `posted` in its wait predicate (both sequentially consistent), so either
+        // its predicate sees this generation or the count below sees the sleeper: posting
+        // without the lock cannot lose the wakeup. Taking the lock before notifying orders
+        // the notify after a counted worker's wait entry.
+        wake_line_.posted.store(generation, std::memory_order_seq_cst);
+        if (wake_line_.sleeping.load(std::memory_order_seq_cst) != 0) {
+            {
+                std::lock_guard lock(mutex_);
+            }
+            wake_.notify_all();
         }
-        wake_.notify_all();
         // The jobs reference the caller's frame: a failing side still waits for them.
         std::exception_ptr side_failure;
         try {
@@ -202,6 +210,7 @@ private:
     struct alignas(64) WakeLine {
         std::atomic<std::uint64_t> posted{0}; // the latest run's generation
         std::atomic<bool> spinning{false}, stop{false};
+        std::atomic<unsigned> sleeping{0}; // workers in (or entering) the condition wait
     } wake_line_;
     // The run's job, read by every claim.
     struct alignas(64) JobLine {

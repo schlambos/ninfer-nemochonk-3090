@@ -539,6 +539,13 @@ struct ExpertDelivery::Impl {
     std::vector<std::uint32_t> call_count;
     std::vector<Piece> pieces;
     std::vector<std::pair<std::byte*, std::uint64_t>> zeroes;
+    // Per-call scratch of the service thread (serve() and the helpers it calls run only there),
+    // kept across calls so serving a decode call allocates nothing on its critical path.
+    ExpertOrder share_order;
+    std::vector<int> share_pairs;
+    std::vector<std::int32_t> share_out, serve_to_bank, serve_lent_taken;
+    std::vector<std::vector<const std::byte*>> cpu_blobs;
+    std::vector<FileRead> cpu_reads;
 
     Impl(const RankContext& r, std::vector<std::filesystem::path> paths,
          std::vector<ExpertDeliveryLayer> specs, ExpertDeliveryOptions o)
@@ -1628,6 +1635,11 @@ struct ExpertDelivery::Impl {
     // a later call: the call's cached pairs may still be reading that slot, which a miss of the
     // call would otherwise take once its expert left.
     void land(bool keep_hits = false, ExpertDeliveryStats* delta = nullptr) {
+        // One query per distinct event per call: a deferred batch shares its completion
+        // event and a completed event stays complete. Caching a not-ready answer for the
+        // rest of this call can only land that batch one call later, where its pending
+        // slots still count as misses, so no result changes.
+        std::vector<std::pair<cudaEvent_t, cudaError_t>> queried;
         std::vector<cudaEvent_t> done;
         bool bg_changed = false;
         for (auto it = deferred.begin(); it != deferred.end();) {
@@ -1637,7 +1649,19 @@ struct ExpertDelivery::Impl {
                 continue;
             }
             if (it->landed) {
-                const cudaError_t status = cudaEventQuery(it->landed);
+                cudaError_t status = cudaSuccess;
+                bool cached        = false;
+                for (const auto& [event, answer] : queried) {
+                    if (event == it->landed) {
+                        status = answer;
+                        cached = true;
+                        break;
+                    }
+                }
+                if (!cached) {
+                    status = cudaEventQuery(it->landed);
+                    queried.emplace_back(it->landed, status);
+                }
                 if (status == cudaErrorNotReady) {
                     ++it;
                     continue;
@@ -2150,10 +2174,11 @@ struct ExpertDelivery::Impl {
     // ties among equal pair counts order hottest-first by tier count so genuine demand copies pick
     // warmer misses without altering the measured CPU/GPU split count (never imposing a gpu_least
     // floor or redirecting CPU misses).
-    std::vector<std::int32_t> cpu_share(std::size_t li, const std::uint32_t* needed, int held,
-                                        bool hottest_first) {
+    const std::vector<std::int32_t>& cpu_share(std::size_t li, const std::uint32_t* needed,
+                                               int held, bool hottest_first) {
         const auto& layer = layers[li];
-        ExpertOrder order;
+        ExpertOrder& order = share_order;
+        order.clear();
         for (int e = 0; e < int(layer.source.experts.size()); ++e) {
             if (!(needed[e] & kMiss)) { continue; }
             const auto s = layer.slot_of[std::size_t(e)];
@@ -2161,31 +2186,30 @@ struct ExpertDelivery::Impl {
             if (held >= 0 && bank_state[std::size_t(held)].valid[std::size_t(e)]) { continue; }
             order.emplace_back(int(needed[e] & kCountMask), e);
         }
-        rank_expert_misses(order);
         if (hottest_first && !layer.cpu_misses.empty()) {
             std::sort(order.begin(), order.end(), [&](const auto& a, const auto& b) {
                 if (a.first != b.first) { return a.first > b.first; }
                 const float ca = tier->count(li, a.second), cb = tier->count(li, b.second);
                 return ca != cb ? ca > cb : a.second < b.second;
             });
+        } else {
+            rank_expert_misses(order);
         }
         std::size_t count = 0;
         if (options.cpu.balance) {
-            std::vector<int> pairs;
-            pairs.reserve(order.size());
-            for (const auto& [n, e] : order) { pairs.push_back(n); }
-            count = split.cpu_count(pairs, megabytes(li));
+            share_pairs.clear();
+            for (const auto& [n, e] : order) { share_pairs.push_back(n); }
+            count = split.cpu_count(share_pairs, megabytes(li));
         } else {
             count = std::min(order.size(),
                              std::size_t(std::lround(double(order.size()) * options.cpu.share)));
         }
-        std::vector<std::int32_t> out;
-        out.reserve(count);
+        share_out.clear();
         for (std::size_t i = order.size() - count; i < order.size(); ++i) {
-            out.push_back(order[i].second);
+            share_out.push_back(order[i].second);
             call_cpu[std::size_t(order[i].second)] = 1;
         }
-        return out;
+        return share_out;
     }
 
     [[nodiscard]] double megabytes(std::size_t li) const {
@@ -2212,8 +2236,11 @@ struct ExpertDelivery::Impl {
             return;
         }
         const auto& layer = layers[li];
-        std::vector<std::vector<const std::byte*>> blobs(cpu.size());
-        std::vector<FileRead> reads;
+        cpu_blobs.resize(cpu.size());
+        for (auto& expert_blobs : cpu_blobs) { expert_blobs.clear(); }
+        std::vector<std::vector<const std::byte*>>& blobs = cpu_blobs;
+        cpu_reads.clear();
+        std::vector<FileRead>& reads = cpu_reads;
         // Where host memory holds a blob whole, the CPU reads it there; the others it reads (or
         // copies from host memory) into cpu_bytes.
         const auto in_memory = [](const ExpertBlob& blob) -> const std::byte* {
@@ -2428,7 +2455,8 @@ struct ExpertDelivery::Impl {
             }
         }
         const bool lent = !wide && any_lent();
-        std::vector<std::int32_t> lent_taken;
+        serve_lent_taken.clear();
+        std::vector<std::int32_t>& lent_taken = serve_lent_taken;
         const bool promoting = options.cpu.promote_misses != 0 && cpu_operands && !wide;
         if (promoting && new_pass && ++cpu_passes >= kCpuMissDecayPasses) {
             cpu_passes = 0;
@@ -2437,11 +2465,12 @@ struct ExpertDelivery::Impl {
             }
         }
         if (!wide && new_pass && li == 0) { bg_candidates.clear(); }
-        const auto cpu =
-            cpu_operands ? cpu_share(li, needed, held, promoting) : std::vector<std::int32_t>{};
+        const std::vector<std::int32_t> no_cpu;
+        const auto& cpu = cpu_operands ? cpu_share(li, needed, held, promoting) : no_cpu;
         call_cpu_active = !cpu.empty();
         if (!cpu.empty()) { cpu_until = started + std::chrono::milliseconds(500); }
-        std::vector<std::int32_t> to_bank;
+        serve_to_bank.clear();
+        std::vector<std::int32_t>& to_bank = serve_to_bank;
         for (int e = 0; e < experts; ++e) {
             if (!(needed[e] & kMiss)) { continue; }
             ++delta.misses;
@@ -2509,9 +2538,10 @@ struct ExpertDelivery::Impl {
             to_bank.push_back(e);
         }
         // The tier learns from decode and verification only; a call below the last narrow one
-        // starts a pass (a draft layer's repeated calls do not). It learns once the call's copies
-        // are issued, so a pass's round does not hold them back; the call's tables, uploaded
-        // after it, carry the round's evictions before any later layer runs.
+        // starts a pass (a draft layer's repeated calls do not). It learns after the call's
+        // copies are issued and its CPU products computed, so neither waits behind a pass's
+        // round; the call's tables, uploaded after it, carry the round's evictions before
+        // any later layer runs.
         const auto learn = [&] {
             if (wide) { return; }
             if (settle_pending) {
@@ -2549,7 +2579,6 @@ struct ExpertDelivery::Impl {
             if (timed) { record(copies_begun, copies); }
             flush_pieces(delta, copies);
             if (timed) { record(copies_done, copies); }
-            learn();
         };
         step("serving, copies by kernel: reading the misses, queuing their copies, the CPU share",
              "serving, copies by the copy engine: reading the misses, issuing their copies, the "
@@ -2560,6 +2589,7 @@ struct ExpertDelivery::Impl {
         } else {
             issue();
         }
+        learn();
         // End of decode token: CPU workers and learn() are done; isolate at most bg_fills_per_token
         // profitable pending slots before upload_tables() publishes any victim invalidations.
         if (!wide && li + 1 == layers.size()) { select_bg_fill(delta); }
@@ -2801,8 +2831,15 @@ struct ExpertDelivery::Impl {
                 spinning = false;
             }
             if (!request) {
-                if (now < active_until) { std::this_thread::yield(); }
-                else { std::this_thread::sleep_for(std::chrono::microseconds(20)); }
+                if (now < active_until) {
+                    for (int spin = 0; spin < 256 && !handshake->pending(served).has_value();
+                         ++spin) {
+                        spin_hint();
+                    }
+                    if (!handshake->pending(served).has_value()) { std::this_thread::yield(); }
+                } else {
+                    std::this_thread::sleep_for(std::chrono::microseconds(20));
+                }
                 continue;
             }
             if (pool && !spinning && now < cpu_until) {
@@ -3016,7 +3053,7 @@ ExpertDelivery::Call ExpertDelivery::begin(std::size_t index, const std::int32_t
         call.products = p.products.p;
         call.cpu = static_cast<const std::int32_t*>(p.cpu_flag.p);
     }
-    split_routes<<<1, 1024, std::size_t(experts) * 4, stream>>>(
+    split_routes<<<1, pairs <= 256 ? 256 : 1024, std::size_t(experts) * 4, stream>>>(
         ids, pairs, experts, static_cast<const void* const*>(layer.tables.p), low,
         low + p.cache_span, static_cast<const std::uintptr_t*>(p.lent_ranges.p),
         static_cast<std::int32_t*>(p.cached_ids.p), static_cast<std::int32_t*>(p.missing_ids.p),
