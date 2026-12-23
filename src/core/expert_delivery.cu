@@ -80,10 +80,17 @@ constexpr std::uint64_t kAheadBytes = 32ULL << 20;
 // decode cache the surrounding generation built - survive it. Larger wide calls keep the stock
 // two-bank order, prompt learning and prefetch.
 constexpr std::uint32_t kSmallWidePairs = 512;
-// Decode passes between halvings of the CPU-miss promotion counts
+// Decode passes between halvings of the CPU-miss nomination counts
 // (ExpertCpuOptions::promote_misses): an expert the CPU stopped computing must earn its
-// promotion again from half its count, not from a stale one.
+// nomination again from half its count, not from a stale one.
 constexpr std::uint32_t kCpuMissDecayPasses = 128;
+// Bounded per-token deduplicated candidate cap for asynchronous CPU-miss background fills.
+constexpr std::size_t kMaxBgCandidates = 64;
+// Proven end-of-token gap must be at least this multiple of a fill's fitted copy time so the
+// asynchronous transfer finishes with clear slack before the next token's first layer begins.
+constexpr double kEotSlackMultiplier = 2.0;
+// Maximum ordinary tier round bytes drained during a proven end-of-token gap when paced.
+constexpr std::uint64_t kEotRoundBytes = 16ULL << 20;
 
 // needed[e] of a call: its pairs routed to expert e, and whether the table entry the split read
 // lies in the persistent cache.
@@ -331,8 +338,11 @@ struct ExpertDelivery::Impl {
         std::int32_t layer = -1, expert = -1;
         std::uint32_t pool = 0;
         // Its table entries still point elsewhere: a promotion's are patched at the next call, a
-        // round's once its copy has landed.
-        bool pending = false;
+        // round's or background fill's once its copy has landed for this slot generation.
+        bool pending             = false;
+        std::uint64_t generation = 0;
+        bool from_bg_fill        = false;
+        bool bg_hit_seen         = false;
         std::vector<std::uint64_t> written;
     };
     // A slot of a lent bank: bank k holds slots [k * per_bank, (k + 1) * per_bank). `used`: the
@@ -366,9 +376,17 @@ struct ExpertDelivery::Impl {
         int batch = 0;
     };
     struct Deferred {
-        std::size_t layer;
-        std::int32_t expert, slot;
-        cudaEvent_t landed = nullptr; // a round's copy; null: a promotion, ordered on `copies`
+        std::size_t layer = 0;
+        std::int32_t expert = -1, slot = -1;
+        cudaEvent_t landed = nullptr; // a round/bg copy; null: a promotion, ordered on `copies`
+        std::uint64_t generation = 0; // must match slots[slot].generation at publication
+        bool bg_fill = false;
+    };
+    struct BgCandidate {
+        std::size_t layer   = 0;
+        std::int32_t expert = -1;
+        std::uint32_t pairs = 0;
+        std::uint8_t misses = 0;
     };
     // A host-to-device copy of contiguous bytes from one pinned range or a run of file extents.
     struct Piece {
@@ -503,10 +521,20 @@ struct ExpertDelivery::Impl {
     bool call_wide              = false;
     bool call_cpu_operands      = false;
     bool call_small_wide        = false;
-    // Whether the served call computed CPU products (a paced round stays behind it), and
-    // the decode passes since the promotion counts last halved.
+    // Whether the served call computed CPU products or issued demand copies, the decode passes
+    // since CPU-miss counts last halved, bounded per-token background candidates, reserved
+    // background fills awaiting post(), and end-of-token slack measurements.
     bool call_cpu_active        = false;
+    bool call_had_demand_copies = false;
     std::uint32_t cpu_passes    = 0;
+    std::vector<BgCandidate> bg_candidates;
+    std::vector<Deferred> bg_queued;
+    cudaEvent_t rounds_idle_event = nullptr;
+    bool rounds_submitted         = false;
+    std::chrono::steady_clock::time_point eot_prepared_at{};
+    bool eot_waiting_next         = false;
+    double eot_gap_us             = 0.0;
+    std::uint64_t eot_gap_samples = 0;
     std::vector<unsigned char> call_routed, call_cpu;
     std::vector<std::uint32_t> call_count;
     std::vector<Piece> pieces;
@@ -887,13 +915,14 @@ struct ExpertDelivery::Impl {
                 CUDA_CHECK(cudaEventCreateWithFlags(&event, cudaEventDisableTiming));
             }
             CUDA_CHECK(cudaEventCreateWithFlags(&round_staged, cudaEventDisableTiming));
+            CUDA_CHECK(cudaEventCreateWithFlags(&rounds_idle_event, cudaEventDisableTiming));
             CUDA_CHECK(cudaEventCreate(&copies_begun));
             CUDA_CHECK(cudaEventCreate(&copies_done));
             service = std::thread([this] { run(); });
         } catch (...) {
             for (auto event : copied) { if (event) { cudaEventDestroy(event); } }
-            for (auto event :
-                 {round_staged, copies_begun, copies_done, ahead.landed[0], ahead.landed[1]}) {
+            for (auto event : {round_staged, rounds_idle_event, copies_begun, copies_done,
+                               ahead.landed[0], ahead.landed[1]}) {
                 if (event) { cudaEventDestroy(event); }
             }
             cudaStreamDestroy(copies);
@@ -921,8 +950,8 @@ struct ExpertDelivery::Impl {
             }
         }
         for (auto event : spare_events) { cudaEventDestroy(event); }
-        for (auto event :
-             {round_staged, copies_begun, copies_done, ahead.landed[0], ahead.landed[1]}) {
+        for (auto event : {round_staged, rounds_idle_event, copies_begun, copies_done,
+                           ahead.landed[0], ahead.landed[1]}) {
             cudaEventDestroy(event);
         }
         for (auto stream : {copies, rounds, ahead_copies}) { cudaStreamDestroy(stream); }
@@ -1481,13 +1510,19 @@ struct ExpertDelivery::Impl {
 
     void evict(std::int32_t s, ExpertDeliveryStats& delta) {
         auto& slot = slots[std::size_t(s)];
+        if (slot.from_bg_fill && !slot.pending && !slot.bg_hit_seen) {
+            ++delta.cpu_bg_unused_evictions;
+        }
         auto& layer = layers[std::size_t(slot.layer)];
         layer.slot_of[std::size_t(slot.expert)] = -1;
         --layer.cached;
         point_nowhere(std::size_t(slot.layer), slot.expert);
         tier->set(std::size_t(slot.layer), slot.expert, ExpertTier::State::Out);
         slot.layer = slot.expert = -1;
-        slot.pending = false;
+        slot.pending             = false;
+        slot.from_bg_fill        = false;
+        slot.bg_hit_seen         = false;
+        ++slot.generation;
         ++delta.evictions;
     }
 
@@ -1509,14 +1544,71 @@ struct ExpertDelivery::Impl {
         return s;
     }
 
-    void occupy(std::int32_t s, std::size_t li, std::int32_t e, bool pending) {
+    void occupy(std::int32_t s, std::size_t li, std::int32_t e, bool pending,
+                bool from_bg_fill = false) {
         auto& slot = slots[std::size_t(s)];
-        slot.layer = std::int32_t(li);
-        slot.expert = e;
-        slot.pending = pending;
+        ++slot.generation;
+        slot.layer        = std::int32_t(li);
+        slot.expert       = e;
+        slot.pending      = pending;
+        slot.from_bg_fill = from_bg_fill;
+        slot.bg_hit_seen  = false;
         layers[li].slot_of[std::size_t(e)] = s;
         ++layers[li].cached;
         tier->set(li, e, pending ? ExpertTier::State::Pending : ExpertTier::State::Held);
+    }
+
+    [[nodiscard]] std::uint64_t expert_bytes(std::size_t li, std::int32_t e) const {
+        std::uint64_t bytes = 0;
+        for (const auto& blob : layers[li].source.experts[std::size_t(e)]) { bytes += blob.bytes; }
+        return bytes;
+    }
+
+    [[nodiscard]] bool round_stream_idle() {
+        if (!rounds_submitted) { return true; }
+        const cudaError_t status = cudaEventQuery(rounds_idle_event);
+        if (status == cudaErrorNotReady) { return false; }
+        CUDA_CHECK(status);
+        rounds_submitted = false;
+        return true;
+    }
+
+    [[nodiscard]] bool has_bg_inflight() const {
+        return std::any_of(deferred.begin(), deferred.end(),
+                           [](const Deferred& d) { return d.bg_fill; });
+    }
+
+    void set_bg_pending() {
+        std::uint32_t pending = std::uint32_t(bg_queued.size());
+        for (const auto& d : deferred) {
+            if (d.bg_fill) { ++pending; }
+        }
+        std::lock_guard lock(mutex);
+        allocation.bg_pending = pending;
+    }
+
+    void cancel_bg_queued(ExpertDeliveryStats* delta = nullptr) {
+        if (bg_queued.empty()) { return; }
+        for (const auto& d : bg_queued) {
+            auto& slot = slots[std::size_t(d.slot)];
+            if (slot.layer == std::int32_t(d.layer) && slot.expert == d.expert && slot.pending &&
+                slot.generation == d.generation) {
+                auto& layer = layers[d.layer];
+                layer.slot_of[std::size_t(d.expert)] = -1;
+                --layer.cached;
+                tier->set(d.layer, d.expert, ExpertTier::State::Out);
+                slot.layer = slot.expert = -1;
+                slot.pending             = false;
+                slot.from_bg_fill        = false;
+                slot.bg_hit_seen         = false;
+                ++slot.generation;
+                pools[layer.pool].free.push_back(d.slot);
+                if (delta) { ++delta->cpu_bg_cancelled; }
+            }
+        }
+        bg_queued.clear();
+        set_free();
+        set_bg_pending();
     }
 
     cudaEvent_t take_event() {
@@ -1535,8 +1627,9 @@ struct ExpertDelivery::Impl {
     // With `keep_hits`, an expert the served narrow call routes from a lent slot stays there until
     // a later call: the call's cached pairs may still be reading that slot, which a miss of the
     // call would otherwise take once its expert left.
-    void land(bool keep_hits = false) {
+    void land(bool keep_hits = false, ExpertDeliveryStats* delta = nullptr) {
         std::vector<cudaEvent_t> done;
+        bool bg_changed = false;
         for (auto it = deferred.begin(); it != deferred.end();) {
             if (keep_hits && it->layer == call_layer && call_routed[std::size_t(it->expert)] &&
                 layers[it->layer].lent_of[std::size_t(it->expert)] >= 0) {
@@ -1555,11 +1648,14 @@ struct ExpertDelivery::Impl {
                 }
             }
             auto& slot = slots[std::size_t(it->slot)];
-            if (slot.layer == std::int32_t(it->layer) && slot.expert == it->expert && slot.pending) {
+            if (slot.layer == std::int32_t(it->layer) && slot.expert == it->expert &&
+                slot.pending && slot.generation == it->generation) {
                 slot.pending = false;
                 point_slot(it->layer, it->expert, it->slot);
                 tier->set(it->layer, it->expert, ExpertTier::State::Held);
+                if (it->bg_fill && delta) { ++delta->cpu_bg_completed; }
             }
+            bg_changed |= it->bg_fill;
             it = deferred.erase(it);
         }
         for (const auto event : done) {
@@ -1567,6 +1663,7 @@ struct ExpertDelivery::Impl {
                                           [&](const Deferred& d) { return d.landed == event; });
             if (!used) { spare_events.push_back(event); }
         }
+        if (bg_changed) { set_bg_pending(); }
     }
 
     // A pass has ended: the tier's round. Victims leave now (never an expert the served call
@@ -1596,55 +1693,33 @@ struct ExpertDelivery::Impl {
                 evict(s, delta);
             }
             occupy(s, swap.layer, swap.in, true);
-            queued.push_back({swap.layer, swap.in, s, nullptr});
+            queued.push_back({swap.layer, swap.in, s, nullptr, slots[std::size_t(s)].generation,
+                              false});
             ++delta.admissions;
+            ++delta.round_admissions;
         }
     }
 
-    // Post work of a narrow call: copies of the oldest queued candidates on the side stream,
-    // kRoundBytes at a time, so the next call's misses do not wait behind them.
-    void issue_rounds(ExpertDeliveryStats& delta) {
-        if (queued.empty()) { return; }
+    // Copies `items` into their already-isolated pending cache slots on the `rounds` side stream,
+    // recording a completion event for land() and updating separated byte/issue counters.
+    void copy_slots_on_rounds(std::span<const Deferred> items, ExpertDeliveryStats& delta,
+                              bool is_bg_fill) {
+        if (items.empty()) { return; }
         if (round_queue) { round_queue->restart_if_idle(); }
         const cudaEvent_t done = take_event();
         std::uint64_t staged = 0;
-        std::size_t issued = 0;
         std::vector<FileRead> reads;
         std::vector<DirectRead> window_reads;
         std::vector<StagedCopy> staged_copies;
         auto* staging = round_staging ? static_cast<std::uint8_t*>(round_staging->data()) : nullptr;
-        // Direct reads: the round area follows the window's two halves; `staged` counts covers.
         const std::uint64_t round_base = 2 * half_bytes;
-        const std::uint64_t room = direct ? round_window : (staging ? round_staging->size() : 0);
-        std::uint64_t round_bytes = 0;
-        // A paced round behind a call whose CPU share ran issues one expert: its copies read
-        // the host memory the next call's products are about to (ExpertCpuOptions::pace_rounds).
-        const std::uint64_t budget = options.cpu.pace_rounds && call_cpu_active ? 0 : kRoundBytes;
-        for (; issued < queued.size(); ++issued) {
-            const auto& d = queued[issued];
+        for (const auto& d : items) {
             const auto& expert = layers[d.layer].source.experts[std::size_t(d.expert)];
-            std::uint64_t bytes = 0;
-            std::uint64_t file_bytes = 0;
+            bool has_file = false;
             for (const auto& blob : expert) {
-                bytes += blob.bytes;
-                if (blob.pinned) { continue; }
-                if (!direct) {
-                    file_bytes += blob.bytes;
-                    continue;
-                }
-                for (const auto& extent : blob.extents) {
-                    file_bytes += direct_cover(extent.offset, extent.bytes);
-                }
+                if (!blob.pinned) { has_file = true; break; }
             }
-            if (issued != 0 && round_bytes + bytes > budget) { break; }
-            if (file_bytes != 0 && staged != 0 &&
-                (staged + file_bytes > room || staged + file_bytes > kRoundFileBytes)) {
-                break;
-            }
-            round_bytes += bytes;
-            if (file_bytes != 0 && staged == 0) {
-                CUDA_CHECK(ninfer::wait_for_event(round_staged));
-            }
+            if (has_file && staged == 0) { CUDA_CHECK(ninfer::wait_for_event(round_staged)); }
             for (std::size_t b = 0; b < expert.size(); ++b) {
                 const auto& blob = expert[b];
                 std::byte* target = slot_blob(d.slot, b);
@@ -1680,6 +1755,11 @@ struct ExpertDelivery::Impl {
                 if (written > blob.bytes) { zero(rounds, target + blob.bytes, written - blob.bytes); }
                 written = blob.bytes;
                 delta.copied_bytes += blob.bytes;
+                if (is_bg_fill) {
+                    delta.cpu_bg_copied_bytes += blob.bytes;
+                } else {
+                    delta.round_copied_bytes += blob.bytes;
+                }
             }
         }
         if (!reads.empty() || !window_reads.empty()) {
@@ -1695,13 +1775,313 @@ struct ExpertDelivery::Impl {
             record(round_staged, rounds);
         }
         record(done, rounds);
-        for (std::size_t i = 0; i < issued; ++i) {
-            auto d = queued[i];
+        CUDA_CHECK(cudaEventRecord(rounds_idle_event, rounds));
+        rounds_submitted = true;
+        for (auto d : items) {
             d.landed = done;
             deferred.push_back(d);
         }
+        if (is_bg_fill) {
+            delta.cpu_bg_issued += items.size();
+            delta.admissions += items.size();
+            set_bg_pending();
+        } else {
+            delta.round_issued += items.size();
+        }
+    }
+
+    // Post work of a narrow call: copies of the oldest queued ordinary tier-round candidates on
+    // the side stream. With pace_rounds, inter-layer drips skip calls with competing demand copies
+    // or a busy side stream, and end-of-token slack drains up to kEotRoundBytes cleanly.
+    bool issue_rounds(std::uint32_t served, bool at_token_end, ExpertDeliveryStats& delta) {
+        if (queued.empty()) { return false; }
+        if (options.cpu.pace_rounds) {
+            if (stopping.load(std::memory_order_acquire) || handshake->pending(served).has_value()) {
+                return false;
+            }
+            if (!round_stream_idle()) { return false; }
+            if (!at_token_end && call_had_demand_copies) { return false; }
+        }
+        auto* staging = round_staging ? static_cast<std::uint8_t*>(round_staging->data()) : nullptr;
+        const std::uint64_t room = direct ? round_window : (staging ? round_staging->size() : 0);
+        std::uint64_t round_bytes = 0, staged_bytes = 0;
+        std::size_t issued = 0;
+        for (; issued < queued.size(); ++issued) {
+            if (options.cpu.pace_rounds && issued != 0 && handshake->pending(served).has_value()) {
+                break;
+            }
+            const auto& d = queued[issued];
+            const auto& expert = layers[d.layer].source.experts[std::size_t(d.expert)];
+            std::uint64_t bytes = 0, file_bytes = 0;
+            for (const auto& blob : expert) {
+                bytes += blob.bytes;
+                if (blob.pinned) { continue; }
+                if (!direct) {
+                    file_bytes += blob.bytes;
+                    continue;
+                }
+                for (const auto& extent : blob.extents) {
+                    file_bytes += direct_cover(extent.offset, extent.bytes);
+                }
+            }
+            if (issued != 0) {
+                if (options.cpu.pace_rounds) {
+                    if (!at_token_end) { break; }
+                    const std::uint64_t next_bytes = round_bytes + bytes;
+                    if (next_bytes > kEotRoundBytes) { break; }
+                    if (eot_gap_samples > 0) {
+                        if (split.copy_us(double(next_bytes) / 1e6) > 0.65 * eot_gap_us) { break; }
+                    } else if (next_bytes > kRoundBytes) {
+                        break;
+                    }
+                } else if (round_bytes + bytes > kRoundBytes) {
+                    break;
+                }
+            }
+            if (file_bytes != 0 && staged_bytes != 0 &&
+                (staged_bytes + file_bytes > room || staged_bytes + file_bytes > kRoundFileBytes)) {
+                break;
+            }
+            round_bytes += bytes;
+            staged_bytes += file_bytes;
+        }
+        if (issued == 0) { return false; }
+        copy_slots_on_rounds({queued.data(), issued}, delta, /*is_bg_fill=*/false);
         queued.erase(queued.begin(), queued.begin() + std::ptrdiff_t(issued));
-        if (issued == 0) { spare_events.push_back(done); }
+        return true;
+    }
+
+    // Records a repeated CPU-served miss in the bounded, deduplicated per-token candidate list.
+    // Never evicts or reserves a slot on nomination.
+    void nominate_bg_candidate(std::size_t li, std::int32_t e, std::uint32_t pairs,
+                               std::uint8_t misses, ExpertDeliveryStats& delta) {
+        const auto& layer = layers[li];
+        const auto s      = layer.slot_of[std::size_t(e)];
+        if (s >= 0) {
+            if (slots[std::size_t(s)].pending) {
+                ++delta.cpu_bg_skip_pending;
+            } else {
+                ++delta.cpu_bg_skip_resident;
+            }
+            return;
+        }
+        if (layer.lent_of[std::size_t(e)] >= 0) {
+            ++delta.cpu_bg_skip_lent;
+            return;
+        }
+        for (auto& existing : bg_candidates) {
+            if (existing.layer == li && existing.expert == e) {
+                existing.pairs += pairs;
+                existing.misses = misses;
+                ++delta.cpu_bg_skip_duplicate;
+                return;
+            }
+        }
+        if (bg_candidates.size() < kMaxBgCandidates) {
+            bg_candidates.push_back({li, e, pairs, misses});
+            return;
+        }
+        // Bounded cap: replace the weakest candidate only if this one has higher tier count.
+        const float incoming = tier->count(li, e);
+        std::size_t worst = 0;
+        float worst_count = tier->count(bg_candidates[0].layer, bg_candidates[0].expert);
+        for (std::size_t i = 1; i < bg_candidates.size(); ++i) {
+            const float c = tier->count(bg_candidates[i].layer, bg_candidates[i].expert);
+            if (c < worst_count) {
+                worst_count = c;
+                worst       = i;
+            }
+        }
+        if (incoming > worst_count) {
+            bg_candidates[worst] = {li, e, pairs, misses};
+        }
+        ++delta.cpu_bg_skip_budget;
+    }
+
+    // Runs at end-of-token inside serve() AFTER all CPU workers and learn() have finished and
+    // BEFORE upload_tables() / finish(copies) / handshake->prepared(). Ranks deduplicated
+    // CPU-served candidates across all layers, rechecks live residency/slack/profitability against
+    // the tier without double-counting routes, and isolates at most bg_fills_per_token pending
+    // slots (evicting any non-busy victim now so upload_tables() invalidates it before the GPU
+    // resumes). Issues ZERO H2D copies here; post() issues them on `rounds` after prepared().
+    void select_bg_fill(ExpertDeliveryStats& delta) {
+        if (bg_candidates.empty()) { return; }
+        auto candidates = std::move(bg_candidates);
+        bg_candidates.clear();
+        delta.cpu_bg_candidates += candidates.size();
+        if (options.cpu.promote_misses == 0 || options.cpu.bg_fills_per_token == 0 ||
+            options.cpu.bg_fill_max_bytes == 0) {
+            delta.cpu_bg_skip_budget += candidates.size();
+            return;
+        }
+        // Never crowd out ordinary tier rounds or stack in-flight background work.
+        if (!queued.empty() || !bg_queued.empty() || has_bg_inflight() || !round_stream_idle()) {
+            delta.cpu_bg_skip_rounds_busy += candidates.size();
+            return;
+        }
+        struct Ranked {
+            double net_benefit_us = 0.0;
+            float cand_count      = 0.0F;
+            BgCandidate cand;
+            std::uint64_t bytes = 0;
+            bool has_free       = false;
+            ExpertTier::Victim victim;
+        };
+        std::vector<Ranked> eligible;
+        eligible.reserve(candidates.size());
+        for (const auto& cand : candidates) {
+            const auto& clayer = layers[cand.layer];
+            const auto s       = clayer.slot_of[std::size_t(cand.expert)];
+            if (s >= 0) {
+                if (slots[std::size_t(s)].pending) {
+                    ++delta.cpu_bg_skip_pending;
+                } else {
+                    ++delta.cpu_bg_skip_resident;
+                }
+                continue;
+            }
+            if (clayer.lent_of[std::size_t(cand.expert)] >= 0) {
+                ++delta.cpu_bg_skip_lent;
+                continue;
+            }
+            if (clayer.cpu_misses.empty() ||
+                clayer.cpu_misses[std::size_t(cand.expert)] <
+                    std::min<std::uint32_t>(255, options.cpu.promote_misses + 1)) {
+                ++delta.cpu_bg_skip_one_off;
+                continue;
+            }
+            if (pool_of(cand.layer).count == 0) {
+                ++delta.cpu_bg_skip_budget;
+                continue;
+            }
+            const std::uint64_t bytes = expert_bytes(cand.layer, cand.expert);
+            if (bytes == 0 || bytes > options.cpu.bg_fill_max_bytes) {
+                ++delta.cpu_bg_skip_budget;
+                continue;
+            }
+            const double mb          = double(bytes) / 1e6;
+            const double xfer_us     = split.copy_us(mb);
+            const double cpu_save_us = split.cpu_marginal_us(mb, 1);
+            if (eot_gap_samples == 0 || eot_gap_us < kEotSlackMultiplier * xfer_us) {
+                ++delta.cpu_bg_skip_no_slack;
+                continue;
+            }
+            const float cand_count = tier->count(cand.layer, cand.expert);
+            const bool has_free    = !pool_of(cand.layer).free.empty();
+            float victim_count     = 0.0F;
+            ExpertTier::Victim victim;
+            if (has_free) {
+                if (cand_count < tier->options().min_count) {
+                    ++delta.cpu_bg_skip_unprofitable;
+                    continue;
+                }
+            } else {
+                victim = tier->background_victim(cand.layer, cand.expert, call_layer, call_routed);
+                if (victim.expert < 0) {
+                    if (!victim.has_non_busy && victim.saw_busy) {
+                        ++delta.cpu_bg_skip_busy_victim;
+                    } else {
+                        ++delta.cpu_bg_skip_unprofitable;
+                    }
+                    continue;
+                }
+                const auto vs = layers[victim.layer].slot_of[std::size_t(victim.expert)];
+                if (vs < 0 || slots[std::size_t(vs)].pending ||
+                    (victim.layer == call_layer && call_routed[std::size_t(victim.expert)])) {
+                    ++delta.cpu_bg_skip_busy_victim;
+                    continue;
+                }
+                victim_count = victim.count;
+            }
+            const double net_hits       = double(cand_count) - double(victim_count);
+            const double net_benefit_us = net_hits * cpu_save_us - xfer_us;
+            if (!(net_benefit_us > 0.0)) {
+                ++delta.cpu_bg_skip_unprofitable;
+                continue;
+            }
+            eligible.push_back({net_benefit_us, cand_count, cand, bytes, has_free, victim});
+        }
+        if (eligible.empty()) { return; }
+        std::sort(eligible.begin(), eligible.end(), [](const Ranked& a, const Ranked& b) {
+            if (a.net_benefit_us != b.net_benefit_us) { return a.net_benefit_us > b.net_benefit_us; }
+            if (a.cand_count != b.cand_count) { return a.cand_count > b.cand_count; }
+            if (a.cand.misses != b.cand.misses) { return a.cand.misses > b.cand.misses; }
+            if (a.cand.layer != b.cand.layer) { return a.cand.layer < b.cand.layer; }
+            return a.cand.expert < b.cand.expert;
+        });
+        std::uint32_t selected       = 0;
+        std::uint64_t selected_bytes = 0;
+        for (const auto& item : eligible) {
+            if (selected >= options.cpu.bg_fills_per_token ||
+                selected_bytes + item.bytes > options.cpu.bg_fill_max_bytes) {
+                ++delta.cpu_bg_skip_budget;
+                continue;
+            }
+            auto& pool     = pool_of(item.cand.layer);
+            std::int32_t s = -1;
+            if (!pool.free.empty()) {
+                s = pool.free.back();
+                pool.free.pop_back();
+            } else {
+                // Re-query when selecting >1 item so each gets a distinct non-busy victim.
+                const auto v = selected == 0
+                                   ? item.victim
+                                   : tier->background_victim(item.cand.layer, item.cand.expert,
+                                                             call_layer, call_routed);
+                if (v.expert < 0) {
+                    if (!v.has_non_busy && v.saw_busy) {
+                        ++delta.cpu_bg_skip_busy_victim;
+                    } else {
+                        ++delta.cpu_bg_skip_unprofitable;
+                    }
+                    continue;
+                }
+                const auto vs = layers[v.layer].slot_of[std::size_t(v.expert)];
+                if (vs < 0 || slots[std::size_t(vs)].pending ||
+                    (v.layer == call_layer && call_routed[std::size_t(v.expert)])) {
+                    ++delta.cpu_bg_skip_busy_victim;
+                    continue;
+                }
+                const double mb          = double(item.bytes) / 1e6;
+                const double net_benefit = (double(item.cand_count) - double(v.count)) *
+                                               split.cpu_marginal_us(mb, 1) -
+                                           split.copy_us(mb);
+                if (!(net_benefit > 0.0)) {
+                    ++delta.cpu_bg_skip_unprofitable;
+                    continue;
+                }
+                evict(vs, delta);
+                s = vs;
+            }
+            occupy(s, item.cand.layer, item.cand.expert, /*pending=*/true, /*from_bg_fill=*/true);
+            bg_queued.push_back({item.cand.layer, item.cand.expert, s, nullptr,
+                                 slots[std::size_t(s)].generation, true});
+            ++selected;
+            selected_bytes += item.bytes;
+        }
+        if (selected > 0) {
+            set_free();
+            set_bg_pending();
+        }
+    }
+
+    bool issue_bg_fill(std::uint32_t served, bool at_token_end, ExpertDeliveryStats& delta) {
+        if (bg_queued.empty()) { return false; }
+        if (!at_token_end || !queued.empty() || stopping.load(std::memory_order_acquire) ||
+            handshake->pending(served).has_value() || !round_stream_idle()) {
+            const std::uint64_t n = bg_queued.size();
+            if (handshake->pending(served).has_value() || stopping.load(std::memory_order_acquire)) {
+                delta.cpu_bg_skip_no_slack += n;
+            } else {
+                delta.cpu_bg_skip_rounds_busy += n;
+            }
+            cancel_bg_queued(&delta);
+            return false;
+        }
+        auto items = std::move(bg_queued);
+        bg_queued.clear();
+        copy_slots_on_rounds(items, delta, /*is_bg_fill=*/true);
+        return true;
     }
 
     [[nodiscard]] int bank_holding(std::size_t li) const {
@@ -1766,13 +2146,12 @@ struct ExpertDelivery::Impl {
 
     // The CPU's share of a call's misses that neither a slot nor the layer's bank holds:
     // the experts with the fewest pairs (a copy serves all of an expert's pairs at once, the CPU's
-    // work grows with each). Marks them in call_cpu. With promotion (a narrow call), the copies go
-    // to the hottest misses first (the tier's counts among equal pairs), and a miss the CPU already
-    // computed promote_misses times copies whatever the split says: left to the split alone it
-    // would compute on the CPU every token and never enter a slot or a lent bank, which only
-    // copies fill.
+    // work grows with each). Marks them in call_cpu. With promote_misses enabled on a narrow call,
+    // ties among equal pair counts order hottest-first by tier count so genuine demand copies pick
+    // warmer misses without altering the measured CPU/GPU split count (never imposing a gpu_least
+    // floor or redirecting CPU misses).
     std::vector<std::int32_t> cpu_share(std::size_t li, const std::uint32_t* needed, int held,
-                                        bool promoting, ExpertDeliveryStats& delta) {
+                                        bool hottest_first) {
         const auto& layer = layers[li];
         ExpertOrder order;
         for (int e = 0; e < int(layer.source.experts.size()); ++e) {
@@ -1783,28 +2162,21 @@ struct ExpertDelivery::Impl {
             order.emplace_back(int(needed[e] & kCountMask), e);
         }
         rank_expert_misses(order);
-        std::size_t gpu_least = 0;
-        if (promoting && !layer.cpu_misses.empty()) {
+        if (hottest_first && !layer.cpu_misses.empty()) {
             std::sort(order.begin(), order.end(), [&](const auto& a, const auto& b) {
                 if (a.first != b.first) { return a.first > b.first; }
                 const float ca = tier->count(li, a.second), cb = tier->count(li, b.second);
                 return ca != cb ? ca > cb : a.second < b.second;
             });
-            const auto rest = std::stable_partition(order.begin(), order.end(), [&](const auto& p) {
-                const auto e = std::size_t(p.second);
-                return layer.cpu_misses[e] >= options.cpu.promote_misses && layer.lent_of[e] < 0;
-            });
-            gpu_least = std::size_t(rest - order.begin());
-            delta.cpu_promotions += gpu_least;
         }
         std::size_t count = 0;
         if (options.cpu.balance) {
             std::vector<int> pairs;
             pairs.reserve(order.size());
             for (const auto& [n, e] : order) { pairs.push_back(n); }
-            count = split.cpu_count(pairs, megabytes(li), gpu_least);
+            count = split.cpu_count(pairs, megabytes(li));
         } else {
-            count = std::min(order.size() - gpu_least,
+            count = std::min(order.size(),
                              std::size_t(std::lround(double(order.size()) * options.cpu.share)));
         }
         std::vector<std::int32_t> out;
@@ -1967,13 +2339,33 @@ struct ExpertDelivery::Impl {
             if (needed[e] & kHit) {
                 ++delta.hits;
                 delta.pair_hits += count;
+                const auto s = layer.slot_of[std::size_t(e)];
+                if (s >= 0 && !slots[std::size_t(s)].pending && slots[std::size_t(s)].from_bg_fill) {
+                    if (!slots[std::size_t(s)].bg_hit_seen) {
+                        slots[std::size_t(s)].bg_hit_seen = true;
+                        ++delta.cpu_bg_useful_fills;
+                    }
+                    ++delta.cpu_bg_useful_hits;
+                }
             }
         }
         delta.routes = routes;
         const bool wide = 2 * routes >= std::uint32_t(experts);
+        if (eot_waiting_next) {
+            eot_waiting_next = false;
+            if (!wide && li == 0) {
+                const double gap_us =
+                    std::chrono::duration<double, std::micro>(started - eot_prepared_at).count();
+                if (gap_us > 0.0 && gap_us < 100'000.0) {
+                    eot_gap_us =
+                        eot_gap_samples == 0 ? gap_us : (0.85 * eot_gap_us + 0.15 * gap_us);
+                    ++eot_gap_samples;
+                }
+            }
+        }
         step("serving, copies by kernel: querying earlier copies' events",
              "serving, copies by the copy engine: querying earlier copies' events");
-        land(!wide);
+        land(!wide, &delta);
         step("serving, copies by kernel: assigning the call's experts",
              "serving, copies by the copy engine: assigning the call's experts");
         ++stamp;
@@ -1985,7 +2377,11 @@ struct ExpertDelivery::Impl {
         // the CPU reproduces) leaves the CPU its share of the misses however many experts it routes.
         const bool cpu_operands = layer.cpu && (request.flags & kCpuCall);
         const bool small_wide   = wide && !cpu_operands && request.width <= kSmallWidePairs;
-        // A prompt's first wide call clears the promotion counts: what the last reply kept
+        if (wide) {
+            bg_candidates.clear();
+            cancel_bg_queued(&delta);
+        }
+        // A prompt's first wide call clears the CPU-miss history: what the last reply kept
         // computing on the CPU is no evidence about this one. A small wide call inside a reply
         // (a thinking-control feed) is not a prompt and clears nothing.
         if (options.cpu.promote_misses != 0 && wide && !small_wide && !previous_wide) {
@@ -2040,8 +2436,9 @@ struct ExpertDelivery::Impl {
                 for (auto& c : l.cpu_misses) { c >>= 1; }
             }
         }
-        const auto cpu = cpu_operands ? cpu_share(li, needed, held, promoting, delta)
-                                      : std::vector<std::int32_t>{};
+        if (!wide && new_pass && li == 0) { bg_candidates.clear(); }
+        const auto cpu =
+            cpu_operands ? cpu_share(li, needed, held, promoting) : std::vector<std::int32_t>{};
         call_cpu_active = !cpu.empty();
         if (!cpu.empty()) { cpu_until = started + std::chrono::milliseconds(500); }
         std::vector<std::int32_t> to_bank;
@@ -2050,14 +2447,28 @@ struct ExpertDelivery::Impl {
             ++delta.misses;
             if (call_cpu[std::size_t(e)]) {
                 if (promoting && !layer.cpu_misses.empty()) {
-                    auto& misses = layer.cpu_misses[std::size_t(e)];
+                    auto& misses             = layer.cpu_misses[std::size_t(e)];
+                    const std::uint8_t prior = misses;
                     if (misses < std::uint8_t{255}) { ++misses; }
+                    if (prior < options.cpu.promote_misses) {
+                        ++delta.cpu_bg_skip_one_off;
+                    } else {
+                        ++delta.cpu_bg_nominations;
+                        nominate_bg_candidate(li, e, needed[e] & kCountMask, misses, delta);
+                    }
                 }
                 continue;
             }
             const auto s = layer.slot_of[std::size_t(e)];
             if (s >= 0 && !slots[std::size_t(s)].pending) {
                 // Promoted or landed after the split read its entry.
+                if (slots[std::size_t(s)].from_bg_fill) {
+                    if (!slots[std::size_t(s)].bg_hit_seen) {
+                        slots[std::size_t(s)].bg_hit_seen = true;
+                        ++delta.cpu_bg_useful_fills;
+                    }
+                    ++delta.cpu_bg_useful_hits;
+                }
                 point_slot(li, e, s);
                 continue;
             }
@@ -2080,6 +2491,7 @@ struct ExpertDelivery::Impl {
                         slot_written(slot, b, blob.bytes);
                     }
                     ++delta.admissions;
+                    ++delta.demand_admissions;
                     point_slot(li, e, slot);
                     continue;
                 }
@@ -2129,6 +2541,7 @@ struct ExpertDelivery::Impl {
         call_cpu_operands = cpu_operands;
         call_small_wide   = small_wide;
         if (!to_bank.empty()) { fill_bank(k, li, to_bank); }
+        call_had_demand_copies = !pieces.empty();
         const bool timed = options.cpu.balance && !cpu.empty() && !pieces.empty();
         const auto copied_before = delta.copied_bytes;
 
@@ -2147,6 +2560,9 @@ struct ExpertDelivery::Impl {
         } else {
             issue();
         }
+        // End of decode token: CPU workers and learn() are done; isolate at most bg_fills_per_token
+        // profitable pending slots before upload_tables() publishes any victim invalidations.
+        if (!wide && li + 1 == layers.size()) { select_bg_fill(delta); }
         step("serving, copies by kernel: uploading the call's tables",
              "serving, copies by the copy engine: uploading the call's tables");
         if (ranges_dirty) {
@@ -2170,8 +2586,11 @@ struct ExpertDelivery::Impl {
             split.copied(double(delta.copied_bytes - copied_before) / 1e6,
                          std::max(copy_us - std::max(share_read_us, 0.0), 0.5 * copy_us));
         }
-        delta.service_seconds = std::chrono::duration<double>(
+        delta.demand_copied_bytes = delta.copied_bytes;
+        const double serve_secs   = std::chrono::duration<double>(
             std::chrono::steady_clock::now() - started).count();
+        delta.service_seconds = serve_secs;
+        delta.serve_seconds   = serve_secs;
         add(delta);
     }
 
@@ -2184,11 +2603,18 @@ struct ExpertDelivery::Impl {
         const auto started = std::chrono::steady_clock::now();
         ExpertDeliveryStats delta;
         if (!call_wide) {
-            if (queued.empty()) { return; }
-            issue_rounds(delta);
-            delta.service_seconds = std::chrono::duration<double>(
-                std::chrono::steady_clock::now() - started).count();
-            add(delta);
+            const bool at_token_end = call_layer + 1 == layers.size();
+            bool did_work           = false;
+            if (!queued.empty()) { did_work |= issue_rounds(served, at_token_end, delta); }
+            if (!bg_queued.empty()) { did_work |= issue_bg_fill(served, at_token_end, delta); }
+            if (did_work || delta.cpu_bg_cancelled != 0 || delta.cpu_bg_skip_no_slack != 0 ||
+                delta.cpu_bg_skip_rounds_busy != 0) {
+                const double post_secs = std::chrono::duration<double>(
+                    std::chrono::steady_clock::now() - started).count();
+                delta.service_seconds = post_secs;
+                delta.post_seconds    = post_secs;
+                add(delta);
+            }
             return;
         }
         const std::size_t li = call_layer;
@@ -2222,7 +2648,7 @@ struct ExpertDelivery::Impl {
                 pool.free.pop_back();
                 occupy(s, li, e, true);
                 promote(s, li, e, call_bank, delta);
-                deferred.push_back({li, e, s});
+                deferred.push_back({li, e, s, nullptr, slots[std::size_t(s)].generation, false});
             }
         }
         // A wide call with the CPU's operands does not bring in the next layer's bank: the next
@@ -2258,8 +2684,10 @@ struct ExpertDelivery::Impl {
         }
         flush_pieces(delta, copies); // tables are unchanged: promoted entries are patched at the next request
         fill_ahead(served, delta);
-        delta.service_seconds = std::chrono::duration<double>(
+        const double post_secs = std::chrono::duration<double>(
             std::chrono::steady_clock::now() - started).count();
+        delta.service_seconds = post_secs;
+        delta.post_seconds    = post_secs;
         add(delta);
     }
 
@@ -2346,11 +2774,17 @@ struct ExpertDelivery::Impl {
             }
             if (cpu_flag.bytes) { *static_cast<std::int32_t*>(host_flag->data()) = 0; }
         }
-        ahead.bank = -1;
+        ahead.bank       = -1;
+        eot_waiting_next = false;
+        rounds_submitted = false;
+        bg_candidates.clear();
+        cancel_bg_queued(nullptr);
         ninfer::wait_for_stream(copies);
+        ninfer::wait_for_stream(rounds);
         ninfer::wait_for_stream(ahead_copies);
         if (copy_kernel) {
             call_queue->restart();
+            round_queue->restart();
             ahead_queue->restart();
         }
     }
@@ -2383,6 +2817,10 @@ struct ExpertDelivery::Impl {
             handshake->prepared(request->sequence);
             served = request->sequence;
             if (served_ok) {
+                if (!call_wide && call_layer + 1 == layers.size()) {
+                    eot_prepared_at  = std::chrono::steady_clock::now();
+                    eot_waiting_next = true;
+                }
                 handshake->phase("post work: the next layer's bank, promotions, cache rounds");
                 try { post(served); }
                 catch (...) { fail(nullptr); }
@@ -2421,11 +2859,14 @@ struct ExpertDelivery::Impl {
         for (const auto& pool : pools) { counts.push_back(pool.count); }
         const auto keep = trim_pools(before - std::min(before, drop), counts);
         ExpertDeliveryStats delta;
-        land();
+        land(false, &delta);
         for (const auto& d : queued) {
             if (slots[std::size_t(d.slot)].layer >= 0) { evict(d.slot, delta); }
         }
         queued.clear();
+        cancel_bg_queued(&delta);
+        bg_candidates.clear();
+        eot_waiting_next = false;
         const auto rank_of = [&](std::int32_t s) {
             const auto& slot = slots[std::size_t(s)];
             return std::pair{tier->count(std::size_t(slot.layer), slot.expert),
@@ -2455,13 +2896,19 @@ struct ExpertDelivery::Impl {
                          cudaMemcpyDeviceToDevice);
                 auto& source   = slots[std::size_t(from)];
                 auto& target   = slots[std::size_t(to)];
-                target.layer   = source.layer;
-                target.expert  = source.expert;
-                target.pending = false;
-                target.written = source.written;
+                target.layer        = source.layer;
+                target.expert       = source.expert;
+                target.pending      = false;
+                target.from_bg_fill = source.from_bg_fill;
+                target.bg_hit_seen  = source.bg_hit_seen;
+                ++target.generation;
+                target.written      = source.written;
                 layers[std::size_t(source.layer)].slot_of[std::size_t(source.expert)] = to;
                 point_slot(std::size_t(source.layer), source.expert, to);
                 source.layer = source.expert = -1;
+                source.from_bg_fill          = false;
+                source.bg_hit_seen           = false;
+                ++source.generation;
             }
             pool.free  = std::move(inside);
             pool.count = keep[p];
@@ -2621,7 +3068,10 @@ void ExpertDelivery::invalidate() {
     }
     for (auto& slot : p.slots) {
         slot.layer = slot.expert = -1;
-        slot.pending = false;
+        slot.pending             = false;
+        slot.from_bg_fill        = false;
+        slot.bg_hit_seen         = false;
+        ++slot.generation;
     }
     for (auto& pool : p.pools) { Impl::reset_free(pool); }
     p.ahead.bank = -1;
@@ -2649,6 +3099,13 @@ void ExpertDelivery::invalidate() {
     }
     p.deferred.clear();
     p.queued.clear();
+    p.bg_queued.clear();
+    p.bg_candidates.clear();
+    p.rounds_submitted = false;
+    p.eot_waiting_next = false;
+    p.eot_gap_us       = 0.0;
+    p.eot_gap_samples  = 0;
+    p.set_bg_pending();
     for (std::size_t li = 0; li < p.layers.size(); ++li) {
         for (std::size_t e = 0; e < p.layers[li].source.experts.size(); ++e) {
             p.tier->set(li, std::int32_t(e), ExpertTier::State::Out);

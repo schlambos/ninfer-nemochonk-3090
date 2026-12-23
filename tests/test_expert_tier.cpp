@@ -115,6 +115,34 @@ void tier_admission() {
     require(shared.end_pass().empty(), "a pass ends");
     const auto other = shared.admission_victim(0, 3, 2, std::vector<unsigned char>(4, 0));
     require(other.layer == 1 && other.expert == 2, "a shared pool's coldest expert may be another layer's");
+
+    // background_victim uses stored counts without double-counting pairs and checks busy against
+    // busy_layer (not the candidate's layer) so a layer-0 candidate never evicts a busy layer-1 slot.
+    ExpertTier bg({4, 4}, {0, 0}, {.every = 0, .decay = 0.95F, .min_gain = 2.0F, .min_count = 2.0F, .gain_ratio = 1.5F});
+    bg.set(1, 0, State::Held);
+    bg.set(1, 1, State::Held);
+    bg.route(1, 0, 1.0F);
+    bg.route(1, 1, 2.0F);
+    bg.route(0, 3, 3.0F); // stored count 3.0: below 1.5*1 + 2 = 3.5 (must NOT double-count!)
+    require(bg.end_pass().empty(), "refresh cold order");
+    std::vector<unsigned char> busy1(4, 0);
+    const auto miss_margin = bg.background_victim(0, 3, 1, busy1);
+    require(miss_margin.expert < 0 && miss_margin.has_non_busy, "no double count past gain margin");
+    bg.route(0, 3, 1.0F); // stored count 4.0 >= 3.5, beats (1,0) count 1.0 but NOT (1,1) count 2.0 (needs 5.0)
+    busy1[0] = 1; // (1,0) is busy in layer 1!
+    const auto blocked = bg.background_victim(0, 3, 1, busy1);
+    require(blocked.expert < 0 && blocked.saw_busy && blocked.has_non_busy,
+            "busy victim in busy_layer is skipped even for a candidate in another layer");
+    busy1[1] = 1; // both held victims in layer 1 are busy
+    const auto all_busy = bg.background_victim(0, 3, 1, busy1);
+    require(all_busy.expert < 0 && all_busy.saw_busy && !all_busy.has_non_busy,
+            "all held victims busy is reported distinctly");
+    busy1[0] = 0;
+    const auto picked = bg.background_victim(0, 3, 1, busy1);
+    require(picked.layer == 1 && picked.expert == 0 && near(picked.count, 1.0F),
+            "unbusy coldest victim in shared pool is selected");
+    bg.set(0, 3, State::Pending);
+    require(bg.background_victim(0, 3, 1, busy1).expert < 0, "pending candidate is rejected");
 }
 
 // A layer's counts settle near every * routes / (1 - decay): a routing profile seeds them at that sum

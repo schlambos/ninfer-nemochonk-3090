@@ -1873,14 +1873,17 @@ struct Executor::Impl {
             transport.cpu.balance       = !options.expert_dma_share;
             transport.cpu.threads       = options.expert_cpu_threads;
             // Beside an automatic elastic cache with host experts, one sequence and the
-            // measured split - the configuration measured on the 8 GiB laptop - a miss the
-            // CPU computed twice copies into residency on its third computation, the copies
-            // go to the hottest misses first, and rounds pace themselves behind CPU
-            // products. Every other configuration keeps the stock split, order and rounds.
+            // measured split - the configuration measured on the 8 GiB laptop - keep the
+            // measured CPU/GPU split intact (equal-pair demand copies hottest-first), nominate
+            // repeated CPU-served misses on their third service for at most one cost-aware
+            // asynchronous side-stream fill per decode token during proven end-of-token slack,
+            // and pace ordinary rounds cleanly behind demand copies and busy side-stream work.
             if (transport.cpu.balance && growing && !options.expert_cache_bytes &&
                 model.expert_residency() == ExpertResidency::Host && options.sequences == 1) {
-                transport.cpu.promote_misses = 2;
-                transport.cpu.pace_rounds    = true;
+                transport.cpu.promote_misses     = 2;
+                transport.cpu.bg_fills_per_token = 1;
+                transport.cpu.bg_fill_max_bytes  = 8ULL << 20;
+                transport.cpu.pace_rounds        = true;
             }
         }
         for (const auto& source : sources) { delivered_experts += source.experts.size(); }

@@ -4057,6 +4057,35 @@ RuntimeStats Inkling2Core::runtime_stats() const {
     const auto memory = impl_->instance.executor->memory().experts;
     stats.experts.slots = memory.cache_slots + memory.lent_slots;
     stats.experts.transferred_bytes = experts.copied_bytes;
+    stats.experts.demand_admissions = experts.demand_admissions;
+    stats.experts.round_admissions = experts.round_admissions;
+    stats.experts.round_issued = experts.round_issued;
+    stats.experts.demand_copied_bytes = experts.demand_copied_bytes;
+    stats.experts.round_copied_bytes = experts.round_copied_bytes;
+    stats.experts.cpu_bg_copied_bytes = experts.cpu_bg_copied_bytes;
+    stats.experts.cpu_bg_nominations = experts.cpu_bg_nominations;
+    stats.experts.cpu_bg_candidates = experts.cpu_bg_candidates;
+    stats.experts.cpu_bg_issued = experts.cpu_bg_issued;
+    stats.experts.cpu_bg_completed = experts.cpu_bg_completed;
+    stats.experts.cpu_bg_cancelled = experts.cpu_bg_cancelled;
+    stats.experts.cpu_bg_skip_one_off = experts.cpu_bg_skip_one_off;
+    stats.experts.cpu_bg_skip_resident = experts.cpu_bg_skip_resident;
+    stats.experts.cpu_bg_skip_pending = experts.cpu_bg_skip_pending;
+    stats.experts.cpu_bg_skip_lent = experts.cpu_bg_skip_lent;
+    stats.experts.cpu_bg_skip_duplicate = experts.cpu_bg_skip_duplicate;
+    stats.experts.cpu_bg_skip_unprofitable = experts.cpu_bg_skip_unprofitable;
+    stats.experts.cpu_bg_skip_busy_victim = experts.cpu_bg_skip_busy_victim;
+    stats.experts.cpu_bg_skip_rounds_busy = experts.cpu_bg_skip_rounds_busy;
+    stats.experts.cpu_bg_skip_no_slack = experts.cpu_bg_skip_no_slack;
+    stats.experts.cpu_bg_skip_budget = experts.cpu_bg_skip_budget;
+    stats.experts.cpu_bg_useful_hits = experts.cpu_bg_useful_hits;
+    stats.experts.cpu_bg_useful_fills = experts.cpu_bg_useful_fills;
+    stats.experts.cpu_bg_unused_evictions = experts.cpu_bg_unused_evictions;
+    stats.experts.serve_ns =
+        experts.serve_seconds > 0.0 ? std::uint64_t(experts.serve_seconds * 1e9) : 0;
+    stats.experts.post_ns =
+        experts.post_seconds > 0.0 ? std::uint64_t(experts.post_seconds * 1e9) : 0;
+    stats.experts.bg_pending = memory.bg_pending;
     return stats;
 }
 
