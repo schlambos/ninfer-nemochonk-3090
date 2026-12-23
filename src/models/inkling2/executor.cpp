@@ -43,6 +43,7 @@
 #include <array>
 #include <atomic>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <map>
@@ -1775,6 +1776,12 @@ struct Executor::Impl {
                                     options.expert_cache_bytes.value_or(0);
         if (free <= fixed + 2 * bank) { return 0; }
         const std::uint64_t room = free - fixed - 2 * bank;
+        const bool span_debug = std::getenv("NINFER_SPAN_DEBUG") != nullptr;
+        if (span_debug) {
+            std::fprintf(stderr, "span_debug free=%llu fixed=%llu bank=%llu room=%llu\n",
+                         (unsigned long long) free, (unsigned long long) fixed,
+                         (unsigned long long) bank, (unsigned long long) room);
+        }
         // A chunk routes to nearly every expert of every layer, so it copies or reads about what
         // the cache lacks of them. Beside a cache that holds them all a span saves nothing and
         // costs its rows; beside an automatic cache its rows displace as many bytes of experts,
@@ -1804,12 +1811,27 @@ struct Executor::Impl {
         // wider spans, fixed caches and disk experts keep the rules above. The banks are not
         // the cache's to lend, so they stay out of this bound as they are out of `room`.
         if (growing && model.expert_residency() == ExpertResidency::Host) {
-            const auto tokens = std::uint32_t(std::min<std::uint64_t>(
-                span_capacity, std::uint64_t(2) * options.prefill_chunk));
-            if (tokens > options.prefill_chunk) {
+            // The eighth rule above protects the cache's slots from a wide span; where the
+            // device has room the cache can lend for the span's whole calls, try the same
+            // widths the rule did, widest first (NINFER_SPAN_WIDE=0 keeps the two-chunk
+            // fallback). The borrowed buffers return to the cache after the span.
+            const std::uint32_t wide = std::getenv("NINFER_SPAN_WIDE") == nullptr
+                                           ? kSpanChunks
+                                           : std::uint32_t(std::atoi(std::getenv("NINFER_SPAN_WIDE")));
+            for (std::uint32_t chunks = wide; chunks >= 2; chunks /= 2) {
+                const auto tokens = std::uint32_t(std::min<std::uint64_t>(
+                    span_capacity, std::uint64_t(chunks) * options.prefill_chunk));
+                if (tokens <= options.prefill_chunk) { continue; }
                 const std::uint64_t extra = span_buffers(tokens);
                 const std::uint64_t others =
                     (tokens + options.prefill_chunk - 1) / options.prefill_chunk - 1;
+                if (span_debug) {
+                    std::fprintf(stderr,
+                                 "span_debug fallback chunks=%u tokens=%u extra=%llu all=%llu cache=%llu profitable=%d\n",
+                                 chunks, tokens, (unsigned long long) extra,
+                                 (unsigned long long) all, (unsigned long long) cache,
+                                 int(extra <= room && others * (all - cache) > extra));
+                }
                 if (extra <= room && others * (all - cache) > extra) { return tokens; }
             }
         }
