@@ -582,7 +582,7 @@ struct ExpertDelivery::Impl {
     static constexpr std::size_t kFxsReserve          = 10;
     static constexpr std::uint32_t kFxsWideMinPairs   = 1024; // >= ~103 tokens before reclaiming lent banks
     static constexpr std::uint64_t kFxsPal1SlotBytes  = 3276800ULL; // 3.125 MiB (PAL1 pair + single raw fallback)
-    static constexpr std::uint8_t kFxsCpuPromoteMisses    = 2;   // nominate on 3rd CPU miss (K=2)
+    static constexpr std::uint8_t kFxsCpuPromoteMisses    = 1;   // nominate on 2nd CPU miss (K=1)
     static constexpr std::uint32_t kFxsCpuMissDecayPasses = 128; // halve counters every 128 decode passes
     static constexpr std::uint32_t kFxsRecentDecayPasses  = 4;   // decay recent hits every 4 passes
     static constexpr float kFxsRecentDecay                = 0.95f;
@@ -2734,12 +2734,15 @@ struct ExpertDelivery::Impl {
                 ++delta.fxs_bg_skip_budget;
                 continue;
             }
-            const double mb      = double(in_total) / 1e6;
+            const double mb = double(in_total) / 1e6;
             const double xfer_us = split.copy_us(mb);
+            // `rounds` runs clean simplex H2D during EOT slack without simultaneous demand D2H;
+            // cap the EOT slack time model at simplex PCIe rate while scaling down on faster links.
+            const double bg_xfer_us = std::min(xfer_us, 10.0 + 85.0 * mb);
             const double cpu_save_us =
                 options.cpu.balance ? split.cpu_marginal_us(megabytes(cand.layer), 1)
                                     : split.cpu_us(megabytes(cand.layer), 1);
-            if (eot_gap_samples == 0 || eot_gap_us < kFxsEotSlackMultiplier * xfer_us) {
+            if (eot_gap_samples == 0 || eot_gap_us < kFxsEotSlackMultiplier * bg_xfer_us) {
                 ++delta.fxs_bg_skip_no_slack;
                 continue;
             }
@@ -2764,11 +2767,11 @@ struct ExpertDelivery::Impl {
                     continue;
                 }
                 victim_score = layers[vl].fxs_recent_hits[std::size_t(ve)];
-                if (cand_score < 2.0f || cand_score < 1.25f * victim_score + 0.5f) {
+                if (cand_score < 1.5f || cand_score < 1.25f * victim_score + 0.5f) {
                     ++delta.fxs_bg_skip_unprofitable;
                     continue;
                 }
-            } else if (cand_score < 2.0f) {
+            } else if (cand_score < 1.5f) {
                 ++delta.fxs_bg_skip_unprofitable;
                 continue;
             }
@@ -2791,7 +2794,7 @@ struct ExpertDelivery::Impl {
             r.pal[1]         = in_pal[1];
             r.off1           = in_off1;
             r.total          = in_total;
-            r.xfer_us        = xfer_us;
+            r.xfer_us        = bg_xfer_us;
             r.cpu_save_us    = cpu_save_us;
             eligible.push_back(r);
         }
@@ -2824,7 +2827,7 @@ struct ExpertDelivery::Impl {
                 ++delta.fxs_bg_skip_resident;
                 continue;
             }
-            if (fxs_free_vram_count(clayer.pool) == 0) {
+            if (fxs_free_vram_count(clayer.pool) <= 1) {
                 ++delta.fxs_bg_skip_budget;
                 continue;
             }

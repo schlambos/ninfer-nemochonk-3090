@@ -22,7 +22,7 @@
 namespace ninfer::runtime {
 
 struct LookupGate {
-    static constexpr std::uint64_t kReprobeInterval = 96;
+    static constexpr std::uint64_t kReprobeInterval = 64;
 
     bool open                  = true;
     double accepted            = 0; // EMA of accepted drafts a round
@@ -82,7 +82,7 @@ struct LookupGate {
             bad_streak          = single <= 0.0 ? (bad_streak + 1u) : 0u;
         }
         const double g  = gain(plain_seconds, predicted_round, predicted_accepted);
-        const bool next = open ? (g > 0.10 * plain_seconds && bad_streak < 2u)
+        const bool next = open ? (g > 0.0 && bad_streak < 2u)
                                : (g > 0.25 * plain_seconds && bad_streak == 0u);
         if (next == open) { return false; }
         open = next;

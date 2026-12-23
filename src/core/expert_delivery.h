@@ -156,8 +156,8 @@ struct ExpertDeliveryOptions {
     bool fxs_pal1_vram = false;
     // Asynchronous FXS background promotion budget per decode token at end-of-token slack
     // (AW1 e336bd3ec cost/slack-gated pattern adapted to FXS). 0 disables background fills.
-    std::uint32_t fxs_bg_fills_per_token = 4;
-    std::uint64_t fxs_bg_fill_max_bytes  = 16ULL << 20;
+    std::uint32_t fxs_bg_fills_per_token = 6;
+    std::uint64_t fxs_bg_fill_max_bytes  = 24ULL << 20;
     FxsHostPool* fxs_host = nullptr;
     // What else the owner placed on the device, for an error that finds it short: "12,288 MiB of
     // weights, 9,216 MiB of attention caches for 393,216 positions".
