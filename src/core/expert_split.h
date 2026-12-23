@@ -45,6 +45,15 @@ public:
     // A call's copies of `megabytes` took `microseconds`; its CPU products of `work` took theirs.
     void copied(double megabytes, double microseconds) { copy_.add(megabytes, microseconds); }
     void computed(double work, double microseconds) { cpu_.add(work, microseconds); }
+    // Fitted copy and CPU cost estimates (microseconds) from the lines already maintained above.
+    [[nodiscard]] double copy_us(double megabytes) const noexcept { return copy_.at(megabytes); }
+    [[nodiscard]] double cpu_us(double megabytes, int pairs = 1) const noexcept {
+        return cpu_.at(cpu_work(megabytes, pairs));
+    }
+    [[nodiscard]] double cpu_marginal_us(double megabytes, int pairs = 1) const noexcept {
+        const double delta = cpu_.at(cpu_work(megabytes, pairs)) - cpu_.at(0.0);
+        return delta > 0.0 ? delta : 0.0;
+    }
 
 private:
     TimeFit copy_{10.0, 50.0}; // about 20 GB/s

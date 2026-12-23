@@ -358,17 +358,18 @@ struct ExpertMisses::Impl {
     };
 
     // Rows per task are a multiple of 16: 64 bytes of a task's FP32 outputs.
-    static constexpr int kRowQuantum = 16;
-    // A missing expert the CPU computed in two narrow calls is promoted to the GPU's side of
-    // the next one, where its copy is made anyway and the cache's admission can give it a
-    // slot (a CPU-computed expert takes none and enters only through a tier round). The
-    // counters halve every kCpuMissDecayRequests narrow requests and reset when the expert
-    // next takes the GPU's side without entering a slot, which bounds the retry cadence.
-    // Adapted from schlambos/ninfer-nemochonk-3090 f7009380 (FXS CPU-miss promotion).
-    static constexpr std::uint8_t kCpuPromoteMisses      = 2;
-    static constexpr std::uint32_t kCpuMissDecayRequests = 4096;
-    std::vector<std::vector<std::uint8_t>> cpu_miss_counts; // by layer, by expert; service thread
-    std::uint32_t narrow_since_decay = 0;
+    static constexpr int kRowQuantum            = 16;
+    static constexpr std::size_t kMaxRawNoms    = 512;
+    std::vector<std::vector<std::uint8_t>> cpu_miss_counts; // by layer, by expert
+    std::mutex nomination_mutex;
+    std::vector<CpuMissNomination> pending_nominations;
+    std::uint64_t pending_raw_nominations = 0;
+    std::uint64_t pending_one_off_skips   = 0;
+    std::uint64_t pending_duplicate_skips = 0;
+    std::vector<ExpertSplit> split_snapshots;
+    std::atomic<bool> serving_active{false};
+    std::vector<std::int32_t> admitted_this_call;
+    std::vector<int> balance_pairs;
     std::vector<CpuExpert> cpu_experts;
     ops::GgufCpuActivation shared, shared_up; // the request's tokens, quantized once per format
     std::vector<Piece> pieces;
@@ -593,6 +594,10 @@ struct ExpertMisses::Impl {
         for (std::size_t i = 0; i < layers.size(); ++i) {
             cpu_miss_counts[i].assign(layers[i].experts, 0);
         }
+        pending_nominations.reserve(kMaxRawNoms);
+        split_snapshots.resize(ranks.size());
+        admitted_this_call.reserve(kMaxExpertsPerToken);
+        balance_pairs.reserve(kMaxExperts);
         if (cpu) {
             // By default one thread per physical core, this service's included; pinned, since the
             // products read the experts at memory speed and a core's two threads share its loads.
@@ -849,22 +854,27 @@ struct ExpertMisses::Impl {
             if (shared_up.k() != hidden) { shared_up = ops::GgufCpuActivation(capacity, hidden); }
             shared_up.reset(up_p.format, token_count);
         }
-        pieces.clear();
-        for (int t = 0; t < token_count; ++t) {
-            for (int piece = 0; piece < hidden_pieces; ++piece) {
-                pieces.push_back({0, t, piece, false});
-                if (own_up) { pieces.push_back({0, t, piece, true}); }
+        if (token_count == 1 && !own_up) {
+            shared.quantize_bf16(0, m, 0, hidden / 32);
+        } else {
+            pieces.clear();
+            for (int t = 0; t < token_count; ++t) {
+                for (int piece = 0; piece < hidden_pieces; ++piece) {
+                    pieces.push_back({0, t, piece, false});
+                    if (own_up) { pieces.push_back({0, t, piece, true}); }
+                }
             }
+            pool->run(
+                pieces.size(),
+                [&](std::size_t index) {
+                    const Piece& piece = pieces[index];
+                    (piece.up ? shared_up : shared)
+                        .quantize_bf16(piece.token, m + std::size_t(piece.token) * hidden,
+                                       piece.part * kGroupsPerPiece,
+                                       (piece.part + 1) * kGroupsPerPiece);
+                },
+                [] {}, pin);
         }
-        pool->run(
-            pieces.size(),
-            [&](std::size_t index) {
-                const Piece& piece = pieces[index];
-                (piece.up ? shared_up : shared)
-                    .quantize_bf16(piece.token, m + std::size_t(piece.token) * hidden,
-                                   piece.part * kGroupsPerPiece, (piece.part + 1) * kGroupsPerPiece);
-            },
-            [] {}, pin);
         std::int32_t first = 0;
         for (auto& job : cpu_experts) {
             const int n     = static_cast<int>(job.tokens.size());
@@ -923,7 +933,7 @@ struct ExpertMisses::Impl {
                 parts.push_back({width, cost});
             }
         }
-        tasks = row_tasks(parts, pool->threads(), 32);
+        row_tasks(parts, pool->threads(), 32, tasks);
         pool->run(
             tasks.size(),
             [&](std::size_t index) {
@@ -966,7 +976,7 @@ struct ExpertMisses::Impl {
         for (const auto& job : cpu_experts) {
             parts.push_back({hidden, ExpertSplit::cpu_work(1.0, int(job.tokens.size()))});
         }
-        tasks = row_tasks(parts, pool->threads(), kRowQuantum);
+        row_tasks(parts, pool->threads(), kRowQuantum, tasks);
         pool->run(
             tasks.size(),
             [&](std::size_t index) {
@@ -1050,7 +1060,7 @@ struct ExpertMisses::Impl {
             parts.push_back({middle_width, cost});
             parts.push_back({middle_width, cost});
         }
-        tasks = row_tasks(parts, pool->threads(), kRowQuantum);
+        row_tasks(parts, pool->threads(), kRowQuantum, tasks);
         pool->run(
             tasks.size(),
             [&](std::size_t index) {
@@ -1098,7 +1108,7 @@ struct ExpertMisses::Impl {
         for (const auto& job : cpu_experts) {
             parts.push_back({width, ExpertSplit::cpu_work(1.0, int(job.tokens.size()))});
         }
-        tasks = row_tasks(parts, pool->threads(), kRowQuantum);
+        row_tasks(parts, pool->threads(), kRowQuantum, tasks);
         pool->run(
             tasks.size(),
             [&](std::size_t index) {
@@ -1131,15 +1141,13 @@ struct ExpertMisses::Impl {
         return bytes / 1e6;
     }
 
-    // The CPU's count of a request's missing experts, the last of `order` (most pairs first);
-    // its first `gpu_least` (promoted repeat CPU misses) stay on the GPU whatever the times.
-    static std::size_t balance(ExpertSplit& split, const MissLayer& layer,
-                               const std::vector<std::pair<int, std::int32_t>>& order,
-                               std::size_t gpu_least = 0) {
-        std::vector<int> pairs;
-        pairs.reserve(order.size());
-        for (const auto& [uses, expert] : order) { pairs.push_back(uses); }
-        return split.cpu_count(pairs, expert_megabytes(layer), gpu_least);
+    // The CPU's count of a request's missing experts, the last of `order` (most pairs first).
+    std::size_t balance(ExpertSplit& split, const MissLayer& layer,
+                        const std::vector<std::pair<int, std::int32_t>>& order) {
+        balance_pairs.clear();
+        balance_pairs.reserve(order.size());
+        for (const auto& [uses, expert] : order) { balance_pairs.push_back(uses); }
+        return split.cpu_count(balance_pairs, expert_megabytes(layer));
     }
 
     // The staging one expert of `layer` takes: its projections at 256-byte boundaries and the
@@ -1159,7 +1167,8 @@ struct ExpertMisses::Impl {
                       std::int32_t e, int uses,
                       const std::array<unsigned char, kMaxExperts>& in_use, const void** tables,
                       TablePatch* patches, int& patch_count, std::byte* file_staging,
-                      std::uint64_t& file_used, std::uint64_t reserve, std::uint64_t& bytes) {
+                      std::uint64_t& file_used, std::uint64_t reserve, std::uint64_t& bytes,
+                      bool free_only = false) {
         const bool pinned = std::all_of(
             layer.projections.begin(), layer.projections.end(),
             [&](const auto& p) { return pinned_source(p, e, kernel) != nullptr; });
@@ -1173,9 +1182,11 @@ struct ExpertMisses::Impl {
         std::array<const void*, 3> victim_entry{};
         if (cache) {
             ExpertCache::Admitted admitted;
-            if (!cache->admit(layer_index, e, uses, {in_use.data(), in_use.size()}, admitted)) {
-                return false;
-            }
+            const bool ok =
+                free_only
+                    ? cache->admit_free(layer_index, e, admitted)
+                    : cache->admit(layer_index, e, uses, {in_use.data(), in_use.size()}, admitted);
+            if (!ok) { return false; }
             slot         = admitted.slot;
             victim       = admitted.victim;
             victim_entry = admitted.victim_entry;
@@ -1253,6 +1264,13 @@ struct ExpertMisses::Impl {
     }
 
     void serve_request(Rank& rank, std::uint32_t sequence) {
+        struct ActiveScope {
+            std::atomic<bool>& flag;
+            explicit ActiveScope(std::atomic<bool>& f) noexcept : flag(f) {
+                flag.store(true, std::memory_order_release);
+            }
+            ~ActiveScope() { flag.store(false, std::memory_order_release); }
+        } active_guard(serving_active);
         const auto started = std::chrono::steady_clock::now();
         Mailbox& box       = *rank.box;
         const std::uint32_t layer_index = box.layer;
@@ -1288,37 +1306,25 @@ struct ExpertMisses::Impl {
         auto* file_staging =
             disk ? static_cast<std::byte*>(rank.file_staging->data()) + half * file_half_bytes
                  : nullptr;
-        // Experts with the most pairs go to the GPU; the CPU takes its share from the rest.
-        // Experts the CPU computed in kCpuPromoteMisses earlier narrow calls are promoted:
-        // partitioned to the GPU's side, where they are copied anyway and the cache's
-        // admission can give them a slot (an expert the CPU computes takes no slot and is
-        // never offered one; only a tier round could place it).
+        // Experts with the most pairs go to the GPU; the CPU takes its share from the rest under
+        // the measured ExpertSplit without any forced promotion floor.
         RoutedExperts in_use{};
         auto order = expert_demand({ids, pairs}, {list, missing}, in_use);
-        std::size_t gpu_least = 0;
-        const bool promote    = cpu_capable(layer) && layer_index < cpu_miss_counts.size() &&
-                             !cpu_miss_counts[layer_index].empty();
-        if (promote) {
-            const auto& cpu_misses = cpu_miss_counts[layer_index];
-            const auto it          = std::stable_partition(
-                order.begin(), order.end(), [&](const auto& entry) {
-                    const auto e = std::size_t(entry.second);
-                    return e < cpu_misses.size() && cpu_misses[e] >= kCpuPromoteMisses;
-                });
-            gpu_least = std::size_t(it - order.begin());
-        }
+        const bool nominate = options.cpu_promote_misses > 0 && tokens == 1 &&
+                              cpu_capable(layer) && layer_index < cpu_miss_counts.size();
         std::size_t cpu_count = 0;
         if (cpu_capable(layer)) {
             cpu_count = options.cpu_balance
-                            ? balance(split, layer, order, gpu_least)
-                            : std::min(order.size() - gpu_least,
+                            ? balance(split, layer, order)
+                            : std::min(order.size(),
                                        std::size_t(std::lround(double(order.size()) *
-                                                                options.cpu_share)));
+                                                               options.cpu_share)));
         }
         const std::size_t gpu_count = order.size() - cpu_count;
         std::array<bool, kMaxExperts> on_gpu{};
         std::uint64_t used = 0, file_used = 0, staged_bytes = 0;
         forget_files();
+        admitted_this_call.clear();
         std::uint64_t staged = 0, mapped = 0, admitted_count = 0;
         bool copies = false;
         auto* patches       = static_cast<TablePatch*>(rank.patches->data());
@@ -1334,12 +1340,10 @@ struct ExpertMisses::Impl {
             for (std::size_t i = 0; i < gpu_count; ++i) {
                 const std::int32_t e   = order[i].second;
                 on_gpu[std::size_t(e)] = true;
-                if (promote && std::size_t(e) < cpu_miss_counts[layer_index].size()) {
-                    cpu_miss_counts[layer_index][std::size_t(e)] = 0;
-                }
                 if (admit_expert(layer, layer_index, rank, kernel, e, order[i].first, in_use,
                                  tables, patches, patch_count, file_staging, file_used, 0,
                                  staged_bytes)) {
+                    admitted_this_call.push_back(e);
                     copies = true;
                     ++staged;
                     ++admitted_count;
@@ -1402,21 +1406,25 @@ struct ExpertMisses::Impl {
                 CUDA_CHECK(cudaEventRecord(rank.copied, rank.copies));
             }
         };
-        // The CPU's share, while this thread issues the copies. Experts in the files are read first,
-        // the GPU's and the CPU's at once.
+        // The CPU's share. When all experts lie in host memory (`!disk`) and the call waits on
+        // `box.prepared` for CPU products (`rank.cpu_input`), publish the GPU copy list immediately
+        // before building CPU jobs so the GPU's copy kernel starts H2D transfers concurrently with
+        // CPU quantization and GEMV tasks.
         std::uint64_t cpu_pairs = 0;
         double cpu_work_done    = 0;
         if (cpu_count > 0) {
             cpu_until.store(now_ns() + kCpuSpinNs, std::memory_order_relaxed);
-            if (disk) { choose(); }
+            const bool early_publish = !disk && rank.cpu_input;
+            if (early_publish) {
+                choose();
+                publish();
+            } else if (disk) {
+                choose();
+            }
             cpu_experts.resize(cpu_count);
             for (std::size_t i = 0; i < cpu_count; ++i) {
                 CpuExpert& job = cpu_experts[i];
                 job.expert     = order[gpu_count + i].second;
-                if (promote && std::size_t(job.expert) < cpu_miss_counts[layer_index].size()) {
-                    auto& count = cpu_miss_counts[layer_index][std::size_t(job.expert)];
-                    if (count < std::uint8_t{255}) { ++count; }
-                }
                 job.pairs.clear();
                 job.tokens.clear();
                 for (std::uint32_t p = 0; p < pairs; ++p) {
@@ -1437,10 +1445,12 @@ struct ExpertMisses::Impl {
                 }
             }
             read_files(layer_index, rank);
-            const double microseconds = compute(layer, rank, tokens, [&] {
-                if (!disk) { choose(); }
-                publish();
-            });
+            const double microseconds = early_publish
+                                            ? compute(layer, rank, tokens, [] {})
+                                            : compute(layer, rank, tokens, [&] {
+                                                  if (!disk) { choose(); }
+                                                  publish();
+                                              });
             if (options.cpu_balance) { split.computed(cpu_work_done, microseconds); }
         } else {
             if (rank.product_count) { *static_cast<std::int32_t*>(rank.product_count->data()) = 0; }
@@ -1458,12 +1468,52 @@ struct ExpertMisses::Impl {
                 split.copied(double(staged_bytes) / 1e6, 1e3 * double(milliseconds));
             }
         }
-        if (++narrow_since_decay >= kCpuMissDecayRequests) {
-            narrow_since_decay = 0;
-            for (auto& per_layer : cpu_miss_counts) {
-                for (auto& count : per_layer) { count = std::uint8_t(count >> 1); }
+        if (options.cpu_promote_misses > 0 || !admitted_this_call.empty()) {
+            std::lock_guard nom_lock(nomination_mutex);
+            if (layer_index < cpu_miss_counts.size()) {
+                auto& layer_counts = cpu_miss_counts[layer_index];
+                for (const std::int32_t admitted_e : admitted_this_call) {
+                    if (admitted_e >= 0 && std::size_t(admitted_e) < layer_counts.size()) {
+                        layer_counts[std::size_t(admitted_e)] = 0;
+                    }
+                }
+                if (nominate) {
+                    for (std::size_t i = 0; i < cpu_count; ++i) {
+                        const CpuExpert& job = cpu_experts[i];
+                        if (job.expert < 0 || std::size_t(job.expert) >= layer_counts.size()) {
+                            continue;
+                        }
+                        auto& count              = layer_counts[std::size_t(job.expert)];
+                        const std::uint8_t prior = count;
+                        if (count < std::uint8_t{255}) { ++count; }
+                        if (prior < options.cpu_promote_misses) {
+                            ++pending_one_off_skips;
+                            continue;
+                        }
+                        ++pending_raw_nominations;
+                        const auto dup = std::find_if(
+                            pending_nominations.begin(), pending_nominations.end(),
+                            [&](const CpuMissNomination& x) {
+                                return x.layer == layer_index && x.expert == job.expert;
+                            });
+                        const auto job_pairs =
+                            static_cast<std::uint16_t>(std::min<std::size_t>(job.pairs.size(), 65535));
+                        if (dup != pending_nominations.end()) {
+                            dup->pairs  = std::max(dup->pairs, job_pairs);
+                            dup->misses = std::max(dup->misses, count);
+                            ++pending_duplicate_skips;
+                        } else if (pending_nominations.size() < kMaxRawNoms) {
+                            pending_nominations.push_back(
+                                {layer_index, job.expert, job_pairs, count});
+                        }
+                    }
+                }
+            }
+            if (layer.rank < split_snapshots.size()) {
+                split_snapshots[layer.rank] = split;
             }
         }
+        active_guard.flag.store(false, std::memory_order_release);
         Atomic(box.prepared).store(sequence, cuda::memory_order_release);
         const double seconds =
             std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
@@ -1718,12 +1768,13 @@ struct ExpertMisses::Impl {
         // The admitted experts' reads take what the first round leaves of its file staging.
         std::uint64_t admitted_files = 0;
         forget_files();
+        const bool free_only = tokens > cpu_tokens;
         for (std::size_t i = 0; i < gpu_count; ++i) {
             const auto [uses, e] = order[i];
             if (admit_expert(layer, std::uint32_t(index), rank, false, e, uses, in_use, tables,
                              patches, patch_count,
                              disk ? static_cast<std::byte*>(rank.file_staging->data()) : nullptr,
-                             admitted_files, half_bytes, bytes)) {
+                             admitted_files, half_bytes, bytes, free_only)) {
                 round_of[std::size_t(e)] = 0;
                 ++staged;
                 ++admitted;
@@ -1961,6 +2012,56 @@ std::string ExpertMisses::cpu_description() const {
     return std::to_string(impl_->cpu_threads) +
            (impl_->pool->pinned() ? " pinned threads, " : " threads, ") +
            ops::gguf_cpu_backend_name(impl_->backend);
+}
+
+CpuMissBatch ExpertMisses::take_decode_nominations(std::size_t rank) {
+    CpuMissBatch out;
+    out.workers_busy =
+        impl_->serving_active.load(std::memory_order_acquire) || impl_->any_requested();
+    std::lock_guard lock(impl_->nomination_mutex);
+    out.nominations.swap(impl_->pending_nominations);
+    impl_->pending_nominations.reserve(Impl::kMaxRawNoms);
+    out.raw_nominations = std::exchange(impl_->pending_raw_nominations, 0);
+    out.one_off_skips   = std::exchange(impl_->pending_one_off_skips, 0);
+    out.duplicate_skips = std::exchange(impl_->pending_duplicate_skips, 0);
+    if (rank < impl_->split_snapshots.size()) {
+        out.split = impl_->split_snapshots[rank];
+    }
+    return out;
+}
+
+void ExpertMisses::note_bg_fill_issued(std::size_t layer, std::int32_t expert) {
+    std::lock_guard lock(impl_->nomination_mutex);
+    if (layer < impl_->cpu_miss_counts.size() && expert >= 0 &&
+        std::size_t(expert) < impl_->cpu_miss_counts[layer].size()) {
+        impl_->cpu_miss_counts[layer][std::size_t(expert)] = 0;
+    }
+}
+
+void ExpertMisses::age_cpu_miss_history() {
+    std::lock_guard lock(impl_->nomination_mutex);
+    for (auto& per_layer : impl_->cpu_miss_counts) {
+        for (auto& count : per_layer) { count = std::uint8_t(count >> 1); }
+    }
+}
+
+void ExpertMisses::reset_cpu_miss_history() {
+    std::lock_guard lock(impl_->nomination_mutex);
+    for (auto& per_layer : impl_->cpu_miss_counts) {
+        std::fill(per_layer.begin(), per_layer.end(), std::uint8_t{0});
+    }
+    impl_->pending_nominations.clear();
+    impl_->pending_raw_nominations = 0;
+    impl_->pending_one_off_skips   = 0;
+    impl_->pending_duplicate_skips = 0;
+}
+
+void ExpertMisses::discard_pending_nominations() {
+    std::lock_guard lock(impl_->nomination_mutex);
+    impl_->pending_nominations.clear();
+    impl_->pending_raw_nominations = 0;
+    impl_->pending_one_off_skips   = 0;
+    impl_->pending_duplicate_skips = 0;
 }
 
 } // namespace ninfer::models::qwen4_exp

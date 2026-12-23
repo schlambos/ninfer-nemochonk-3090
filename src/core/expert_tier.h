@@ -82,6 +82,10 @@ public:
     struct Victim {
         std::uint32_t layer = 0;
         std::int32_t expert = -1; // -1: none qualifies
+        float count         = 0;
+        bool saw_busy       = false;
+        bool has_non_busy   = false;
+        float busy_count    = 0;
     };
     // For a miss of `layer` the GPU copies anyway, with `pairs` routes in its call: among the
     // coldest held experts of its pool as the last pass, seed or prompt ended (the first 32 still
@@ -89,6 +93,12 @@ public:
     // and whose count, times gain_ratio plus min_gain, the candidate's with these pairs reaches.
     [[nodiscard]] Victim admission_victim(std::size_t layer, std::int32_t expert, float pairs,
                                           std::span<const unsigned char> busy);
+    // For an asynchronous background fill candidate whose routes are already recorded in `entries_`
+    // (never double-counting pairs): coldest non-busy held expert of its pool that satisfies
+    // `min_count` and `gain_ratio * victim.count + min_gain`.
+    [[nodiscard]] Victim background_victim(std::size_t layer, std::int32_t expert,
+                                           std::size_t busy_layer,
+                                           std::span<const unsigned char> busy);
 
     struct Swap {
         std::uint32_t layer = 0;

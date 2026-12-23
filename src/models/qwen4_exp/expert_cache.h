@@ -32,6 +32,7 @@
 // as it grows (shrink).
 
 #include "core/device.h"
+#include "core/expert_split.h"
 #include "core/expert_tier.h"
 #include "core/growable_region.h"
 #include "core/host_worker_pool.h"
@@ -66,6 +67,33 @@ struct ExpertCacheLayer {
     ExpertBank gate, up, down;
 };
 
+struct CpuMissNomination {
+    std::uint32_t layer = 0;
+    std::int32_t expert = -1;
+    std::uint16_t pairs = 0;
+    std::uint8_t misses = 0;
+};
+
+struct ExpertCacheBgOptions {
+    bool enabled                      = false;
+    std::uint32_t fills_per_token     = 1;           // 0: real zero-issue path
+    std::uint64_t max_bytes_per_token = 8ULL << 20;  // 0: zero-issue path
+    bool pace_rounds                  = false;       // hold new round/bg issue while side busy
+    double min_slack_multiplier       = 1.5;
+};
+
+struct ExpertCacheDecodeContext {
+    std::span<const CpuMissNomination> nominations{};
+    std::uint64_t raw_nominations = 0;
+    std::uint64_t one_off_skips   = 0;
+    std::uint64_t duplicate_skips = 0;
+    ExpertSplit split{};
+    bool slack_known         = false;
+    double slack_us          = 0.0;
+    bool workers_busy        = false;
+    cudaEvent_t readers_done = nullptr;
+};
+
 struct ExpertCacheStats {
     std::uint64_t routes       = 0; // (token, expert) pairs observed
     std::uint64_t hits         = 0; // of them, served from a slot
@@ -83,6 +111,36 @@ struct ExpertCacheStats {
     std::uint64_t cache_read_bytes     = 0;
     std::uint64_t cache_grown_bytes    = 0;
     std::uint64_t cache_released_bytes = 0;
+    // Separated admission, transfer class, and asynchronous CPU-miss fill counters.
+    std::uint64_t demand_admissions         = 0;
+    std::uint64_t round_admissions          = 0;
+    std::uint64_t round_issued              = 0;
+    std::uint64_t demand_copied_bytes       = 0;
+    std::uint64_t round_copied_bytes        = 0;
+    std::uint64_t cpu_bg_copied_bytes       = 0;
+    std::uint64_t unclassified_copied_bytes = 0;
+    std::uint64_t cpu_bg_nominations        = 0;
+    std::uint64_t cpu_bg_candidates         = 0;
+    std::uint64_t cpu_bg_issued             = 0;
+    std::uint64_t cpu_bg_completed          = 0;
+    std::uint64_t cpu_bg_cancelled          = 0;
+    std::uint64_t cpu_bg_skip_one_off       = 0;
+    std::uint64_t cpu_bg_skip_resident      = 0;
+    std::uint64_t cpu_bg_skip_pending       = 0;
+    std::uint64_t cpu_bg_skip_lent          = 0;
+    std::uint64_t cpu_bg_skip_ineligible    = 0;
+    std::uint64_t cpu_bg_skip_duplicate     = 0;
+    std::uint64_t cpu_bg_skip_unprofitable  = 0;
+    std::uint64_t cpu_bg_skip_busy_victim   = 0;
+    std::uint64_t cpu_bg_skip_rounds_busy   = 0;
+    std::uint64_t cpu_bg_skip_no_slack      = 0;
+    std::uint64_t cpu_bg_skip_budget        = 0;
+    std::uint64_t cpu_bg_useful_hits        = 0;
+    std::uint64_t cpu_bg_useful_fills       = 0;
+    std::uint64_t cpu_bg_unused_evictions   = 0;
+    std::uint64_t serve_ns                  = 0;
+    std::uint64_t post_ns                   = 0;
+    std::uint32_t bg_pending                = 0;
 };
 
 class ExpertCache {
@@ -100,16 +158,34 @@ public:
     ExpertCache(const ExpertCache&)            = delete;
     ExpertCache& operator=(const ExpertCache&) = delete;
 
+    void set_bg_options(ExpertCacheBgOptions options);
+    [[nodiscard]] ExpertCacheBgOptions bg_options() const noexcept;
+
     // The routes one pass took through `layer`: `ids` holds every (token, slot) pair's expert.
     // `learn`: a decode or verification pass, whose routes the tier counts (a prompt chunk's only
     // feed the statistics and the recorded totals).
     void observe(std::size_t layer, std::span<const std::int32_t> ids, bool learn);
+    // Batched observation across a pass's visits under a single mutex acquisition.
+    void observe_batch(std::size_t visits, const std::int32_t* route_host, std::size_t pitch,
+                       std::size_t used, std::span<const std::size_t> stored_layer_of, bool learn,
+                       std::size_t mtp_layer = ~std::size_t{0},
+                       std::span<const std::int32_t> mtp_ids = {});
     // Ends a decode pass: tables of candidates whose copies have landed move to their slots, every
     // few passes the tier's round queues its swaps, and each pass starts its share of the queue:
     // their victims leave the tables, their candidates' copies start. Between passes only, once the
     // last pass has ended (a draft may run); the next pass on each layer's stream sees every table
     // change.
     void adapt();
+    // Ends a decode pass with cost-aware asynchronous CPU-miss background fill candidates; returns
+    // the (layer, expert) pairs issued as discretionary background fills on this pass.
+    std::vector<std::pair<std::uint32_t, std::int32_t>>
+    adapt_decode(const ExpertCacheDecodeContext& ctx);
+    // Non-blockingly lands any completed side-stream copies, uploads newly dirtied tables, and
+    // ensures every rank's compute stream waits for pending table uploads before the next pass.
+    void prepare_compute();
+    // Drains in-flight side-stream work and cancels any unpublished discretionary background fills,
+    // restoring their slots to free state without publishing partial or unwanted state.
+    void cancel_pending_bg();
     // Projection k (0 gate, 1 up, 2 down) of `expert` in its device slot, or null when the expert
     // is not cached. Slots are zeroed when allocated and 256 zero bytes follow the last, as the
     // expert matrix kernel needs (see moe_experts_gguf).
@@ -204,6 +280,12 @@ public:
 
 private:
     struct Layer;
+    void observe_locked(std::size_t index, std::span<const std::int32_t> ids, bool learn);
+    std::vector<std::pair<std::uint32_t, std::int32_t>>
+    adapt_impl(const ExpertCacheDecodeContext* ctx);
+    void note_eviction(Layer& layer, std::int32_t slot, bool was_pending);
+    [[nodiscard]] bool side_idle_locked(std::size_t rank);
+    void refresh_bg_pending_locked() noexcept;
     void upload(Layer& layer, cudaStream_t stream);
     // Moves the candidates of landed round copies into their slots' table entries.
     void land();
@@ -229,6 +311,9 @@ private:
     std::vector<cudaEvent_t> evicted_;
     // By rank: the side stream has put the text layers' tables up; the compute stream waits on it.
     std::vector<cudaEvent_t> uploaded_;
+    std::vector<cudaEvent_t> side_idle_;
+    std::vector<unsigned char> side_submitted_;
+    std::vector<unsigned char> fence_pending_;
 
     // Copies that the loader thread queues once it has read their experts: until then their event
     // is not recorded.
@@ -238,11 +323,13 @@ private:
     };
 
     struct Copy {
-        std::size_t layer  = 0;
-        std::int32_t expert = -1;
-        std::int32_t slot   = -1;
-        cudaEvent_t done    = nullptr;
+        std::size_t layer        = 0;
+        std::int32_t expert      = -1;
+        std::int32_t slot        = -1;
+        cudaEvent_t done         = nullptr;
         std::shared_ptr<Load> load; // null for a pinned expert's copy
+        std::uint64_t generation = 0;
+        bool from_bg_fill        = false;
     };
 
     // Queues the copies of a pinned expert into its slot on `stream`, or appends a located one's to
@@ -281,6 +368,7 @@ private:
     };
 
     std::vector<Elastic> elastic_;
+    ExpertCacheBgOptions bg_{};
     ExpertCacheStats stats_;
     ExpertFiles* files_ = nullptr;
     // Reads located experts in the order their copies were asked for; the last one asked for.

@@ -563,6 +563,60 @@ void rows() {
         }
     }
     require(row_tasks({}, 8, 16).empty(), "no rows, no tasks");
+    std::vector<RowTask> reused;
+    const std::vector<RowPart> sample_parts{{512, 1.0}, {512, 1.0}};
+    row_tasks(sample_parts, 8, 32, reused);
+    require(reused == row_tasks(sample_parts, 8, 32), "in-place row_tasks matches by-value");
+}
+
+void tier_background_victim() {
+    using State = ExpertTier::State;
+    ExpertTier tier({8}, {0}, {.every = 0, .decay = 0.95F, .min_gain = 2.0F, .min_count = 2.0F,
+                               .gain_ratio = 1.5F});
+    for (std::int32_t e = 0; e < 4; ++e) { tier.set(0, e, State::Held); }
+    tier.set(0, 4, State::Pending);
+    // Held counts: expert 0 -> 0, expert 1 -> 1, expert 2 -> 4, expert 3 -> 10.
+    tier.route(0, 1, 1.0F);
+    tier.route(0, 2, 4.0F);
+    tier.route(0, 3, 10.0F);
+    // Candidate 5 has stored count 1.5 (below min_count / margin without extra pairs): unlike
+    // admission_victim(..., pairs=2), background_victim must NOT double-count pairs.
+    tier.route(0, 5, 1.5F);
+    std::vector<unsigned char> busy(8, 0);
+    require(tier.background_victim(0, 5, 0, busy).expert < 0,
+            "background_victim never double-counts pairs");
+    require(tier.background_victim(0, 0, 0, busy).expert < 0 &&
+                tier.background_victim(0, 4, 0, busy).expert < 0,
+            "held and pending experts cannot be background candidates");
+
+    // Candidate 6 has stored count 3.6: beats expert 0 (0) and expert 1 (1.5*1 + 2 = 3.5), not 2.
+    tier.route(0, 6, 3.6F);
+    const auto v0 = tier.background_victim(0, 6, 0, busy);
+    require(v0.expert == 0 && near(v0.count, 0.0F) && v0.has_non_busy && !v0.saw_busy,
+            "coldest non-busy victim selected");
+
+    // Mark expert 0 busy: falls back to expert 1 (count 1.0) while recording saw_busy.
+    busy[0] = 1;
+    const auto v1 = tier.background_victim(0, 6, 0, busy);
+    require(v1.expert == 1 && near(v1.count, 1.0F) && v1.saw_busy && near(v1.busy_count, 0.0F),
+            "skips busy victim to next qualifying non-busy victim");
+
+    // Mark expert 1 busy too: remaining non-busy experts (2 and 3) are too warm for 3.6.
+    busy[1] = 1;
+    const auto blocked = tier.background_victim(0, 6, 0, busy);
+    require(blocked.expert < 0 && blocked.saw_busy && blocked.has_non_busy &&
+                near(blocked.busy_count, 0.0F),
+            "reports busy cold victim when warmer non-busy slots are unprofitable");
+
+    // Cost helpers on ExpertSplit.
+    ExpertSplit split_est;
+    for (int i = 0; i < 200; ++i) {
+        split_est.copied(2.0, 200.0);
+        split_est.computed(2.0, 400.0);
+    }
+    require(split_est.copy_us(1.0) > 0.0 && split_est.cpu_us(1.0, 1) > split_est.copy_us(1.0) &&
+                split_est.cpu_marginal_us(1.0, 2) > split_est.cpu_marginal_us(1.0, 1),
+            "ExpertSplit cost accessors reflect fitted lines");
 }
 
 } // namespace
@@ -571,6 +625,7 @@ int main() {
     try {
         tier_rounds();
         tier_admission();
+        tier_background_victim();
         tier_matches_whole_sort(1.0F);
         tier_matches_whole_sort(1.5F);
         tier_settle();

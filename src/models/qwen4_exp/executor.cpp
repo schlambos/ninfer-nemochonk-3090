@@ -1613,6 +1613,15 @@ struct Executor::Impl {
     // the cache lacks as a verification does, instead of taking the slot pool back from the cache
     // and copying every routed expert the cache lacks into it.
     std::uint32_t prompt_miss_tokens = 0;
+    std::uint32_t pass_miss_tokens   = 0;
+    bool async_host_decode           = false;
+    static constexpr std::uint32_t kQwen4CpuMissAgeTokens = 64;
+    std::uint32_t decode_tokens_since_age                 = 0;
+    std::vector<std::size_t> visit_stored_layers;
+    std::chrono::steady_clock::time_point eot_routes_ready_at{};
+    bool eot_waiting_next_pass      = false;
+    double eot_slack_us             = 0.0;
+    std::uint64_t eot_slack_samples = 0;
     // Each expert layer's routes of the current pass, [layer][K * prefill_chunk] in one block per
     // rank (a stage's layers are consecutive), so one copy brings a rank's text layers home.
     std::vector<DeviceBuffer> route_blocks; // by rank
@@ -1620,6 +1629,7 @@ struct Executor::Impl {
     std::unique_ptr<PinnedHostBuffer> route_host;
     std::uint32_t pending_routes = 0;
     bool pending_decode          = true; // they came from a decode step or verification
+    bool pending_single_decode   = false;
     // The text layers whose routes the record holds: all, or all but a K/V-only last layer.
     std::size_t pending_route_layers = 0;
 
@@ -3172,7 +3182,12 @@ struct Executor::Impl {
             }
             current.end = i + 1;
         }
-        if (current.rank != model.head_rank()) {
+        const bool separate_head =
+            current.rank != model.head_rank() ||
+            (device.size() == 1 && model.options().experts == ExpertResidency::Host &&
+             options.sequences == 1 && !mtp && !drafter && options.draft_tokens == 0 &&
+             gguf_experts() && (current.end > current.begin || current.embed));
+        if (separate_head) {
             ranges.push_back(current);
             current =
                 Segment{.rank = model.head_rank(), .begin = layers.size(), .end = layers.size()};
@@ -5820,7 +5835,27 @@ struct Executor::Impl {
                              : !pooled                  ? options.prefill_chunk
                              : miss.tail_skip_rank != 0 ? 0
                                                         : kMissTokens;
-        miss.token_capacity = std::max(miss_tokens, prompt_miss_tokens);
+        async_host_decode = cache != nullptr && !stream && !hybrid && device.size() == 1 &&
+                            options.sequences == 1 &&
+                            model.options().experts == ExpertResidency::Host && gguf_experts() &&
+                            !mtp && !drafter && options.draft_tokens == 0 && miss.cpu_balance;
+        if (async_host_decode) {
+            miss.cpu_promote_misses = 2;
+            cache->set_bg_options(
+                ExpertCacheBgOptions{.enabled             = true,
+                                     .fills_per_token     = 1,
+                                     .max_bytes_per_token = 8ULL << 20,
+                                     .pace_rounds         = true,
+                                     .min_slack_multiplier = 1.5});
+        }
+        pass_miss_tokens = (async_host_decode && pooled && miss.tail_skip_rank == 0)
+                               ? std::uint32_t(kPrefetchTokens - 1)
+                               : prompt_miss_tokens;
+        miss.token_capacity = std::max({miss_tokens, prompt_miss_tokens, pass_miss_tokens});
+        visit_stored_layers.resize(layers.size());
+        for (std::size_t i = 0; i < layers.size(); ++i) {
+            visit_stored_layers[i] = expert_of(i);
+        }
         misses              = std::make_unique<ExpertMisses>(
             device, std::move(out),
             stream || expert_files ? model.files() : std::vector<std::filesystem::path>{}, miss,
@@ -6092,11 +6127,17 @@ struct Executor::Impl {
 
     // Feeds the last pass's routes to the expert cache and lets it swap experts, before the next
     // pass reads the tables.
-    void settle_routes() {
+    void settle_routes(bool overlapped_with_head = false) {
         if (pending_routes == 0 && mtp_routes == 0) { return; }
         for (auto& rank : ranks) {
             RankBinding bind(device, rank.rank);
             CUDA_CHECK(ninfer::wait_for_event(rank.routes));
+        }
+        if (pending_single_decode) {
+            eot_routes_ready_at   = std::chrono::steady_clock::now();
+            eot_waiting_next_pass = true;
+        } else {
+            eot_waiting_next_pass = false;
         }
         const std::uint64_t pairs =
             std::uint64_t(config.num_experts_per_tok) * options.prefill_chunk;
@@ -6106,23 +6147,51 @@ struct Executor::Impl {
             // The tier learns from decode and verification passes; a prompt chunk, which routes
             // nearly every expert, only counts toward the statistics.
             const bool decode = pending_decode;
-            // Each visit's routes count toward its stored layer's experts.
-            if (pending_routes > 0) {
-                for (std::size_t i = 0; i < pending_route_layers; ++i) {
-                    cache->observe(expert_of(i), std::span(host + i * pairs, used), decode);
+            if (visit_stored_layers.size() != layers.size()) {
+                visit_stored_layers.resize(layers.size());
+                for (std::size_t i = 0; i < layers.size(); ++i) {
+                    visit_stored_layers[i] = expert_of(i);
                 }
             }
-            if (mtp_routes > 0) {
-                cache->observe(text_experts(),
-                               std::span(host + layers.size() * pairs,
-                                         std::size_t(config.num_experts_per_tok) * mtp_routes),
-                               true);
+            const std::span<const std::int32_t> mtp_span =
+                mtp_routes > 0
+                    ? std::span(host + layers.size() * pairs,
+                                std::size_t(config.num_experts_per_tok) * mtp_routes)
+                    : std::span<const std::int32_t>{};
+            cache->observe_batch(pending_routes > 0 ? pending_route_layers : 0, host, pairs, used,
+                                 visit_stored_layers, decode,
+                                 mtp_routes > 0 ? text_experts() : ~std::size_t{0}, mtp_span);
+            if (decode) {
+                if (pending_single_decode && misses) {
+                    const CpuMissBatch batch = misses->take_decode_nominations(0);
+                    const ExpertCacheDecodeContext ctx{
+                        .nominations     = batch.nominations,
+                        .raw_nominations = batch.raw_nominations,
+                        .one_off_skips   = batch.one_off_skips,
+                        .duplicate_skips = batch.duplicate_skips,
+                        .split           = batch.split,
+                        .slack_known     = eot_slack_samples > 0,
+                        .slack_us        = eot_slack_us,
+                        .workers_busy    = batch.workers_busy,
+                        .readers_done    = overlapped_with_head ? ranks[0].routes : nullptr};
+                    const auto issued = cache->adapt_decode(ctx);
+                    for (const auto& [l, e] : issued) { misses->note_bg_fill_issued(l, e); }
+                    if (++decode_tokens_since_age >= kQwen4CpuMissAgeTokens) {
+                        decode_tokens_since_age = 0;
+                        misses->age_cpu_miss_history();
+                    }
+                } else {
+                    if (misses) { misses->discard_pending_nominations(); }
+                    cache->adapt();
+                }
+            } else if (misses) {
+                misses->discard_pending_nominations();
             }
-            if (decode) { cache->adapt(); }
         }
-        pending_routes = 0;
-        pending_decode = true;
-        mtp_routes     = 0;
+        pending_routes        = 0;
+        pending_decode        = true;
+        pending_single_decode = false;
+        mtp_routes            = 0;
     }
 
     // Brings the pass's routes to the host for the expert cache's counts; nothing else reads them.
@@ -6146,9 +6215,10 @@ struct Executor::Impl {
             RankBinding bind(device, rank.rank);
             CUDA_CHECK(cudaEventRecord(rank.routes, rank.stream));
         }
-        pending_routes       = tokens;
-        pending_route_layers = routed;
-        pending_decode       = tokens <= std::uint32_t(kVectorTokens) || verifying;
+        pending_routes        = tokens;
+        pending_route_layers  = routed;
+        pending_decode        = tokens <= std::uint32_t(kVectorTokens) || verifying;
+        pending_single_decode = async_host_decode && tokens == 1 && !prompt_pass && !verifying;
     }
 
     // The state regions a reset zeroes, a snapshot keeps and a restore puts back: the recurrent
@@ -9626,6 +9696,25 @@ struct Executor::Impl {
                 rank.kv_staged_end = 0;
             }
         }
+        if (!warming) {
+            if (!prompt_pass && !verifying && t == 1 && eot_waiting_next_pass) {
+                const double gap_us =
+                    std::chrono::duration<double, std::micro>(
+                        std::chrono::steady_clock::now() - eot_routes_ready_at)
+                        .count();
+                if (gap_us > 0.0 && gap_us < 50'000.0) {
+                    eot_slack_us =
+                        eot_slack_samples == 0 ? gap_us : (0.85 * eot_slack_us + 0.15 * gap_us);
+                    ++eot_slack_samples;
+                }
+            }
+            eot_waiting_next_pass = false;
+            if (prompt_pass && parts.size() == 1 &&
+                (parts.front().sequence->position == 0 || t > std::int32_t(kMissTokens))) {
+                decode_tokens_since_age = 0;
+                if (misses) { misses->reset_cpu_miss_history(); }
+            }
+        }
         settle_routes();
         // A copy queued for an earlier pass may predate the cache's last swaps.
         forget_prefetches();
@@ -9636,6 +9725,7 @@ struct Executor::Impl {
                          part.sequence->position + part.offset + std::uint32_t(part.count));
         }
         place_pools(wide);
+        if (cache && !wide) { cache->prepare_compute(); }
         if (stream) {
             stream->give_back(0);
             // The tables the misses split by, before the pass (and outside its capture).
@@ -9700,7 +9790,13 @@ struct Executor::Impl {
         const std::span<const Segment> plan = short_verify ? short_verify_segments : segments;
         seal_appends                        = !verifying && shape == nullptr;
         const bool replay = shape != nullptr && bind_segments(*shape, plan, parts, t);
+        const bool overlap_head_settle =
+            async_host_decode && cache && !warming && !kv_only_pass && logit_rows > 0 &&
+            plan.size() >= 2 && plan.back().head && plan.back().begin == layers.size();
         for (std::size_t i = 0; i < plan.size(); ++i) {
+            if (overlap_head_settle && i + 1 == plan.size()) {
+                record_routes(static_cast<std::uint32_t>(t), layers.size());
+            }
             const Segment& segment = plan[i];
             if (i > 0 && plan[i - 1].rank != segment.rank) {
                 cross(plan[i - 1].rank, segment.rank, t);
@@ -9738,7 +9834,11 @@ struct Executor::Impl {
                 }
             }
         }
-        record_routes(static_cast<std::uint32_t>(t), layers.size() - (kv_only_pass ? 1 : 0));
+        if (overlap_head_settle) {
+            settle_routes(/*overlapped_with_head=*/true);
+        } else {
+            record_routes(static_cast<std::uint32_t>(t), layers.size() - (kv_only_pass ? 1 : 0));
+        }
         // While a staged layer waits on the device for its missing experts, no other launch may
         // load a kernel lazily: loading can wait for the device to go idle, the waiting kernel for
         // the misses' service, and the service's own calls for the loader. The caller's next
@@ -9747,12 +9847,15 @@ struct Executor::Impl {
     }
 
     // Whether the staged misses serve a pass of `t` tokens: a decode step, a verification up to
-    // their widest call, the joint one of all sequences included, or a prompt chunk up to
-    // prompt_miss_tokens. A wider pass copies its layers' missing experts into the slot pools
-    // instead. Either way a call past kVectorTokens takes the matrix kernel, as over device banks.
+    // their widest call, the joint one of all sequences included, or a standalone pass up to
+    // pass_miss_tokens (prompt_miss_tokens inside a multi-chunk span). A wider pass copies its
+    // layers' missing experts into the slot pools instead. Either way a call past kVectorTokens
+    // takes the matrix kernel, as over device banks.
     [[nodiscard]] bool served_by_misses(std::int32_t t) const {
+        const std::uint32_t limit =
+            span_call == SpanCall::None ? pass_miss_tokens : prompt_miss_tokens;
         return misses && (t <= kVectorTokens || (verifying && std::uint32_t(t) <= miss_tokens) ||
-                          std::uint32_t(t) <= prompt_miss_tokens);
+                          std::uint32_t(t) <= limit);
     }
 
     // Whether a prompt chunk of `t` tokens takes the staged misses rather than the slot pool.
@@ -10440,6 +10543,11 @@ struct Executor::Impl {
             return static_cast<float*>(span_stack.p) + chunks[k].at * width;
         };
         seal_appends = true;
+        if (!warming) {
+            eot_waiting_next_pass   = false;
+            decode_tokens_since_age = 0;
+            if (misses) { misses->reset_cpu_miss_history(); }
+        }
         settle_routes();
         forget_prefetches();
         for (const SpanChunk& chunk : chunks) {
@@ -11467,6 +11575,11 @@ struct Executor::Impl {
             for (std::uint32_t s = 0; s < options.sequences; ++s) { release_context(s); }
         }
         warming = false;
+        eot_waiting_next_pass   = false;
+        decode_tokens_since_age = 0;
+        eot_slack_samples       = 0;
+        eot_slack_us            = 0.0;
+        if (misses) { misses->reset_cpu_miss_history(); }
     }
 
     // The widths at which rounds of one to kBatchGraphRows block-drafted sequences verify
@@ -14456,8 +14569,10 @@ ExpertCacheStats Executor::expert_cache_stats() const noexcept {
         const auto staged = impl_->misses->stats();
         out.cpu_routes += staged.cpu_pairs;
         out.copied_bytes += staged.staged_bytes;
+        out.demand_copied_bytes += staged.staged_bytes;
         out.miss_requests   = staged.requests;
         out.miss_service_ns = std::uint64_t(staged.service_seconds * 1e9);
+        out.serve_ns        = out.miss_service_ns;
         out.miss_read_bytes = staged.buffered_bytes;
         out.miss_read_ns    = staged.buffered_read_ns;
     }
@@ -14534,11 +14649,16 @@ void Executor::abort(std::uint32_t sequence) {
     if (impl_->table) { impl_->table->wait(); }
     impl_->rows_waited = true;
     impl_->device.synchronize();
-    impl_->pending_routes = 0;
-    impl_->pending_decode = true;
-    impl_->mtp_routes = 0;
-    impl_->verifying = false;
+    impl_->pending_routes        = 0;
+    impl_->pending_decode        = true;
+    impl_->pending_single_decode = false;
+    impl_->eot_waiting_next_pass = false;
+    impl_->decode_tokens_since_age = 0;
+    impl_->mtp_routes            = 0;
+    impl_->verifying             = false;
     impl_->verified.clear();
+    if (impl_->misses) { impl_->misses->reset_cpu_miss_history(); }
+    if (impl_->cache) { impl_->cache->cancel_pending_bg(); }
     impl_->reset(sequence);
 }
 

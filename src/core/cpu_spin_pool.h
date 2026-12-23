@@ -108,10 +108,13 @@ struct RowPart {
 struct RowTask {
     std::uint32_t part = 0;
     int begin = 0, end = 0;
+    bool operator==(const RowTask&) const noexcept = default;
 };
 
 // The parts' rows as about three tasks per thread of about equal work; a task stays in its part
 // and starts at a multiple of `quantum` rows.
+void row_tasks(std::span<const RowPart> parts, std::uint32_t threads, int quantum,
+               std::vector<RowTask>& out);
 [[nodiscard]] std::vector<RowTask> row_tasks(std::span<const RowPart> parts, std::uint32_t threads,
                                              int quantum);
 
@@ -167,11 +170,13 @@ public:
         // A claim runs a job only when the run size names the ticket's generation.
         job_.size.store(generation << 32 | count, std::memory_order_release);
         ticket_.store(generation << 32, std::memory_order_release);
-        {
-            std::lock_guard lock(mutex_);
-            wake_line_.posted.store(generation, std::memory_order_release);
+        wake_line_.posted.store(generation, std::memory_order_seq_cst);
+        if (sleeping_.load(std::memory_order_seq_cst) != 0) {
+            {
+                std::lock_guard lock(mutex_);
+            }
+            wake_.notify_all();
         }
-        wake_.notify_all();
         // The jobs reference the caller's frame: a failing side still waits for them.
         std::exception_ptr side_failure;
         try {
@@ -216,6 +221,7 @@ private:
         std::atomic<std::chrono::steady_clock::rep> finished{0};
     } complete_;
     alignas(64) std::mutex mutex_;
+    std::atomic<std::uint32_t> sleeping_{0};
     std::mutex failure_mutex_;
     std::condition_variable wake_;
     std::exception_ptr failure_;
