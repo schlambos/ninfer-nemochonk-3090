@@ -508,6 +508,11 @@ void ExpertCache::upload(Layer& layer, cudaStream_t stream) {
 }
 
 void ExpertCache::land() {
+    // One query per distinct event per call (AW1 bf51e7bde, adapted): a round's copies
+    // share their completion event, and a completed event stays complete. Caching a
+    // not-ready answer for the rest of this call can only land that batch one call
+    // later, where its pending slots still count as misses, so no result changes.
+    std::vector<std::pair<cudaEvent_t, cudaError_t>> queried;
     std::vector<std::pair<cudaEvent_t, std::size_t>> landed; // with the rank it was made on
     for (auto it = copies_.begin(); it != copies_.end();) {
         const auto loaded = it->load ? it->load->state.load(std::memory_order_acquire)
@@ -532,7 +537,19 @@ void ExpertCache::land() {
             it = copies_.erase(it);
             continue;
         }
-        const cudaError_t status = cudaEventQuery(it->done);
+        cudaError_t status = cudaSuccess;
+        bool cached        = false;
+        for (const auto& [event, answer] : queried) {
+            if (event == it->done) {
+                status = answer;
+                cached = true;
+                break;
+            }
+        }
+        if (!cached) {
+            status = cudaEventQuery(it->done);
+            queried.emplace_back(it->done, status);
+        }
         if (status == cudaErrorNotReady) {
             ++it;
             continue;

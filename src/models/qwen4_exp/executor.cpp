@@ -4584,7 +4584,14 @@ struct Executor::Impl {
             }
             const auto mapped = cache ? cache->elastic_bytes(r) : stream->elastic_bytes(r);
             const auto room   = cache_room(r);
-            const auto bytes  = cache_budgets[r].growth(room, growth_margin, mapped);
+            // A single-rank host cache's elastic slots may also take the memory past
+            // the static cache limit that the unreached context leaves free beside
+            // growth_margin: back_marks shrinks them ahead of every plane it backs,
+            // so a longer context reclaims them in time (ExpertBudget::elastic_growth).
+            // The disk stream's elastic slots and multi-rank caches keep the limit.
+            const auto bytes  = cache && device.size() == 1
+                                    ? cache_budgets[r].elastic_growth(room, growth_margin)
+                                    : cache_budgets[r].growth(room, growth_margin, mapped);
             if (bytes != 0) {
                 if (cache) {
                     cache_grown += cache->expand(r, bytes, !startup);
