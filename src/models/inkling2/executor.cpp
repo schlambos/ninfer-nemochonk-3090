@@ -391,7 +391,10 @@ struct Executor::Impl {
     std::unique_ptr<WorkspaceArena> workspace;
     std::size_t workspace_bytes = 0;
     std::size_t workspace_baseline = 0;
-    bool workspace_elastic = false, workspace_full = true;
+    // Bytes of the region mapped now: the baseline between prompts, more while a
+    // prompt-shaped call holds its planned share of the tail.
+    std::size_t workspace_mapped = 0;
+    bool workspace_elastic = false;
     // A prompt span's borrowed buffers held across consecutive spans until the first
     // decode call gives them back (release_prompt_memory).
     DeviceBuffer span_held;
@@ -814,7 +817,7 @@ struct Executor::Impl {
                 throw InsufficientMemory(
                     "Inkling 2: no device memory for the decode workspace prefix");
             }
-            workspace_full = workspace_baseline >= workspace_bytes;
+            workspace_mapped = workspace_baseline;
             workspace      = std::make_unique<WorkspaceArena>(
                 DeviceSpan{workspace_region.data(), workspace_bytes});
             std::fprintf(stderr,
@@ -1848,25 +1851,42 @@ struct Executor::Impl {
         delivery->grow_cache();
     }
 
-    // Before a prompt-shaped call beside an elastic workspace: the tail mapped again,
-    // the expert cache giving memory back as it does for the KV caches in back(). Held
-    // across consecutive prompt calls. Outside capture (prompt calls run eagerly).
+    // Before a prompt-shaped call beside an elastic workspace: its planned share of
+    // the tail mapped again, the expert cache giving memory back as it does for the KV
+    // caches in back(). Only the share for the token count of the call is mapped: a
+    // 28-row control feed after a reply shrinks the cache by its own small plan, not
+    // by the whole prompt tail. Held across consecutive prompt calls (a wider call
+    // maps more). Outside capture (prompt calls run eagerly).
+    void ensure_workspace_for(std::size_t tokens) {
+        if (!workspace_elastic) { return; }
+        const std::size_t target =
+            std::min(workspace_bytes,
+                     std::max(workspace_baseline,
+                              round_up(plan_workspace_for(tokens), workspace_region.granule())));
+        if (workspace_mapped >= target) { return; }
+        map_workspace_to(target);
+    }
+
     void ensure_workspace_full() {
-        if (!workspace_elastic || workspace_full) { return; }
+        if (!workspace_elastic || workspace_mapped >= workspace_bytes) { return; }
+        map_workspace_to(workspace_bytes);
+    }
+
+    void map_workspace_to(std::size_t target) {
         CUDA_CHECK(ninfer::wait_for_stream(stream));
-        const std::size_t need = workspace_bytes - workspace_baseline;
+        const std::size_t need = target - workspace_mapped;
         std::size_t free = 0, total = 0;
         CUDA_CHECK(cudaMemGetInfo(&free, &total));
         if (delivery && free < need + launch_reserve()) {
             delivery->shrink_cache(need + launch_reserve() - free);
         }
-        while (!workspace_region.map(workspace_baseline, need)) {
+        while (!workspace_region.map(workspace_mapped, need)) {
             if (!delivery || delivery->shrink_cache(std::max(need, std::size_t(64) << 20)) == 0) {
                 throw InsufficientMemory(
                     "Inkling 2: no device memory left to map the workspace tail");
             }
         }
-        workspace_full = true;
+        workspace_mapped = target;
     }
 
     // At the first decode-shaped call after a prompt: any held span buffers and the
@@ -1875,10 +1895,10 @@ struct Executor::Impl {
     // verification call's allocations lie within the mapped prefix by the plan above.
     void release_prompt_memory() {
         if (span_held.p) { give_back(span_held); }
-        if (!workspace_elastic || !workspace_full) { return; }
+        if (!workspace_elastic || workspace_mapped <= workspace_baseline) { return; }
         CUDA_CHECK(ninfer::wait_for_stream(stream));
-        workspace_region.unmap(workspace_baseline, workspace_bytes - workspace_baseline);
-        workspace_full = false;
+        workspace_region.unmap(workspace_baseline, workspace_mapped - workspace_baseline);
+        workspace_mapped = workspace_baseline;
         if (delivery) { delivery->grow_cache(); }
     }
 
@@ -4184,7 +4204,7 @@ struct Executor::Impl {
             throw std::invalid_argument("inkling2 forward: context capacity exceeded");
         }
         back(sequence, first + std::uint32_t(t));
-        ensure_workspace_full();
+        ensure_workspace_for(std::size_t(t));
         std::vector<std::int32_t> pos(t), starts;
         for (int i = 0; i < t; ++i) { pos[i] = std::int32_t(first) + i; }
         if (branching) {
@@ -4286,7 +4306,11 @@ struct Executor::Impl {
             throw std::invalid_argument("inkling2 forward: context capacity exceeded");
         }
         back(sequence, start + std::uint32_t(n));
-        ensure_workspace_full();
+        if (span_borrow) {
+            ensure_workspace_for(options.prefill_chunk);
+        } else {
+            ensure_workspace_full();
+        }
         // The span's buffers held across consecutive spans (585f17951's held borrowed
         // span, adapted) instead of a shrink/grow cycle per span: reuse is ordered
         // behind the last span's work on the stream, and release_prompt_memory() at
@@ -4438,7 +4462,7 @@ struct Executor::Impl {
         for (const CallPiece& pc : pieces) {
             back(pc.sequence, std::uint32_t(pc.first + pc.t));
         }
-        ensure_workspace_full();
+        ensure_workspace_for(tokens.size());
         const int t = int(tokens.size());
         stage(tokens, pos, {});
         workspace->reset();
