@@ -20,11 +20,16 @@ int main() {
     LookupGate gate;
     expect(gate.open && gate.width(7) == 7 && gate.width(3) == 3, "fresh gate open");
     // Pre-first-round prediction: a huge predicted round closes it before any round ran,
-    // and the first closed step already reprobes at two drafts.
+    // and the first closed step already reprobes at two drafts; a failed reprobe then waits
+    // a full interval before reprobing again.
     LookupGate predicted;
     expect(predicted.reprice(kPlain, 10 * kPlain, 3.5) && !predicted.open,
            "prediction closes pre-first-round");
     expect(predicted.width(7) == 2, "closed gate reprobes at two drafts");
+    predicted.observe_round(0, 2 * kPlain);
+    expect(!predicted.reprice(kPlain, 10 * kPlain, 3.5) && !predicted.open,
+           "failed reprobe keeps gate closed");
+    expect(predicted.width(7) == 0, "failed reprobe consumes reprobe slot");
     // Good rounds keep it open: 6 accepted of 7 in 1.6 plain steps is a clear win.
     for (int i = 0; i < 16; ++i) { gate.observe_round(6, 1.6 * kPlain); }
     expect(!gate.reprice(kPlain, 0, 0) && gate.open, "good rounds stay open");
@@ -33,10 +38,8 @@ int main() {
     LookupGate bad;
     for (int i = 0; i < 16; ++i) { bad.observe_round(0, 2 * kPlain); }
     expect(bad.reprice(kPlain, 0, 0) && !bad.open, "bad rounds close the gate");
-    // While closed, only every kReprobeInterval closed steps reprobes, at two drafts.
-    expect(bad.width(7) == 2, "reprobe on the first closed step");
-    bad.observe_closed();
-    expect(bad.width(7) == 0, "closed between reprobes");
+    // After measured losing rounds, the gate waits a full kReprobeInterval before reprobing.
+    expect(bad.width(7) == 0, "closed immediately after losing rounds");
     for (std::uint64_t i = 0; i < LookupGate::kReprobeInterval - 1; ++i) { bad.observe_closed(); }
     expect(bad.width(7) == 2, "reprobe every kReprobeInterval closed steps");
     expect(bad.width(1) == 1, "reprobe respects narrower widest");

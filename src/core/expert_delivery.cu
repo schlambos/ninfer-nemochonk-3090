@@ -587,7 +587,7 @@ struct ExpertDelivery::Impl {
     static constexpr std::uint32_t kFxsRecentDecayPasses  = 4;   // decay recent hits every 4 passes
     static constexpr float kFxsRecentDecay                = 0.95f;
     static constexpr std::size_t kMaxFxsBgCandidates      = 64;
-    static constexpr double kFxsEotSlackMultiplier        = 2.0;
+    static constexpr double kFxsEotSlackMultiplier        = 1.5;
     std::uint32_t fxs_decode_passes                       = 0;
     std::uint32_t fxs_recent_passes                       = 0;
     struct FxsBgCandidate {
@@ -645,6 +645,7 @@ struct ExpertDelivery::Impl {
         std::int32_t host_slot[2]{-1, -1};
         std::uint64_t len[2]{};
         std::uint64_t pal[2]{};
+        cudaEvent_t done         = nullptr;
     };
     struct FxsPendingHostRelease {
         std::size_t layer      = 0;
@@ -1405,6 +1406,13 @@ struct ExpertDelivery::Impl {
             }
         }
         fxs_bg_inflight.clear();
+        for (const auto& d : fxs_d2h_pending) {
+            if (d.done && std::find(spare_events.begin(), spare_events.end(), d.done) ==
+                              spare_events.end()) {
+                spare_events.push_back(d.done);
+            }
+        }
+        fxs_d2h_pending.clear();
         fxs_bg_queued.clear();
         fxs_bg_candidates.clear();
         for (auto event : copied) { cudaEventDestroy(event); }
@@ -1881,37 +1889,95 @@ struct ExpertDelivery::Impl {
             CUDA_CHECK(cudaMemcpyAsync(c.dst_host, c.src_dev, c.bytes, cudaMemcpyDeviceToHost,
                                        fxs_d2h));
         }
-        CUDA_CHECK(cudaEventRecord(fxs_d2h_done, fxs_d2h));
+        const cudaEvent_t ev = take_event();
+        CUDA_CHECK(cudaEventRecord(ev, fxs_d2h));
+        for (auto& d : fxs_d2h_pending) {
+            if (d.done == nullptr) { d.done = ev; }
+        }
         fxs_d2h_copies.clear();
     }
-    void fxs_commit_d2h_only() {
+    void fxs_release_host_sources() {
+        if (fxs_host_release.empty()) { return; }
+        for (const auto& rel : fxs_host_release) {
+            auto& layer           = layers[rel.layer];
+            const std::size_t nb  = layer.source.experts.front().size();
+            const std::size_t key = std::size_t(rel.expert) * nb + std::size_t(rel.blob_idx);
+            if (layer.host_slot_of[key] == rel.host_slot) {
+                auto& blob =
+                    layer.source.experts[std::size_t(rel.expert)][std::size_t(rel.blob_idx)];
+                blob.extents            = blob.origin;
+                blob.pinned             = nullptr;
+                blob.pinned_device      = nullptr;
+                blob.pinned_region      = 0;
+                blob.pal2_bytes         = 0;
+                layer.host_slot_of[key] = -1;
+            }
+            fxs_return_host_slot(rel.host_slot);
+        }
+        fxs_host_release.clear();
+    }
+    void fxs_commit_d2h(bool wait_all, std::optional<std::size_t> active_li = std::nullopt) {
         if (fxs_d2h_pending.empty()) { return; }
-        fxs_issue_d2h();
-        if (fxs_d2h_done) { CUDA_CHECK(ninfer::wait_for_event(fxs_d2h_done)); }
-        for (const auto& d : fxs_d2h_pending) {
-            auto& layer = layers[d.layer];
-            auto& blobs = layer.source.experts[std::size_t(d.expert)];
+        if (!fxs_d2h_copies.empty()) { fxs_issue_d2h(); }
+        bool need_wait = wait_all;
+        if (!need_wait && active_li) {
+            for (const auto& d : fxs_d2h_pending) {
+                if (d.layer == *active_li && call_routed[std::size_t(d.expert)]) {
+                    need_wait = true;
+                    break;
+                }
+            }
+        }
+        std::vector<cudaEvent_t> finished_events;
+        auto it = fxs_d2h_pending.begin();
+        while (it != fxs_d2h_pending.end()) {
+            const cudaEvent_t ev = it->done;
+            if (ev != nullptr) {
+                const bool already_done =
+                    std::find(finished_events.begin(), finished_events.end(), ev) !=
+                    finished_events.end();
+                if (!already_done) {
+                    if (need_wait) {
+                        CUDA_CHECK(ninfer::wait_for_event(ev));
+                    } else {
+                        const cudaError_t st = cudaEventQuery(ev);
+                        if (st == cudaErrorNotReady) { break; }
+                        CUDA_CHECK(st);
+                    }
+                    finished_events.push_back(ev);
+                }
+            }
+            const auto& d        = *it;
+            auto& layer          = layers[d.layer];
+            auto& blobs          = layer.source.experts[std::size_t(d.expert)];
             const std::size_t nb = blobs.size();
             for (std::size_t b = 0; b < nb && b < 2; ++b) {
                 const std::int32_t h = d.host_slot[b];
                 if (h < 0) { continue; }
-                auto& hs = fxs_host->slots[std::size_t(h)];
-                hs.layer  = std::int32_t(d.layer);
-                hs.expert = d.expert;
-                hs.blob   = std::int8_t(b);
+                auto& hs   = fxs_host->slots[std::size_t(h)];
+                hs.layer   = std::int32_t(d.layer);
+                hs.expert  = d.expert;
+                hs.blob    = std::int8_t(b);
                 auto& blob = blobs[b];
                 if (blob.origin.empty() && !blob.extents.empty()) { blob.origin = blob.extents; }
                 blob.extents.clear();
-                blob.pinned        = hs.host;
-                blob.pinned_device = hs.device_alias;
-                blob.pinned_region = hs.region;
-                blob.pal2_bytes    = d.pal[b];
+                blob.pinned                                        = hs.host;
+                blob.pinned_device                                 = hs.device_alias;
+                blob.pinned_region                                 = hs.region;
+                blob.pal2_bytes                                    = d.pal[b];
                 layer.host_slot_of[std::size_t(d.expert) * nb + b] = h;
             }
             fxs_push_free_vram(d.vram_is_lent, d.vram_idx);
+            it = fxs_d2h_pending.erase(it);
         }
-        fxs_d2h_pending.clear();
+        for (const auto ev : finished_events) {
+            const bool still_used = std::any_of(
+                fxs_d2h_pending.begin(), fxs_d2h_pending.end(),
+                [&](const FxsPendingD2H& d) { return d.done == ev; });
+            if (!still_used) { spare_events.push_back(ev); }
+        }
     }
+    void fxs_commit_d2h_only() { fxs_commit_d2h(/*wait_all=*/true); }
     // Picks the coldest eligible SLRU victim across unified VRAM slots (Probationary LRU first,
     // then Protected LRU), skipping active-layer routed experts, pending slots, wrong persistent
     // pools, and already-picked victims. Populates `out_h[0..nb-1]` (-1 if victim already in host).
@@ -1957,29 +2023,12 @@ struct ExpertDelivery::Impl {
         return scan(fxs_prot_tail);
     }
 
-    // Explicit quiesce point for FXS full-duplex swaps (called in post(), drain(), and
-    // defensively before serving a new request): waits for fxs_d2h_done, publishes D2H victims
-    // into Host RAM, returns their VRAM slots to the free list, and releases H2D source host slots.
+    // Explicit quiesce point for FXS full-duplex swaps: commits all pending D2H victims and
+    // releases H2D source host slots.
     void fxs_commit_swaps() {
         if (fxs_d2h_pending.empty() && fxs_host_release.empty()) { return; }
-        fxs_commit_d2h_only();
-        // Release H2D source host slots (copies stream already finished in serve()).
-        for (const auto& rel : fxs_host_release) {
-            auto& layer = layers[rel.layer];
-            const std::size_t nb = layer.source.experts.front().size();
-            const std::size_t key = std::size_t(rel.expert) * nb + std::size_t(rel.blob_idx);
-            if (layer.host_slot_of[key] == rel.host_slot) {
-                auto& blob = layer.source.experts[std::size_t(rel.expert)][std::size_t(rel.blob_idx)];
-                blob.extents       = blob.origin;
-                blob.pinned        = nullptr;
-                blob.pinned_device = nullptr;
-                blob.pinned_region = 0;
-                blob.pal2_bytes    = 0;
-                layer.host_slot_of[key] = -1;
-            }
-            fxs_return_host_slot(rel.host_slot);
-        }
-        fxs_host_release.clear();
+        fxs_commit_d2h(/*wait_all=*/true);
+        fxs_release_host_sources();
     }
 
     // Reads an SSD-only expert (li, e) from disk, encodes both blobs into PAL1-2level in the
@@ -2617,6 +2666,7 @@ struct ExpertDelivery::Impl {
     // pointer before GPU resume, and queues victim D2H on fxs_d2h. Issues ZERO H2D copies here.
     void fxs_select_bg_fill(std::vector<std::int32_t>& fxs_picked, ExpertDeliveryStats& delta) {
         if (fxs_bg_candidates.empty()) { return; }
+        fxs_commit_d2h(/*wait_all=*/false);
         auto candidates = std::move(fxs_bg_candidates);
         fxs_bg_candidates.clear();
         delta.fxs_bg_candidates += candidates.size();
@@ -2714,7 +2764,7 @@ struct ExpertDelivery::Impl {
                     continue;
                 }
                 victim_score = layers[vl].fxs_recent_hits[std::size_t(ve)];
-                if (cand_score < 2.0f || cand_score < 1.5f * victim_score + 1.0f) {
+                if (cand_score < 2.0f || cand_score < 1.25f * victim_score + 0.5f) {
                     ++delta.fxs_bg_skip_unprofitable;
                     continue;
                 }
@@ -2722,8 +2772,10 @@ struct ExpertDelivery::Impl {
                 ++delta.fxs_bg_skip_unprofitable;
                 continue;
             }
+            // Background fills execute asynchronously in proven EOT slack on the side stream,
+            // so charge residual bus/D2H contention (25%) rather than full critical-path H2D.
             const double net_benefit_us =
-                (double(cand_score) - double(victim_score)) * cpu_save_us - xfer_us;
+                (double(cand_score) - double(victim_score)) * cpu_save_us - 0.25 * xfer_us;
             if (options.cpu.balance && !(net_benefit_us > 0.0)) {
                 ++delta.fxs_bg_skip_unprofitable;
                 continue;
@@ -2761,7 +2813,7 @@ struct ExpertDelivery::Impl {
                 ++delta.fxs_bg_skip_budget;
                 continue;
             }
-            if (selected > 0 && selected_xfer_us + item.xfer_us > 0.55 * eot_gap_us) {
+            if (selected > 0 && selected_xfer_us + item.xfer_us > 0.85 * eot_gap_us) {
                 ++delta.fxs_bg_skip_no_slack;
                 continue;
             }
@@ -2795,8 +2847,9 @@ struct ExpertDelivery::Impl {
                 // Re-verify profitability against the actual chosen victim for 2nd+ items.
                 const float v_score = layers[vl].fxs_recent_hits[std::size_t(ve)];
                 const double net_us =
-                    (double(item.cand_score) - double(v_score)) * item.cpu_save_us - item.xfer_us;
-                if (item.cand_score < 1.5f * v_score + 1.0f ||
+                    (double(item.cand_score) - double(v_score)) * item.cpu_save_us -
+                    0.25 * item.xfer_us;
+                if (item.cand_score < 1.25f * v_score + 0.5f ||
                     (options.cpu.balance && !(net_us > 0.0))) {
                     for (std::size_t b = 0; b < 2; ++b) { fxs_return_host_slot(h_dst[b]); }
                     ++delta.fxs_bg_skip_unprofitable;
@@ -4813,7 +4866,7 @@ struct ExpertDelivery::Impl {
 
     void serve(const CudaHostHandshake::Request& request) {
         const auto started = std::chrono::steady_clock::now();
-        if (options.fxs) { fxs_commit_swaps(); }
+        if (options.fxs) { fxs_release_host_sources(); }
         ExpertDeliveryStats delta;
         const std::size_t li = request.tag;
         auto& layer = layers.at(li);
@@ -4857,6 +4910,9 @@ struct ExpertDelivery::Impl {
         const bool wide =
             request.width >= (options.fxs ? kFxsWideMinPairs : 0u) &&
             2 * routes >= std::uint32_t(experts);
+        if (options.fxs) {
+            fxs_commit_d2h(/*wait_all=*/wide, wide ? std::nullopt : std::optional<std::size_t>(li));
+        }
         if (!wide && li == 0 && eot_waiting_next) {
             const double gap_us =
                 std::chrono::duration<double, std::micro>(started - eot_prepared_at).count();
@@ -5466,7 +5522,12 @@ struct ExpertDelivery::Impl {
     // layer that followed it last time.
     void post(std::uint32_t served) {
         const auto started = std::chrono::steady_clock::now();
-        if (options.fxs) { fxs_commit_swaps(); }
+        if (options.fxs) {
+            // Release H2D source host slots immediately (copies stream already finished in serve())
+            // and poll D2H completions non-blockingly so post() never stalls the next layer's serve().
+            fxs_release_host_sources();
+            fxs_commit_d2h(/*wait_all=*/false);
+        }
         ExpertDeliveryStats delta;
         if (!call_wide) {
             std::size_t fxs_issued = 0;

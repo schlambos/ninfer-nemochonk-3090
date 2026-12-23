@@ -1984,16 +1984,27 @@ struct Executor::Impl {
         using SteadyClock = std::chrono::steady_clock;
         const bool time_decode = !prompting;
         const auto t_embed0 = time_decode ? SteadyClock::now() : SteadyClock::time_point{};
-        CUDA_CHECK(cudaMemcpyAsync(tokens.p, input.data(), input.size_bytes(),
-                                   cudaMemcpyHostToDevice, stream));
-        const std::uint32_t step_chunks = std::max<std::uint32_t>(
-            kSpanChunks, (std::uint32_t(n) + options.prefill_chunk - 1u) / options.prefill_chunk);
-        std::array<int, prompt_span_max_chunks_cap> at{};
-        for (std::uint32_t i = 0; i < step_chunks; ++i) {
-            at[i] = int(seq.position + i * options.prefill_chunk);
+        if (n == 1 && host_pos_ring) {
+            if (!model.rows || model.mtp.has_value()) {
+                CUDA_CHECK(cudaMemcpyAsync(tokens.p, input.data(), sizeof(int),
+                                           cudaMemcpyHostToDevice, stream));
+            }
+            auto* pos_slot = static_cast<int*>(host_pos_ring->data()) + (host_pos_cursor++ & 3u);
+            *pos_slot      = int(seq.position);
+            CUDA_CHECK(cudaMemcpyAsync(position.p, pos_slot, sizeof(int), cudaMemcpyHostToDevice,
+                                       stream));
+        } else {
+            CUDA_CHECK(cudaMemcpyAsync(tokens.p, input.data(), input.size_bytes(),
+                                       cudaMemcpyHostToDevice, stream));
+            const std::uint32_t step_chunks = std::max<std::uint32_t>(
+                kSpanChunks, (std::uint32_t(n) + options.prefill_chunk - 1u) / options.prefill_chunk);
+            std::array<int, prompt_span_max_chunks_cap> at{};
+            for (std::uint32_t i = 0; i < step_chunks; ++i) {
+                at[i] = int(seq.position + i * options.prefill_chunk);
+            }
+            CUDA_CHECK(cudaMemcpyAsync(position.p, at.data(), step_chunks * sizeof(int),
+                                       cudaMemcpyHostToDevice, stream));
         }
-        CUDA_CHECK(cudaMemcpyAsync(position.p, at.data(), step_chunks * sizeof(int),
-                                   cudaMemcpyHostToDevice, stream));
         const int staged = stage_rows(input);
         const auto t_launch0 = time_decode ? SteadyClock::now() : SteadyClock::time_point{};
         if (time_decode) {

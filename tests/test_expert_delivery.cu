@@ -1903,13 +1903,12 @@ int fxs_cpu_miss_promotion(DeviceContext& device, const std::filesystem::path& p
 
     // Expert 15 is host-resident: miss 1 & 2 go to CPU (skipped as one-off), miss 3 is STILL
     // served on CPU (cpu_promotions == 0) and nominates all 4 layers for async EOT background
-    // promotion. Default fxs_bg_fills_per_token=2 promotes 2 layers after pass 3 and the other
-    // 2 layers after pass 4; pass 5 hits VRAM on all 4 layers with useful_fills/useful_hits.
+    // promotion. With default fxs_bg_fills_per_token=4, all 4 layers promote after pass 3 and
+    // pass 4 hits VRAM on all 4 layers with useful_fills/useful_hits.
     const auto p1 = run_pass({0, 1, 2, 15});
     const auto p2 = run_pass({0, 1, 2, 15});
     const auto p3 = run_pass({0, 1, 2, 15});
     const auto p4 = run_pass({0, 1, 2, 15});
-    const auto p5 = run_pass({0, 1, 2, 15});
 
     // Expert 14: miss once on CPU, run 128 hit-only passes to decay counter (1 >> 1 == 0),
     // then verify miss 1 & 2 after decay still skip as one-off before miss 3 nominates & promotes.
@@ -1931,7 +1930,6 @@ int fxs_cpu_miss_promotion(DeviceContext& device, const std::filesystem::path& p
     const auto d2 = run_pass({0, 1, 2, 14});
     const auto d3 = run_pass({0, 1, 2, 14});
     const auto d4 = run_pass({0, 1, 2, 14});
-    const auto d5 = run_pass({0, 1, 2, 14});
 
     unsigned long long bad = 0;
     failures.copy_to_host(&bad, sizeof(bad));
@@ -1940,27 +1938,24 @@ int fxs_cpu_miss_promotion(DeviceContext& device, const std::filesystem::path& p
         p1.cpu_experts == kLayers && p1.cpu_promotions == 0 && p1.fxs_bg_issued == 0 &&
         p2.cpu_experts == kLayers && p2.cpu_promotions == 0 && p2.fxs_bg_issued == 0 &&
         p3.cpu_experts == kLayers && p3.cpu_promotions == 0 &&
-        p3.fxs_bg_nominations == kLayers && p3.fxs_bg_issued == 2 && p3.fxs_bg_completed == 2 &&
-        p4.cpu_experts == kLayers - 2 && p4.fxs_bg_useful_fills == 2 &&
-        p4.fxs_bg_issued == 2 && p4.fxs_bg_completed == 2 &&
-        p5.misses == 0 && p5.cpu_experts == 0 && p5.fxs_bg_useful_fills == 2 &&
-        p5.fxs_bg_useful_hits == kLayers &&
+        p3.fxs_bg_nominations == kLayers && p3.fxs_bg_issued == kLayers &&
+        p3.fxs_bg_completed == kLayers &&
+        p4.misses == 0 && p4.cpu_experts == 0 && p4.fxs_bg_useful_fills == kLayers &&
+        p4.fxs_bg_useful_hits == kLayers &&
         d0.cpu_experts == kLayers && d1.cpu_experts == kLayers && d1.fxs_bg_issued == 0 &&
         d2.cpu_experts == kLayers && d2.fxs_bg_issued == 0 &&
         d3.cpu_experts == kLayers && d3.fxs_bg_nominations == kLayers &&
-        d3.fxs_bg_issued == 2 && d3.fxs_bg_completed == 2 &&
-        d4.cpu_experts == kLayers - 2 && d4.fxs_bg_issued == 2 && d4.fxs_bg_completed == 2 &&
-        d5.misses == 0 && d5.cpu_experts == 0;
-    std::printf("fxs cpu-miss bg promo bad=%llu echo_bad=%llu p_cpu=[%llu,%llu,%llu,%llu,%llu] "
-                "p_bg=[%llu,%llu] d_cpu=[%llu,%llu,%llu,%llu,%llu,%llu] %s\n",
+        d3.fxs_bg_issued == kLayers && d3.fxs_bg_completed == kLayers &&
+        d4.misses == 0 && d4.cpu_experts == 0;
+    std::printf("fxs cpu-miss bg promo bad=%llu echo_bad=%llu p_cpu=[%llu,%llu,%llu,%llu] "
+                "p_bg=%llu d_cpu=[%llu,%llu,%llu,%llu,%llu] %s\n",
                 bad, (unsigned long long)echo.bad,
                 (unsigned long long)p1.cpu_experts, (unsigned long long)p2.cpu_experts,
-                (unsigned long long)p3.cpu_experts, (unsigned long long)p4.cpu_experts,
-                (unsigned long long)p5.misses, (unsigned long long)p3.fxs_bg_completed,
-                (unsigned long long)p4.fxs_bg_completed, (unsigned long long)d0.cpu_experts,
+                (unsigned long long)p3.cpu_experts, (unsigned long long)p4.misses,
+                (unsigned long long)p3.fxs_bg_completed, (unsigned long long)d0.cpu_experts,
                 (unsigned long long)d1.cpu_experts, (unsigned long long)d2.cpu_experts,
-                (unsigned long long)d3.cpu_experts, (unsigned long long)d4.cpu_experts,
-                (unsigned long long)d5.misses, ok ? "PASS" : "FAIL");
+                (unsigned long long)d3.cpu_experts, (unsigned long long)d4.misses,
+                ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }
 

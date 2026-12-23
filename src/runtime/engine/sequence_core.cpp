@@ -2394,12 +2394,12 @@ struct SequenceCore<Instance>::Impl {
                     double(gate_after.ram_miss_count - chained_gate_before.ram_miss_count);
                 if (file + ram > 0) {
                     plain_cost.file_share =
-                        runtime::LookupGate::ema(plain_cost.file_share, file / (file + ram));
+                        runtime::LookupGate::ema_plain(plain_cost.file_share, file / (file + ram));
                 }
                 if (committed != 0) {
-                    plain_cost.seconds = runtime::LookupGate::ema(
+                    plain_cost.seconds = runtime::LookupGate::ema_plain(
                         plain_cost.seconds, step_seconds / double(committed));
-                    plain_cost.misses = runtime::LookupGate::ema(
+                    plain_cost.misses = runtime::LookupGate::ema_plain(
                         plain_cost.misses, misses / double(committed));
                     ++plain_cost.steps;
                 }
@@ -2784,7 +2784,7 @@ struct SequenceCore<Instance>::Impl {
             const double ram    = double(gate_after.ram_miss_count - gate_before.ram_miss_count);
             if (file + ram > 0) {
                 plain_cost.file_share =
-                    runtime::LookupGate::ema(plain_cost.file_share, file / (file + ram));
+                    runtime::LookupGate::ema_plain(plain_cost.file_share, file / (file + ram));
             }
             const bool looked = std::any_of(looked_up.begin(), looked_up.end(),
                                             [](char l) { return l != 0; }) &&
@@ -2804,9 +2804,9 @@ struct SequenceCore<Instance>::Impl {
                     }
                 }
             } else if (!batch.empty() && speculative.empty() && tokens != 0) {
-                plain_cost.seconds = runtime::LookupGate::ema(
+                plain_cost.seconds = runtime::LookupGate::ema_plain(
                     plain_cost.seconds, step_seconds / double(tokens));
-                plain_cost.misses = runtime::LookupGate::ema(
+                plain_cost.misses = runtime::LookupGate::ema_plain(
                     plain_cost.misses, misses / double(tokens));
                 ++plain_cost.steps;
             }

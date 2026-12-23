@@ -38,6 +38,10 @@ struct LookupGate {
         return current == 0 ? sample : current + (sample - current) / 4;
     }
 
+    static double ema_plain(double current, double sample) {
+        return current == 0 ? sample : current + (sample - current) / 8;
+    }
+
     // The drafts a round may take now: the full width while open, a two-draft reprobe
     // every kReprobeInterval closed steps, else none.
     [[nodiscard]] std::uint32_t width(std::uint32_t widest) const {
@@ -51,6 +55,9 @@ struct LookupGate {
         last_accepted      = accepted_drafts;
         last_round_seconds = seconds;
         ++rounds;
+        // A reprobe round while closed consumes this reprobe slot; wait a full interval before
+        // reprobing again if it fails to reopen the gate.
+        if (!open) { closed_steps = 1; }
     }
 
     void observe_closed() { ++closed_steps; }
@@ -70,16 +77,18 @@ struct LookupGate {
     // quarter token of margin and a non-losing latest round.
     bool reprice(double plain_seconds, double predicted_round, double predicted_accepted) {
         if (rounds != priced_rounds) {
-            priced_rounds        = rounds;
-            const double single  = (1.0 + last_accepted) * plain_seconds - last_round_seconds;
-            bad_streak           = single <= 0.0 ? (bad_streak + 1u) : 0u;
+            priced_rounds       = rounds;
+            const double single = (1.0 + last_accepted) * plain_seconds - last_round_seconds;
+            bad_streak          = single <= 0.0 ? (bad_streak + 1u) : 0u;
         }
         const double g  = gain(plain_seconds, predicted_round, predicted_accepted);
         const bool next = open ? (g > 0.10 * plain_seconds && bad_streak < 2u)
                                : (g > 0.25 * plain_seconds && bad_streak == 0u);
         if (next == open) { return false; }
         open = next;
-        if (open) { closed_steps = 0; }
+        // A gate closed before any round ran keeps closed_steps == 0 so one 2-draft probe can
+        // measure the request; closing after measured losing rounds waits a full interval.
+        closed_steps = open ? 0 : (rounds != 0 ? 1 : 0);
         return true;
     }
 };
