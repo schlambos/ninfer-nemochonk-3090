@@ -2337,11 +2337,28 @@ struct SequenceCore<Instance>::Impl {
         }
         if (!deferred.empty()) { sample_deferred(deferred); }
         for (const auto& request : alone) {
-            // The control span that closes the reasoning, after the token before it: one forward
-            // of all of them, then the token after.
+            // The control span that closes the reasoning, after the token before it, then the
+            // token after. An executor with a narrow feed width takes the span in calls of
+            // that many tokens, so short spans run through narrow expert delivery (the CPU/GPU
+            // split and persistent admission) instead of one wide bank fill; only the last
+            // call leaves logits. The tokens, their order and the sampled row are unchanged.
             Request& r = *request;
             if (r.constrained && !r.mask) { schedule_mask(r); }
-            instance.executor->forward(r.slot, r.feed, 1);
+            std::uint32_t width = 0;
+            if constexpr (requires { instance.executor->narrow_feed_width(); }) {
+                width = instance.executor->narrow_feed_width();
+            }
+            if (width == 0 || r.feed.size() <= width) {
+                instance.executor->forward(r.slot, r.feed, 1);
+            } else {
+                const std::span<const TokenId> feed(r.feed);
+                for (std::size_t at = 0; at < feed.size(); at += width) {
+                    const auto part =
+                        feed.subspan(at, std::min<std::size_t>(width, feed.size() - at));
+                    instance.executor->forward(r.slot, part,
+                                                at + part.size() == feed.size() ? 1U : 0U);
+                }
+            }
             Slot& slot = slots[r.slot];
             slot.fed.insert(slot.fed.end(), r.feed.begin(), r.feed.end());
             r.position += static_cast<std::uint32_t>(r.feed.size());

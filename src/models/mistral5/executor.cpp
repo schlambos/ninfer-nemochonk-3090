@@ -2100,6 +2100,14 @@ const Options& Executor::options() const { return impl_->options; }
 
 std::uint32_t Executor::prompt_step() const { return impl_->span_tokens; }
 
+std::uint32_t Executor::narrow_feed_width() const {
+    // Only with host delivery and its CPU share does a short feed gain from narrow calls:
+    // the CPU product buffers already hold this many tokens (the Impl's `most`).
+    return impl_->delivery && impl_->cpu_experts
+               ? std::uint32_t((kernels::grouped_pairs - 1) / selected)
+               : 0;
+}
+
 Memory Executor::rank_memory(std::size_t rank) const {
     auto& p = *impl_;
     Memory out;

@@ -735,6 +735,15 @@ struct ExpertDelivery::Impl {
     std::vector<std::uint32_t> call_count;
     std::vector<Piece> pieces;
     std::vector<std::pair<std::byte*, std::uint64_t>> zeroes;
+    // Per-call scratch of the service thread (serve() and the helpers it calls run only there),
+    // kept across calls so serving a decode call allocates nothing on its critical path.
+    // Ported from AW1 bf51e7bde, with this tree's rans/pal2 and FXS pick lists beside AW1's.
+    std::vector<std::pair<std::uint32_t, std::int32_t>> share_order;
+    std::vector<int> share_pairs;
+    std::vector<std::int32_t> share_out, serve_to_bank, serve_lent_taken, serve_fxs_picked;
+    std::vector<std::vector<const std::byte*>> cpu_blobs;
+    std::vector<std::vector<std::uint32_t>> cpu_rans, cpu_pal2;
+    std::vector<FileRead> cpu_reads;
 
     Impl(const RankContext& r, std::vector<std::filesystem::path> paths,
          std::vector<ExpertDeliveryLayer> specs, ExpertDeliveryOptions o)
@@ -3461,6 +3470,11 @@ struct ExpertDelivery::Impl {
     // a later call: the call's cached pairs may still be reading that slot, which a miss of the
     // call would otherwise take once its expert left.
     void land(bool keep_hits = false) {
+        // One query per distinct event per call: a deferred batch shares its completion
+        // event and a completed event stays complete. Caching a not-ready answer for the
+        // rest of this call can only land that batch one call later, where its pending
+        // slots still count as misses, so no result changes. (AW1 bf51e7bde.)
+        std::vector<std::pair<cudaEvent_t, cudaError_t>> queried;
         std::vector<cudaEvent_t> done;
         for (auto it = deferred.begin(); it != deferred.end();) {
             if (keep_hits && it->layer == call_layer && call_routed[std::size_t(it->expert)] &&
@@ -3469,7 +3483,19 @@ struct ExpertDelivery::Impl {
                 continue;
             }
             if (it->landed) {
-                const cudaError_t status = cudaEventQuery(it->landed);
+                cudaError_t status = cudaSuccess;
+                bool cached        = false;
+                for (const auto& [event, answer] : queried) {
+                    if (event == it->landed) {
+                        status = answer;
+                        cached = true;
+                        break;
+                    }
+                }
+                if (!cached) {
+                    status = cudaEventQuery(it->landed);
+                    queried.emplace_back(it->landed, status);
+                }
                 if (status == cudaErrorNotReady) {
                     ++it;
                     continue;
@@ -3786,10 +3812,11 @@ struct ExpertDelivery::Impl {
     // The CPU's share of a call's misses that neither a slot nor the layer's bank holds:
     // the experts with the fewest pairs (a copy serves all of an expert's pairs at once, the CPU's
     // work grows with each). Marks them in call_cpu.
-    std::vector<std::int32_t> cpu_share(std::size_t li, const std::uint32_t* needed, int held,
-                                        bool allow_fxs_promote) {
+    const std::vector<std::int32_t>& cpu_share(std::size_t li, const std::uint32_t* needed,
+                                               int held, bool allow_fxs_promote) {
         const auto& layer = layers[li];
-        std::vector<std::pair<std::uint32_t, std::int32_t>> order;
+        std::vector<std::pair<std::uint32_t, std::int32_t>>& order = share_order;
+        order.clear();
         for (int e = 0; e < int(layer.source.experts.size()); ++e) {
             if (!(needed[e] & kMiss)) { continue; }
             const auto s = layer.slot_of[std::size_t(e)];
@@ -3810,21 +3837,20 @@ struct ExpertDelivery::Impl {
         }
         std::size_t count = 0;
         if (options.cpu.balance) {
-            std::vector<int> pairs;
-            pairs.reserve(order.size());
-            for (const auto& [n, e] : order) { pairs.push_back(int(n)); }
-            count = split.cpu_count(pairs, megabytes(li), gpu_least);
+            share_pairs.clear();
+            for (const auto& [n, e] : order) { share_pairs.push_back(int(n)); }
+            count = split.cpu_count(share_pairs, megabytes(li), gpu_least);
         } else {
             const std::size_t eligible = order.size() - gpu_least;
             count = std::min(eligible,
                              std::size_t(std::lround(double(order.size()) * options.cpu.share)));
         }
-        std::vector<std::int32_t> out;
+        share_out.clear();
         for (std::size_t i = order.size() - count; i < order.size(); ++i) {
-            out.push_back(order[i].second);
+            share_out.push_back(order[i].second);
             call_cpu[std::size_t(order[i].second)] = 1;
         }
-        return out;
+        return share_out;
     }
 
     [[nodiscard]] double megabytes(std::size_t li) const {
@@ -3840,8 +3866,7 @@ struct ExpertDelivery::Impl {
     // missing ids without the CPU's pairs, its products and flag for the device.
     void compute_cpu(std::size_t li, const std::vector<std::int32_t>& cpu, std::uint32_t pairs,
                      const std::uint32_t* needed, ExpertDeliveryStats& delta,
-                     const std::function<void()>& issue,
-                     const std::function<void()>& learn, bool timed) {
+                     const std::function<void()>& issue, bool timed) {
         auto* flag = static_cast<std::int32_t*>(host_flag->data());
         if (cpu.empty()) {
             issue();
@@ -3852,10 +3877,17 @@ struct ExpertDelivery::Impl {
             return;
         }
         const auto& layer = layers[li];
-        std::vector<std::vector<const std::byte*>> blobs(cpu.size());
-        std::vector<std::vector<std::uint32_t>> rans(cpu.size());
-        std::vector<std::vector<std::uint32_t>> pal2(cpu.size());
-        std::vector<FileRead> reads;
+        cpu_blobs.resize(cpu.size());
+        for (auto& expert_blobs : cpu_blobs) { expert_blobs.clear(); }
+        std::vector<std::vector<const std::byte*>>& blobs = cpu_blobs;
+        cpu_rans.resize(cpu.size());
+        for (auto& expert_rans : cpu_rans) { expert_rans.clear(); }
+        std::vector<std::vector<std::uint32_t>>& rans = cpu_rans;
+        cpu_pal2.resize(cpu.size());
+        for (auto& expert_pal2 : cpu_pal2) { expert_pal2.clear(); }
+        std::vector<std::vector<std::uint32_t>>& pal2 = cpu_pal2;
+        cpu_reads.clear();
+        std::vector<FileRead>& reads = cpu_reads;
         std::uint64_t file_bytes = 0;
         for (const auto e : cpu) {
             for (const auto& blob : layer.source.experts[std::size_t(e)]) {
@@ -3959,7 +3991,6 @@ struct ExpertDelivery::Impl {
             zeroes.clear();
             launch(copies);
             if (timed) { record(copies_done, copies); }
-            learn();
         } else {
             share_reads   = reads.empty() ? nullptr : &reads;
             share_read_us = -1;
@@ -4160,8 +4191,10 @@ struct ExpertDelivery::Impl {
             }
         }
         const bool lent = !wide && any_lent();
-        std::vector<std::int32_t> lent_taken;
-        std::vector<std::int32_t> fxs_picked;
+        serve_lent_taken.clear();
+        std::vector<std::int32_t>& lent_taken = serve_lent_taken;
+        serve_fxs_picked.clear();
+        std::vector<std::int32_t>& fxs_picked = serve_fxs_picked;
         const auto fxs_recycle_call_rings = [&] {
             for (const auto r : fxs_call_rings) { fxs_recycle_ring(r); }
             fxs_call_rings.clear();
@@ -4178,10 +4211,12 @@ struct ExpertDelivery::Impl {
                 fxs_picked.clear();
             }
         };
-        const auto cpu = cpu_operands ? cpu_share(li, needed, held, options.fxs && !wide)
-                                      : std::vector<std::int32_t>{};
+        const std::vector<std::int32_t> no_cpu;
+        const auto& cpu =
+            cpu_operands ? cpu_share(li, needed, held, options.fxs && !wide) : no_cpu;
         if (!cpu.empty()) { cpu_until = started + std::chrono::milliseconds(500); }
-        std::vector<std::int32_t> to_bank;
+        serve_to_bank.clear();
+        std::vector<std::int32_t>& to_bank = serve_to_bank;
         for (int e = 0; e < experts; ++e) {
             if (!(needed[e] & kMiss)) { continue; }
             ++delta.misses;
@@ -4493,9 +4528,10 @@ struct ExpertDelivery::Impl {
             to_bank.push_back(e);
         }
         // The tier learns from decode and verification only; a call below the last narrow one
-        // starts a pass (a draft layer's repeated calls do not). It learns once the call's copies
-        // are issued, so a pass's round does not hold them back; the call's tables, uploaded
-        // after it, carry the round's evictions before any later layer runs.
+        // starts a pass (a draft layer's repeated calls do not). It learns after the call's
+        // copies are issued and its CPU products computed, so neither waits behind a pass's
+        // round; the call's tables, uploaded after it, carry the round's evictions before
+        // any later layer runs. (AW1 bf51e7bde.)
         const auto learn = [&] {
             // A prompt's narrow tail chunks still teach the tier: freezing every count for the
             // whole prompt (Wave 1) left long prefills re-missing the same experts chunk after
@@ -4548,7 +4584,6 @@ struct ExpertDelivery::Impl {
             if (timed) { record(copies_begun, copies); }
             flush_pieces(delta, copies);
             if (timed) { record(copies_done, copies); }
-            learn();
         };
         step("serving, copies by kernel: reading the misses, queuing their copies, the CPU share",
              "serving, copies by the copy engine: reading the misses, issuing their copies, the "
@@ -4556,10 +4591,11 @@ struct ExpertDelivery::Impl {
         cold_demand = !wide && !prompting;
         share_read_us = -1;
         if (layer.cpu && host_flag) {
-            compute_cpu(li, cpu, request.width, needed, delta, issue, learn, timed);
+            compute_cpu(li, cpu, request.width, needed, delta, issue, timed);
         } else {
             issue();
         }
+        learn();
         cold_demand = false;
         step("serving, copies by kernel: uploading the call's tables",
              "serving, copies by the copy engine: uploading the call's tables");
@@ -4863,8 +4899,15 @@ struct ExpertDelivery::Impl {
                 spinning = false;
             }
             if (!request) {
-                if (now < active_until) { std::this_thread::yield(); }
-                else { std::this_thread::sleep_for(std::chrono::microseconds(20)); }
+                if (now < active_until) {
+                    for (int spin = 0; spin < 256 && !handshake->pending(served).has_value();
+                         ++spin) {
+                        spin_hint();
+                    }
+                    if (!handshake->pending(served).has_value()) { std::this_thread::yield(); }
+                } else {
+                    std::this_thread::sleep_for(std::chrono::microseconds(20));
+                }
                 continue;
             }
             if (pool && !spinning && now < cpu_until) {
@@ -5176,7 +5219,7 @@ ExpertDelivery::Call ExpertDelivery::begin(std::size_t index, const std::int32_t
         copies.target[0] = static_cast<std::byte*>(p.host_ids_mapped);
         copies.bytes[0] = pairs * 4;
     }
-    split_routes<<<1, 1024, std::size_t(experts) * 4, stream>>>(
+    split_routes<<<1, pairs <= 256 ? 256 : 1024, std::size_t(experts) * 4, stream>>>(
         ids, pairs, experts, p.options.fxs ? Impl::kFxsWideMinPairs : 0u,
         static_cast<const void* const*>(layer.tables.p), low,
         low + p.cache_span, static_cast<const std::uintptr_t*>(p.lent_ranges.p),

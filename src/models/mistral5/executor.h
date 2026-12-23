@@ -82,6 +82,10 @@ public:
     // The most tokens one forward() takes: a chunk, or a span of several.
     std::uint32_t prompt_step() const;
 
+    // The widest alone feed (a thinking control span after its anchor token) that still runs
+    // through narrow expert delivery; 0 keeps such feeds in one forward().
+    std::uint32_t narrow_feed_width() const;
+
     void set_media(std::uint32_t sequence, const qwen3_5::PreparedPromptData& prompt);
     // After the prompt stream has completed.
     double vision_seconds(std::uint32_t sequence) const;
