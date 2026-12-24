@@ -1,8 +1,13 @@
 #pragma once
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <limits>
 #include <optional>
+#include <span>
+#include <string>
 #include <string_view>
 
 namespace ninfer {
@@ -23,22 +28,56 @@ namespace ninfer {
 [[nodiscard]] std::optional<std::uint64_t>
 cgroup_remaining_bytes(const std::filesystem::path& cgroup_root, std::string_view proc_self_cgroup);
 
-// Page-locked memory this process may still register for the GPU whose adapter LUID is the 8 bytes
-// at `luid` (cudaDeviceProp::luid). On Windows a GPU's page-locked host memory is charged to its
-// shared WDDM segment, about half the RAM: that segment's budget less this process's use of it
-// (DXGI), else half the physical memory less 8 GiB when DXGI gives no answer. WSL2 charges the
-// same segment, about half of Windows' memory whatever the guest's: the same budget less use, read
-// through /dev/dxg, and empty when the driver gives none. Empty elsewhere, where a process locks
-// what the host has available.
-[[nodiscard]] std::optional<std::uint64_t> pinnable_host_memory_bytes(const void* luid) noexcept;
+// One GPU's shared WDDM segment, which Windows and WSL2 charge a process's page-locked host memory
+// to: this process's use of it and the budget the OS gives it.
+struct SharedVideoMemory {
+    std::uint64_t usage_bytes  = 0;
+    std::uint64_t budget_bytes = 0;
+};
+
+// Of the GPU whose adapter LUID is the 8 bytes at `luid` (cudaDeviceProp::luid): DXGI's figures,
+// or half the physical memory less 8 GiB, unused, when DXGI gives no answer. WSL2 charges the same
+// segment, whatever memory the guest has, and answers through /dev/dxg; empty when its driver gives
+// no budget, and on native Linux, where a process locks what the host has available.
+[[nodiscard]] std::optional<SharedVideoMemory> shared_video_memory_bytes(const void* luid) noexcept;
+
+// What one more page-locked block may take when each of `adapters` maps it (portable
+// registrations) and holds the `pinned` bytes pinned so far. The mappings of all of them share one
+// budget, the tightest: two 16 GB cards in a machine with 125 GiB of memory, each with a budget of
+// 98 GiB, ran with 40 GiB pinned for both and out of memory with 50 GiB (#968). An adapter counts
+// `pinned` where its own figure is lower.
+[[nodiscard]] inline std::uint64_t shared_pin_room(std::span<const SharedVideoMemory> adapters,
+                                                   std::uint64_t pinned) noexcept {
+    std::uint64_t budget = std::numeric_limits<std::uint64_t>::max();
+    std::uint64_t used   = 0;
+    for (const SharedVideoMemory& adapter : adapters) {
+        budget = std::min(budget, adapter.budget_bytes);
+        used += std::max(adapter.usage_bytes, pinned);
+    }
+    return adapters.empty() || budget <= used ? 0 : (budget - used) / adapters.size();
+}
 
 struct DeviceContext;
 
-// The same for every GPU of `device`: page-locked memory is registered with every device context
-// (cudaHostRegisterPortable), so each adapter charges it to its own segment, and the adapter with
-// the least room left decides. Empty when no adapter gives a budget.
+// Page-locked memory this process may still pin for every GPU of `device` (shared_pin_room; the
+// ranks of one GPU share its mapping). Empty when no GPU gives a budget.
 [[nodiscard]] std::optional<std::uint64_t>
 pinnable_host_memory_bytes(const DeviceContext& device) noexcept;
+
+// This process's dedicated and shared WDDM memory on every GPU of `device` beside the budgets,
+// for a report of memory that ran out; empty where no GPU gives a budget.
+[[nodiscard]] std::string video_memory_report(const DeviceContext& device);
+
+// A block read before device upload can have less room at registration. Admit only complete
+// parts. The first part, if required, includes padding up to the next registration boundary.
+[[nodiscard]] inline std::size_t
+pinnable_prefix_bytes(std::span<const std::size_t> ends, bool required_first,
+                      std::uint64_t room, std::uint64_t reserve) noexcept {
+    const auto limit = room > reserve ? room - reserve : 0;
+    const auto past  = std::upper_bound(ends.begin(), ends.end(), limit);
+    if (past != ends.begin()) { return *(past - 1); }
+    return required_first && !ends.empty() ? ends.front() : 0;
+}
 
 // Dedicated VRAM usage and OS budget for this process on a WDDM adapter (Windows via DXGI,
 // WSL2 via /dev/dxg). When `usage_bytes > budget_bytes`, the process is above its budget
@@ -48,6 +87,17 @@ struct LocalVideoMemory {
     std::uint64_t budget_bytes = 0;
 };
 [[nodiscard]] std::optional<LocalVideoMemory> local_video_memory_bytes(const void* luid) noexcept;
+
+// CUDA's free device memory, no more than a WDDM local budget less this process's use of it, which
+// can be lower than CUDA's figure. CUDA's figure without a budget sample.
+[[nodiscard]] inline std::uint64_t
+budgeted_free_bytes(std::uint64_t cuda_free, const std::optional<LocalVideoMemory>& local) noexcept {
+    if (!local) { return cuda_free; }
+    const std::uint64_t left =
+        local->budget_bytes - (local->usage_bytes < local->budget_bytes ? local->usage_bytes
+                                                                        : local->budget_bytes);
+    return cuda_free < left ? cuda_free : left;
+}
 
 // The tightest memory limit (not the remainder) any cgroup level above the process sets.
 [[nodiscard]] std::optional<std::uint64_t>

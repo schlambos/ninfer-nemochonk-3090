@@ -112,52 +112,53 @@ ExpertCpuProducts::Done CpuExperts::compute(const Work& work) {
         job.rows.resize(n * hidden_);
     }
 
-    // Gate and up rows: the stored [gate; up] matrix's first and second `width` rows.
+    // Gate and up rows: the stored [gate; up] matrix's first and second `width` rows. One part
+    // per expert, so a task holds the same rows of both halves and forms their BF16 middle - as
+    // kernels::situ_rows stores it, quantized group by group exactly as a separate pass would -
+    // while the rows it just wrote are still in its cache. Tasks start at whole 32-value groups
+    // (the quantum), so no quantization group straddles two tasks; `width` is a multiple of 32.
     std::vector<RowPart> parts;
     double cost = 0;
     for (std::size_t i = 0; i < count; ++i) {
         const double one = ExpertSplit::cpu_work(1.0, int(jobs_[i].pairs.size()));
-        parts.push_back({width_, one});
-        parts.push_back({width_, one});
+        parts.push_back({width_, 2 * one});
         cost += one;
     }
-    const std::uint32_t threads = work.pool ? work.pool->threads() : 1;
-    auto tasks                  = row_tasks(parts, threads, kRowQuantum);
+    const std::uint32_t threads      = work.pool ? work.pool->threads() : 1;
+    const std::vector<float>& scales = gate_up_scales_.at(work.layer);
+    // Six tasks per thread instead of three: this pool spans performance and efficiency
+    // cores of about a third the speed, so finer claims shorten the slowest-worker's tail
+    // (Sluice's 32-row chunk stealing; the gate phase's 32-row quantum already matches it).
+    auto tasks = row_tasks(parts, threads, 32, 6);
     run(work.pool, tasks.size(), [&](std::size_t index) {
         const RowTask& task = tasks[index];
-        Job& job            = jobs_[task.part / 2];
-        const bool is_up    = (task.part & 1U) != 0;
-        const ops::GgufCpuMatrix w{
-            layer.gate_up,
-            job.gate_up + (is_up ? std::size_t(width_) * layer.gate_up_row_bytes : 0),
+        Job& job            = jobs_[task.part];
+        const ops::GgufCpuMatrix gate_w{layer.gate_up, job.gate_up, layer.gate_up_row_bytes,
+                                        width_, hidden_};
+        const ops::GgufCpuMatrix up_w{
+            layer.gate_up, job.gate_up + std::size_t(width_) * layer.gate_up_row_bytes,
             layer.gate_up_row_bytes, width_, hidden_};
-        ops::gguf_cpu_rows(w, job.input, task.begin, task.end,
-                           (is_up ? job.up : job.gate).data(), width_, backend_);
+        ops::gguf_cpu_rows(gate_w, job.input, task.begin, task.end, job.gate.data(), width_,
+                           backend_);
+        ops::gguf_cpu_rows(up_w, job.input, task.begin, task.end, job.up.data(), width_,
+                           backend_);
+        const float s = scales.empty() ? 1.0F : scales.at(std::size_t(job.expert));
+        for (std::size_t j = 0; j < job.pairs.size(); ++j) {
+            const std::size_t at = j * std::size_t(width_);
+            for (int r = task.begin; r < task.end; ++r) {
+                const float g = ops::silu_detail::mul(job.gate[at + r], s);
+                const float u = ops::silu_detail::mul(job.up[at + r], s);
+                job.middle_bf16[at + r] =
+                    ops::gguf_cpu_detail::float_to_bf16(situ(g, u, gate_cap_, up_cap_));
+            }
+            job.middle.quantize_bf16(int(j), job.middle_bf16.data() + at, task.begin / 32,
+                                     task.end / 32);
+        }
     });
     const auto rows_done = work.pool ? work.pool->finished() : Clock::now();
     const auto middle    = Clock::now();
-    // The BF16 middle, as kernels::situ_rows stores it before quantizing it for the down rows, a
-    // pair a task.
-    const std::vector<float>& scales = gate_up_scales_.at(work.layer);
-    std::vector<std::pair<std::uint32_t, int>> columns;
-    for (std::size_t i = 0; i < count; ++i) {
-        for (int j = 0; j < int(jobs_[i].pairs.size()); ++j) { columns.emplace_back(i, j); }
-    }
-    run(work.pool, columns.size(), [&](std::size_t index) {
-        const auto [i, j]    = columns[index];
-        Job& job             = jobs_[i];
-        const std::size_t at = std::size_t(j) * width_;
-        const float s = scales.empty() ? 1.0F : scales.at(std::size_t(job.expert));
-        for (int r = 0; r < width_; ++r) {
-            const float g = ops::silu_detail::mul(job.gate[at + r], s);
-            const float u = ops::silu_detail::mul(job.up[at + r], s);
-            job.middle_bf16[at + r] =
-                ops::gguf_cpu_detail::float_to_bf16(situ(g, u, gate_cap_, up_cap_));
-        }
-        job.middle.quantize_bf16(j, job.middle_bf16.data() + at, 0, job.middle.groups());
-    });
     const RowPart down{hidden_, cost};
-    tasks = row_tasks(std::span(&down, 1), threads, kRowQuantum);
+    tasks = row_tasks(std::span(&down, 1), threads, kRowQuantum, 6);
     run(work.pool, tasks.size(), [&](std::size_t index) {
         const int begin = tasks[index].begin;
         const int end   = tasks[index].end;

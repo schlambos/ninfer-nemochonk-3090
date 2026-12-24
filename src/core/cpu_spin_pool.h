@@ -84,6 +84,17 @@ struct CpuCore {
 [[nodiscard]] std::uint32_t pool_cpu_count(std::uint32_t cores, std::uint32_t logical,
                                            std::uint32_t usable);
 
+// The threads of each of `pools` CPU pools pinned side by side (several devices' expert
+// deliveries), the first pool's first: together what one pool takes alone, `threads` when the
+// caller sizes it (on Windows at most one per physical core, as a pinned pool takes there), else
+// pool_cpu_count(). They divide as evenly as they go; a pool past them has none.
+[[nodiscard]] std::vector<std::uint32_t> shared_pool_threads(std::uint32_t pools,
+                                                             std::uint32_t threads);
+
+// `total` threads divided among `pools` pools as evenly as they go, the first pools' first.
+[[nodiscard]] std::vector<std::uint32_t> divide_pool_threads(std::uint32_t pools,
+                                                             std::uint32_t total);
+
 // One turn of a spin wait: the processor's pause hint where it has one, a yield elsewhere.
 void spin_hint() noexcept;
 
@@ -97,17 +108,25 @@ struct RowPart {
 struct RowTask {
     std::uint32_t part = 0;
     int begin = 0, end = 0;
+    bool operator==(const RowTask&) const noexcept = default;
 };
 
-// The parts' rows as about three tasks per thread of about equal work; a task stays in its part
-// and starts at a multiple of `quantum` rows.
+// The parts' rows as about `per_thread` tasks per thread of about equal work (three by
+// default); a task stays in its part and starts at a multiple of `quantum` rows. A caller
+// whose threads differ in speed (performance and efficiency cores) asks for more, smaller
+// tasks, so the last claim leaves a shorter slowest-thread tail: Sluice's fixed 32-row
+// chunk stealing (thehun927/cascade-sm86 src/cpu_iq4_worker.cpp) at task granularity.
+void row_tasks(std::span<const RowPart> parts, std::uint32_t threads, int quantum,
+               std::vector<RowTask>& out, std::uint32_t per_thread = 3);
 [[nodiscard]] std::vector<RowTask> row_tasks(std::span<const RowPart> parts, std::uint32_t threads,
-                                             int quantum);
+                                             int quantum, std::uint32_t per_thread = 3);
 
 class CpuSpinPool {
 public:
     // `threads` counts the calling thread: threads - 1 workers. `pin`: one physical core each.
-    CpuSpinPool(std::uint32_t threads, bool pin);
+    // Pinned, its threads take the physical cores from the `first`-th on (another pool takes the
+    // ones before).
+    CpuSpinPool(std::uint32_t threads, bool pin, std::uint32_t first = 0);
     ~CpuSpinPool();
     CpuSpinPool(const CpuSpinPool&)            = delete;
     CpuSpinPool& operator=(const CpuSpinPool&) = delete;
@@ -159,9 +178,18 @@ public:
         if (wake_line_.spinning.load(std::memory_order_acquire)) {
             wake_line_.posted.store(generation, std::memory_order_release);
         } else {
-            std::lock_guard lock(mutex_);
-            wake_line_.posted.store(generation, std::memory_order_release);
-            wake_.notify_all();
+            // A worker counts itself in `sleeping_` under the mutex before it waits and
+            // rechecks `posted` in its wait predicate (both sequentially consistent), so either
+            // its predicate sees this generation or the count below sees the sleeper: posting
+            // without the lock cannot lose the wakeup. Taking the lock before notifying orders
+            // the notify after a counted worker's wait entry.
+            wake_line_.posted.store(generation, std::memory_order_seq_cst);
+            if (sleeping_.load(std::memory_order_seq_cst) != 0) {
+                {
+                    std::lock_guard lock(mutex_);
+                }
+                wake_.notify_all();
+            }
         }
         // The jobs reference the caller's frame: a failing side still waits for them.
         std::exception_ptr side_failure;
@@ -207,6 +235,7 @@ private:
         std::atomic<std::chrono::steady_clock::rep> finished{0};
     } complete_;
     alignas(64) std::mutex mutex_;
+    std::atomic<std::uint32_t> sleeping_{0}; // workers in (or entering) the condition wait
     std::mutex failure_mutex_;
     std::condition_variable wake_;
     std::exception_ptr failure_;

@@ -9,6 +9,7 @@
 #include "ops/linear/gguf/gguf_linear.h"
 #include "ops/linear/nvfp4/nvfp4_dispatch.h"
 #include "ops/linear/q4/q4_dispatch.h"
+#include "ops/linear/q4/fractional.h"
 #include "ops/linear/q5/q5_dispatch.h"
 #include "ops/linear/q6/q6_dispatch.h"
 #include "ops/linear/q8/q8_dispatch.h"
@@ -28,6 +29,8 @@
 #include <vector>
 
 namespace ninfer::ops {
+
+using detail::sm70::Product;
 namespace {
 
 std::int64_t checked_numel(const Tensor& tensor, const char* label) {
@@ -62,7 +65,7 @@ void validate_linear_semantics(const Tensor& x, const Weight& w, const Tensor& o
     if (x.dtype != DType::BF16 ||
         (out.dtype != DType::BF16 && !(out.dtype == DType::FP32 && linear_writes_fp32(w.qtype)))) {
         throw std::invalid_argument("linear: x must be BF16 and out BF16 (or FP32 for BF16, GGUF, "
-                                    "row-split Q4/Q5/Q6/Q8/T2, FP8 and NVFP4 weights)");
+                                    "row-split Q4/Q5/Q6/Q8/T2, FP8, NVFP4 and fractional Q4 weights)");
     }
     (void)checked_numel(x, "x");
     (void)checked_numel(out, "out");
@@ -74,6 +77,9 @@ void validate_linear_semantics(const Tensor& x, const Weight& w, const Tensor& o
     }
     if (w.n <= 0 || w.k <= 0) {
         throw std::invalid_argument("linear: weight n/k must be positive");
+    }
+    if (w.output_rows != nullptr && !is_gguf(w.qtype)) {
+        throw std::invalid_argument("linear: an output-row gather needs a GGUF weight");
     }
     if (row && (*row < 0 || *row > out.ne[0] || w.n > out.ne[0] - *row)) {
         throw std::invalid_argument("linear_together: rows outside out");
@@ -96,18 +102,25 @@ void validate_linear_semantics(const Tensor& x, const Weight& w, const Tensor& o
 // sm_70's FP16 route is not one of them.
 bool sm70_route(const Tensor& x, const Weight& w, LinearPolicy policy,
                 const WorkspaceArena* workspace) {
-    // A GGUF weight under detail::GgufColumnsAlone keeps the vector kernel's bits.
-    if (is_gguf(w.qtype) && w.qtype != QType::GGUF_PTQ1_0 && detail::gguf_columns_alone() &&
-        x.ne[1] <= gguf::kWideVectorColumns) {
+    // A GGUF weight under detail::GgufColumnsAlone keeps the vector kernel's bits; an output-row
+    // gather is read by the vector kernels only.
+    if (w.output_rows != nullptr || (is_gguf(w.qtype) && w.qtype != QType::GGUF_PTQ1_0 &&
+                                     detail::gguf_columns_alone() &&
+                                     x.ne[1] <= gguf::kWideVectorColumns)) {
         return false;
     }
-    return policy != LinearPolicy::AllowNvfp4Int8 && detail::sm70::covers(w, x.ne[1]) &&
+    return policy != LinearPolicy::AllowNvfp4Int8 &&
+           detail::sm70::covers(w, x.ne[1], Product::Linear) &&
            (workspace != nullptr || detail::sm70::direct_tokens(x.ne[1]));
 }
 
 void dispatch_linear(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy policy,
                      WorkspaceArena* workspace, cudaStream_t stream,
                      const void* vector_input = nullptr) {
+    if (is_fractional_q4(w.qtype)) {
+        detail::fractional_q4(x, w, out, policy, stream);
+        return;
+    }
     if (sm70_route(x, w, policy, workspace)) {
         detail::sm70::Destination all{nullptr, w.n, 0, 0, w.n, false};
         if (out.dtype == DType::FP32) {
@@ -223,6 +236,10 @@ std::size_t linear_workspace_capacity_bytes(QType qtype, std::int32_t output_row
         throw std::invalid_argument("linear workspace: invalid token interval");
     }
 
+    if (is_fractional_q4(qtype)) {
+        detail::validate_fractional_q4(output_rows, input_rows, policy);
+        return 0;
+    }
     if (is_gguf(qtype)) {
         const detail::GgufShape shape{qtype, output_rows, input_rows};
         return detail::gguf_project_workspace_bytes({&shape, 1}, min_tokens, max_tokens);
@@ -232,8 +249,8 @@ std::size_t linear_workspace_capacity_bytes(QType qtype, std::int32_t output_row
     };
     // Every width of a dense format takes an sm_70 route there, except the NVFP4 int8 family.
     if (policy == LinearPolicy::AllowNvfp4Int8) { return routes(min_tokens, max_tokens); }
-    return detail::sm70::capacity(qtype, output_rows, input_rows, min_tokens, max_tokens, policy,
-                                  routes);
+    return detail::sm70::capacity(Product::Linear, qtype, output_rows, input_rows, min_tokens,
+                                  max_tokens, policy, routes);
 }
 
 void linear(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy policy,
@@ -274,8 +291,10 @@ void linear_together(const Tensor& x, std::span<const LinearInto> list, Workspac
             q8_rows.push_back({.weight = into.weight, .out = into.out, .row = into.row});
             continue;
         }
-        if (is_gguf(w.qtype) && w.input_columns == nullptr && !sm70_gguf &&
-            !sm70_route(x, w, into.policy, &workspace)) {
+        // An output-row gather takes the vector kernels at any width, which a product sharing its
+        // call would then take too: it runs alone.
+        if (is_gguf(w.qtype) && w.input_columns == nullptr && w.output_rows == nullptr &&
+            !sm70_gguf && !sm70_route(x, w, into.policy, &workspace)) {
             detail::GgufProduct product{.weight = &w, .out = into.out, .row = into.row};
             if (into.out->dtype == DType::FP32) {
                 product.f32      = static_cast<float*>(into.out->data);
@@ -323,7 +342,7 @@ bool linear_columns_alone(const Weight& w, std::int32_t columns) {
 }
 
 bool linear_columns_together(const Weight& w, std::int32_t columns) {
-    if (columns <= 0 || detail::sm70::covers(w, columns)) { return false; }
+    if (columns <= 0 || detail::sm70::covers(w, columns, Product::Linear)) { return false; }
     switch (w.qtype) {
     case QType::Q8_G32_FP16:
         return detail::q8_rows_route(w, columns);
@@ -344,6 +363,8 @@ bool linear_writes_fp32(QType format) noexcept {
     case QType::T2_G128_FP16:
     case QType::FP8_E4M3FN_ROW_BF16:
     case QType::NVFP4:
+    case QType::FRACTIONAL_Q4_G256:
+    case QType::FRACTIONAL_Q4_G256_MMA:
         return true;
     default:
         return is_gguf(format);
@@ -367,6 +388,9 @@ LinearShareUnits linear_share_units(QType format) noexcept {
         return {32, detail::kT2RuntimeShapeK};
     case QType::FP8_E4M3FN_ROW_BF16:
         return detail::kFp8ShareUnits;
+    case QType::FRACTIONAL_Q4_G256:
+    case QType::FRACTIONAL_Q4_G256_MMA:
+        return {16, 256};
     case QType::NVFP4:
         return detail::kNvfp4ShareUnits;
     default:

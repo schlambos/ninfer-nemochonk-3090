@@ -17,6 +17,7 @@
 
 #include <immintrin.h>
 
+#include <bit>
 #include <cstring>
 #include <type_traits>
 
@@ -771,11 +772,52 @@ void q3k_rows(const GgufCpuMatrix& w, const GgufCpuActivation& x, int row_begin,
 // NVFP4: a group is four 64-value blocks, two slices each, decoded as decode_slice does: ggml's
 // doubled E2M1 values of the low nibbles of a slice's 16 code bytes (values 0..7 and 16..23) and of
 // their high nibbles (8..15 and 24..31), and the halved UE4M3 scales of its two 16-value halves.
+//
+// The decode follows Basalt-Ada's NVFP4 rows (KurrynDev13/Basalt-Ada,
+// src/kernels/cpu/nvfp4_avx2_rows.inc, the same ggml dot in 256-bit lanes), adapted to this
+// framework's q8_1 activations and lane order: the halved UE4M3 scales come from a compile-time
+// table instead of sixteen scalar ue4m3_half calls a group, and a slice's magnitudes from a
+// second shuffle of the absolute-value table in parallel with its codes instead of a dependent
+// sign_epi8(codes, codes). Basalt's table masks its bytes to 7 bits; this one covers every byte
+// with ue4m3_half's own formula, so each entry is that function's bits by construction, and the
+// absolute table is |kvalues_mxfp4| entry for entry: the integer dots and products are the
+// scalar path's, bit for bit. One token decodes each slice into its dot (the iq rows' single
+// form), prefetching two groups ahead as Matt's AVX2 rows prefetch ahead
+// (schlambos/ninfer-nemochonk-3090 0c731e004, models/mistral5/cpu_rows_avx2.cpp).
+struct Ue4m3HalfLut {
+    float v[256];
+    constexpr Ue4m3HalfLut() : v{} {
+        for (unsigned x = 0; x < 256; ++x) {
+            if (x == 0 || x == 0x7F) { continue; }
+            const unsigned e = (x >> 3) & 15U, m = x & 7U;
+            v[x] = e == 0 ? float(m) * 0x1p-10F
+                          : std::bit_cast<float>(((e + 119U) << 23) | (m << 20));
+        }
+    }
+};
+constexpr Ue4m3HalfLut kUe4m3Half{};
+constexpr std::int8_t kAbsMxfp4[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, 1, 2, 3, 4, 6, 8, 12};
+
+inline void nvfp4_slice(const std::uint8_t* block, int half, const __m128i table,
+                        const __m128i abs_table, const __m128i nib, __m256i& magnitude,
+                        __m256i& sign) {
+    const __m128i bytes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(block + 4 + 16 * half));
+    const __m128i lo_i  = _mm_and_si128(bytes, nib);
+    const __m128i hi_i  = _mm_and_si128(_mm_srli_epi16(bytes, 4), nib);
+    const __m128i lo    = _mm_shuffle_epi8(table, lo_i);
+    const __m128i hi    = _mm_shuffle_epi8(table, hi_i);
+    const __m128i alo   = _mm_shuffle_epi8(abs_table, lo_i);
+    const __m128i ahi   = _mm_shuffle_epi8(abs_table, hi_i);
+    sign      = _mm256_set_m128i(_mm_unpackhi_epi64(lo, hi), _mm_unpacklo_epi64(lo, hi));
+    magnitude = _mm256_set_m128i(_mm_unpackhi_epi64(alo, ahi), _mm_unpacklo_epi64(alo, ahi));
+}
+
 void nvfp4_rows(const GgufCpuMatrix& w, const GgufCpuActivation& x, int row_begin, int row_end,
                 float* y, std::size_t y_stride) {
     const auto decode = [](const std::uint8_t* row, int g, int live, Group& group) {
-        const __m128i table = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kvalues_mxfp4));
-        const __m128i nib   = _mm_set1_epi8(15);
+        const __m128i table     = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kvalues_mxfp4));
+        const __m128i abs_table = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kAbsMxfp4));
+        const __m128i nib       = _mm_set1_epi8(15);
         alignas(32) float f0[8], f1[8];
         for (int i = 0; i < 8; ++i) {
             if (i >= live) {
@@ -785,14 +827,9 @@ void nvfp4_rows(const GgufCpuMatrix& w, const GgufCpuActivation& x, int row_begi
             }
             const std::uint8_t* block = row + std::size_t(4 * g + i / 2) * 36;
             const int half            = i % 2;
-            f0[i]                     = ue4m3_half(block[2 * half]);
-            f1[i]                     = ue4m3_half(block[2 * half + 1]);
-            const __m128i bytes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(block + 4 + 16 * half));
-            const __m128i lo    = _mm_shuffle_epi8(table, _mm_and_si128(bytes, nib));
-            const __m128i hi    = _mm_shuffle_epi8(table, _mm_and_si128(_mm_srli_epi16(bytes, 4), nib));
-            const __m256i codes = _mm256_set_m128i(_mm_unpackhi_epi64(lo, hi), _mm_unpacklo_epi64(lo, hi));
-            group.magnitude[i]  = _mm256_sign_epi8(codes, codes);
-            group.sign[i]       = codes;
+            f0[i]                     = kUe4m3Half.v[block[2 * half]];
+            f1[i]                     = kUe4m3Half.v[block[2 * half + 1]];
+            nvfp4_slice(block, half, table, abs_table, nib, group.magnitude[i], group.sign[i]);
         }
         group.factor[0] = _mm256_load_ps(f0);
         group.factor[1] = _mm256_load_ps(f1);
@@ -808,7 +845,38 @@ void nvfp4_rows(const GgufCpuMatrix& w, const GgufCpuActivation& x, int row_begi
         }
         return halves8(u);
     };
-    rows_in_lane_order<Form::SixK>(w, x, row_begin, row_end, y, y_stride, decode, dot);
+    // One token: each slice's products as it is decoded, with no group kept for other tokens.
+    const auto single = [&x, &w](const std::uint8_t* row, int g, int live, Group& group) {
+        const __m128i table     = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kvalues_mxfp4));
+        const __m128i abs_table = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kAbsMxfp4));
+        const __m128i nib       = _mm_set1_epi8(15);
+        if (g + 2 < (w.k / 32 + 7) / 8) {
+            _mm_prefetch(reinterpret_cast<const char*>(row + std::size_t(4 * (g + 2)) * 36),
+                         _MM_HINT_T0);
+        }
+        alignas(32) float f0[8], f1[8];
+        const std::int8_t* a = x.codes(0) + g * 256;
+        __m256i u[8];
+        for (int i = 0; i < 8; ++i) {
+            if (i >= live) {
+                f0[i] = f1[i] = 0.0F;
+                u[i]          = _mm256_setzero_si256();
+                continue;
+            }
+            const std::uint8_t* block = row + std::size_t(4 * g + i / 2) * 36;
+            const int half            = i % 2;
+            f0[i]                     = kUe4m3Half.v[block[2 * half]];
+            f1[i]                     = kUe4m3Half.v[block[2 * half + 1]];
+            __m256i magnitude, sign;
+            nvfp4_slice(block, half, table, abs_table, nib, magnitude, sign);
+            const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + 32 * i));
+            u[i]            = dot_u8s8(magnitude, _mm256_sign_epi8(v, sign));
+        }
+        group.factor[0] = _mm256_load_ps(f0);
+        group.factor[1] = _mm256_load_ps(f1);
+        return halves8(u);
+    };
+    rows_in_lane_order<Form::SixK>(w, x, row_begin, row_end, y, y_stride, decode, dot, single);
 }
 
 // Every format's rows, from rows_scalar past kMaxTokens tokens or for a format without vector rows.

@@ -28,6 +28,8 @@ namespace {
 using Json = nlohmann::json;
 namespace fs = std::filesystem;
 
+constexpr int hidden = Nano::hidden;
+
 std::vector<std::uint8_t> read_file(const fs::path& path) {
     std::ifstream f(path, std::ios::binary | std::ios::ate);
     if (!f) { throw std::runtime_error("engram graft: cannot open " + path.string()); }

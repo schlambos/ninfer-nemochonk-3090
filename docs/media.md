@@ -130,7 +130,19 @@ and log probabilities were the same with the cache off and on:
 | Qwen4-35B-A3B, overlay | 0.151 | 0.147 → 0.001 | 0.224 → 0.071 | 0.307 → 0.001 |
 | Qwen3.6-35B-A3B, resident | 0.171 | 0.155 → 0.000 | 0.192 → 0.034 | 0.280 → 0.000 |
 | Gemma 4 26B, resident | 0.081 | 0.073 → 0.000 | 0.147 → 0.073 | 0.218 → 0.000 |
-| Inkling 2 Mini, resident | 0.271 | 0.117 → 0.000 | 0.134 → 0.019 | 0.197 → 0.000 |
+| Inkling 2 Mini, resident | 0.129 | 0.062 → 0.000 | 0.078 → 0.016 | 0.099 → 0.000 |
+| DeepSeek-V4.1 Coder, resident | 0.266 | 0.205 → 0.000 | 0.244 → 0.037 | 0.304 → 0.000 |
+| Mistral 5 Nano, resident | 0.505 | 0.494 → 0.001 | 0.604 → 0.109 | 0.760 → 0.004 |
+| Mistral 5 Nano, overlay | 0.518 | 0.499 → 0.001 | 0.629 → 0.131 | 0.789 → 0.004 |
+| Muse Glimmer 1.5 30B, resident | 0.680 | 0.610 → 0.002 | 0.758 → 0.152 | 1.001 → 0.005 |
+
+DeepSeek-V4.1 (the 1017 Coder, IQ2_XXS) ran with host experts and without its Engram table.
+Mistral 5 Nano ran with host experts; its tower encodes the 1,280x960 image to 1,610 tokens. Its
+replies, 24 tokens of reasoning, were the same with the cache off and on; its responses carried
+no log probabilities. Muse Glimmer's tower encodes the 1,280x960 image to 1,530 tokens in 50
+blocks of width 1,536. With `--vision-residency overlay`, its block matrices occupy
+2,206 MiB of pinned memory and an 88 MiB device window. On an RTX 5090, encoding a 486-row
+image took 82.1 ms with the overlay and 82.5 ms with the resident tower.
 
 On CPU threads an image costs seconds, and a repeated one nothing: 4.46 s against 0.00 s for
 Qwen3.6-35B-A3B's 256-token one.

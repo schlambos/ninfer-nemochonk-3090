@@ -206,11 +206,9 @@ struct ExpertResidencyStats {
     // Eager await after prior GPU work finishes; graph replay has no host wait.
     std::uint64_t bank_wait_ns = 0;
     std::uint64_t prefetched_layers = 0;
-    // Per-call forced promotion (gpu_least) count, delivery serve/post time, live ExpertSplit
-    // fitted lines, and asynchronous FXS background promotion observability (AW1 e336bd3ec).
+    // Per-call forced promotion (gpu_least), live ExpertSplit fitted lines, and asynchronous
+    // FXS background promotion observability (AW1 e336bd3ec).
     std::uint64_t cpu_promotions          = 0;
-    std::uint64_t serve_ns                = 0;
-    std::uint64_t post_ns                 = 0;
     double split_copy_a_us                = 0.0;
     double split_copy_b_us_per_mb         = 0.0;
     double split_cpu_a_us                 = 0.0;
@@ -238,6 +236,38 @@ struct ExpertResidencyStats {
     std::uint64_t fxs_bg_skip_budget      = 0;
     std::uint64_t fxs_bg_skip_no_host_slot = 0;
     std::uint32_t fxs_bg_pending          = 0;
+    // Separated delivery / cache admissions, transfer classes, and asynchronous CPU-miss fills.
+    std::uint64_t demand_admissions         = 0;
+    std::uint64_t round_admissions          = 0;
+    std::uint64_t round_issued              = 0;
+    std::uint64_t demand_copied_bytes       = 0;
+    std::uint64_t round_copied_bytes        = 0;
+    std::uint64_t cpu_bg_copied_bytes       = 0;
+    std::uint64_t unclassified_copied_bytes = 0;
+    std::uint64_t cpu_bg_nominations        = 0;
+    std::uint64_t cpu_bg_candidates         = 0;
+    std::uint64_t cpu_bg_issued             = 0;
+    std::uint64_t cpu_bg_completed          = 0;
+    std::uint64_t cpu_bg_cancelled          = 0;
+    std::uint64_t cpu_bg_skip_one_off       = 0;
+    std::uint64_t cpu_bg_skip_resident      = 0;
+    std::uint64_t cpu_bg_skip_pending       = 0;
+    std::uint64_t cpu_bg_skip_lent          = 0;
+    std::uint64_t cpu_bg_skip_ineligible    = 0;
+    std::uint64_t cpu_bg_skip_duplicate     = 0;
+    std::uint64_t cpu_bg_skip_unprofitable  = 0;
+    std::uint64_t cpu_bg_skip_busy_victim   = 0;
+    std::uint64_t cpu_bg_skip_rounds_busy   = 0;
+    std::uint64_t cpu_bg_skip_no_slack      = 0;
+    std::uint64_t cpu_bg_skip_budget        = 0;
+    std::uint64_t cpu_bg_useful_hits        = 0;
+    std::uint64_t cpu_bg_useful_fills       = 0;
+    std::uint64_t cpu_bg_unused_evictions   = 0;
+    // Shared delivery timing and AW pending count follow both families so the Qwen4
+    // designated initializer remains in declaration order.
+    std::uint64_t serve_ns                  = 0;
+    std::uint64_t post_ns                   = 0;
+    std::uint32_t bg_pending                = 0;
 };
 
 } // namespace ninfer

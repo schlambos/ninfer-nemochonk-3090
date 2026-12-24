@@ -38,10 +38,17 @@ inline constexpr const char* kHybridExpertHelp =
     "  --expert-mirror DIR           disk experts: DIR on a second drive holds copies of the\n"
     "                                artifact's files; reads alternate by 1 MiB stripe\n"
     "  --expert-host-mib N           host experts: pin at most N MiB of them; the rest are\n"
-    "                                read from the artifact's files as disk experts are\n"
-    "                                (default: as many as the host can pin; on Windows and\n"
-    "                                WSL2 within the GPU's shared memory budget less 4 GiB,\n"
-    "                                which N replaces)\n"
+    "                                kept in locked host memory or read from the artifact's\n"
+    "                                files. On Windows and WSL2 the default divides what is\n"
+    "                                left of the tightest shared budget by the physical GPU\n"
+    "                                count and keeps 4 GiB and the sizes --host-cache-mib\n"
+    "                                and --kv-host-mib ask for free. N overrides this\n"
+    "                                estimate.\n"
+    "  --expert-locked-mib N         host experts the pinned block does not hold: keep at\n"
+    "                                most N MiB of them in locked host memory, where the CPU\n"
+    "                                computes them in place and GPU copies start; the rest\n"
+    "                                are read from the files (default: what the available\n"
+    "                                memory past the pinned block less 4 GiB holds; 0: none)\n"
     "  --route-trace PATH           Mistral 5: record routes and GPU activity to a new file\n"
     "  --expert-direct-io           Mistral 5: Linux direct I/O for cold expert misses\n"
     "  --expert-pal1                Mistral 5 host experts: compact them in-place as\n"
@@ -184,6 +191,14 @@ bool parse_hybrid_expert_option(std::string_view option, HybridExpertOptions& ou
         out.nmr2_cache = path;
     } else if (option == "--expert-direct-io") {
         out.expert_direct_io = true;
+    } else if (option == "--expert-locked-mib") {
+        const std::string text(value());
+        std::uint64_t mib       = 0;
+        const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), mib);
+        if (error != std::errc{} || end != text.data() + text.size() || mib > (1ULL << 40)) {
+            throw std::invalid_argument("--expert-locked-mib takes a whole number of MiB");
+        }
+        out.locked_bytes = mib << 20;
     } else if (option == "--expert-direct") {
         const std::string_view mode(value());
         if (mode == "auto") {

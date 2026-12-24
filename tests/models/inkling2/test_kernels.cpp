@@ -1499,6 +1499,48 @@ void situ_case(std::mt19937& rng) {
     report(q8_same, std::string("situ_q8: ") + (q8_same ? "the same bytes as" : "DIFFERS from") +
                         " quantize_vector_activation over situ_rows");
 
+    // Wide situ_q8 (224 pairs = 28 tokens x top-8): exercises situ_q8_f4_kernel bit-for-bit.
+    {
+        constexpr int wpairs = 224;
+        auto wgu = normal(std::size_t(wpairs) * stride, 3.0f, rng);
+        std::vector<float> ws(wpairs);
+        for (auto& v : ws) { v = unit(rng); }
+        DeviceBuffer dwgu = upload(wgu), dws = upload(ws), wout(std::size_t(wpairs) * kWidth * 2);
+        k::situ_rows(as<float>(dwgu), stride, wpairs, kWidth, as<float>(dws), gate_cap, up_cap,
+                     as<bf16>(wout), nullptr);
+        const std::size_t wbytes  = gguf::vector_activation_bytes(kWidth, wpairs);
+        const std::size_t wscales = gguf::vector_activation_scales_offset(kWidth, wpairs);
+        DeviceBuffer wwant(wbytes), wgot(wbytes);
+        check(cudaMemset(wwant.p, 0, wbytes), "zero wwant");
+        check(cudaMemset(wgot.p, 0, wbytes), "zero wgot");
+        gguf::quantize_vector_activation(as<bf16>(wout), kWidth, wpairs, nullptr, wwant.p, nullptr);
+        k::situ_q8(as<float>(dwgu), stride, wpairs, kWidth, as<float>(dws), gate_cap, up_cap,
+                   static_cast<std::int8_t*>(wgot.p),
+                   reinterpret_cast<half2*>(static_cast<std::byte*>(wgot.p) + wscales), nullptr);
+        sync("situ_q8_wide");
+        const bool wsame = download<std::uint8_t>(wwant, wbytes) == download<std::uint8_t>(wgot, wbytes);
+        report(wsame, std::string("situ_q8 wide (224 pairs): ") +
+                          (wsame ? "the same bytes as" : "DIFFERS from") +
+                          " quantize_vector_activation over situ_rows");
+    }
+
+    // add_rows at decode (1, 8) and wide (28 -> add_rows_f4_kernel): bit-exact float add.
+    for (const int rows : {1, 8, 28}) {
+        auto ah = normal(std::size_t(rows) * kHidden, 1.0f, rng);
+        auto ay = normal(std::size_t(rows) * kHidden, 1.0f, rng);
+        DeviceBuffer dah = upload(ah), day = upload(ay);
+        k::add_rows(as<float>(dah), as<float>(day), kHidden, kHidden, rows, nullptr);
+        sync("add_rows");
+        const auto got_add = download<float>(dah, ah.size());
+        std::size_t diff_add = 0;
+        for (std::size_t i = 0; i < ah.size(); ++i) {
+            const float want_v = ah[i] + ay[i];
+            diff_add += std::memcmp(&want_v, &got_add[i], 4) != 0 ? 1 : 0;
+        }
+        report(diff_add == 0, "add_rows (" + std::to_string(rows) + " rows): " +
+                                  std::to_string(diff_add) + " differ");
+    }
+
     // situ_matrix: the bytes gguf::quantize_moe_matrix_activation writes from those middles in a
     // routing's order, for a down type of each matrix schedule.
     std::uniform_int_distribution<int> expert(0, kExperts - 1);
@@ -2038,7 +2080,7 @@ int main() {
         gemm_case(kHidden, 70, 64, 0, 0, rng);
         gemm_case(192, 37, 2 * kHidden, 2 * kHidden + 8, 200, rng);
         // The controllers' shapes: down 64 x 2 hidden, forget and gain hidden x 64.
-        for (const int n : {1, 4, 8, 300}) {
+        for (const int n : {1, 2, 3, 4, 5, 6, 7, 8, 300}) {
             gemm_batch_case(64, n, 2 * kHidden, 3, rng);
             gemm_batch_case(kHidden, n, 64, 6, rng);
         }
@@ -2167,6 +2209,11 @@ int main() {
         cpu_experts_case("NVFP4/NVFP4", QType::GGUF_NVFP4, QType::GGUF_NVFP4, true, 64, rng);
         cpu_experts_case("IQ4_XS/IQ4_NL", QType::GGUF_IQ4_XS, QType::GGUF_IQ4_NL, false, 17, rng);
         cpu_experts_case("Q4_K/Q5_0", QType::GGUF_Q4_K, QType::GGUF_Q5_0, false, 33, rng);
+        // The 28-row thinking-control feed geometry: exact on the vector kernels. The
+        // matrix kernels are not bit-identical to them there (516,049 of 516,096 gate/up
+        // values and 516,053 of 516,096 down values differed in the structural sprint
+        // probe), so a matrix call cannot take this CPU share without changing bits.
+        cpu_experts_case("IQ4_XS/IQ4_NL", QType::GGUF_IQ4_XS, QType::GGUF_IQ4_NL, false, 28, rng);
     } catch (const std::exception& e) {
         std::cout << "FAIL " << e.what() << '\n';
         return 1;

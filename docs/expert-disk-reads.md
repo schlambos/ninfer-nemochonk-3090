@@ -14,7 +14,17 @@ Both options require `--expert-residency disk`; startup refuses `--expert-mirror
 ## How the experts are read
 
 Eight threads read a call's missing experts into pinned host memory, up to 512 KiB at a time, and
-each expert leaves for the GPU as soon as its own bytes have arrived. Qwen3.8-Flash-Next has readers
+each expert leaves for the GPU as soon as its own bytes have arrived. The threads fill one of two 8
+MiB halves of that memory while the GPU copies the experts of the other. With the file in the page
+cache and no drafts, halves of 64 MiB took 2.03 to 2.05 and 9.39 to 9.40 s to the first token of
+4,096 and 64,000 tokens of Mistral 5 Nano on an RTX 4090 against 1.87 to 1.88 and 9.23 to 9.25 s,
+1.33 to 1.77 and 6.66 to 6.70 s against 0.97 to 1.03 and 6.28 to 6.35 s on an RTX 5090, and 0.60 to
+0.69 and 6.52 to 6.57 s against 0.46 to 0.49 and 5.88 to 5.89 s for 4,782 and 72,014 tokens of Gemma
+4 26B-A4B with a 4 GiB cache on the RTX 5090, and Nano's 2.89 to 3.06 and 19.13 to 19.44 s against
+2.46 to 2.49 and 18.94 to 18.97 s on an RTX 3090 with an EPYC 7B12; decode kept its rate. Halves of
+4 MiB were slower on the RTX 4090 (2.00 to 2.01 and 9.38 to 9.39 s), about as fast on the RTX
+5090 and slightly faster on the RTX 3090 (2.34 to 2.37 and 18.73 to 18.78 s); halves of 2 and 1 MiB
+were slower on the RTX 5090. Qwen3.8-Flash-Next has readers
 of its own, also with several threads. The reads are ordinary positioned reads, which containers
 allow.
 
@@ -45,16 +55,17 @@ Gemma 4, which hold most of their experts on these cards otherwise:
 
 | Model | Card | GPU expert cache | Input tokens | First token | Decode tok/s |
 |---|---|---:|---:|---:|---:|
-| Mistral 5 Nano | RTX 5090, 575 W | 17.4 GiB | 64,000 | 8.2 s | 63.0 |
-| | RTX 4090, 450 W | 9.7 GiB | 64,000 | 11.1 s | 41.0 |
-| | RTX 3090, 350 W | 9.9 GiB | 64,000 | 22.3 s | 30.4 |
+| Mistral 5 Nano | RTX 5090, 575 W | 20.1 GiB | 64,000 | 5.6 s | 131.0 |
+| | RTX 4090, 450 W | 12.5 GiB | 64,000 | 7.9 s | 72.4 |
+| | RTX 3090, 350 W | 12.7 GiB | 64,000 | 17.0 s | 47.2 |
 | Flint UD-Q4_K_XL | RTX 4090, 450 W | 4.0 GiB | 3,968 | 1.0 s | 36.0 |
 | | | | 62,383 | 6.9 s | 33.0 |
 | Gemma 4 26B-A4B QAT Q4_0 | RTX 3090, 350 W | 2.0 GiB | 4,782 | 1.3 s | 27.6 |
 | | | | 72,014 | 15.3 s | 27.4 |
 
-[Mistral 5 Nano's table](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html#measurements)
-has the same requests with the experts in RAM.
+The Mistral 5 Nano rows are from release 2026-12-19.10;
+[its table](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html#measurements) has the same
+requests with the experts in RAM.
 
 ## A second drive: `--expert-mirror DIR`
 

@@ -2,7 +2,7 @@
 
 Start `ninfer-serve` with a [launch recipe](https://iamwavecut.github.io/ninfer-all/docs/recipes.html) for your model.
 The default address is `http://127.0.0.1:8080`. [Check readiness](https://iamwavecut.github.io/ninfer-all/docs/server-endpoints.html#startup-readiness) before sending a request.
-For [Mistral 5 Nano](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html), use `configs/nemochonk-nano-host.ini`. Enable `--vision` for image input. Requests can select low, high or max reasoning effort and call tools; the published artifact needs `--chat-template tools/chat_templates/mistral5.jinja` for tool calls. Video is unavailable.
+For [Mistral 5 Nano](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html), use `configs/nemochonk-nano-host.ini`. Enable `--vision` for image input. Requests can select low, high or max reasoning effort, call tools and, with `--structured-output`, ask for a JSON response format. Video is unavailable.
 For [Dexter-1](https://iamwavecut.github.io/ninfer-all/docs/dexter.html#endpoints), use its WebSocket or step endpoint.
 
 ```bash
@@ -22,10 +22,10 @@ ninfer-serve --config configs/bonsai2.5-27b-mtp.ini
 | [OpenAI Chat Completions API](https://iamwavecut.github.io/ninfer-all/docs/chat-completions.html) | Send messages, use tools and control reasoning or token probabilities. |
 | [Images and video](https://iamwavecut.github.io/ninfer-all/docs/media.html) | Submit media, allow remote URLs and control image reuse. |
 | [Text completion and reranking](https://iamwavecut.github.io/ninfer-all/docs/completion.html) | Send a raw prompt, count tokens or rank documents. |
-| [Typed decision API](https://iamwavecut.github.io/ninfer-all/docs/decisions.html) | Classify inputs and read probabilities for each available answer. |
+| [Typed decision API](https://iamwavecut.github.io/ninfer-all/docs/decisions.html) | Read probabilities for up to 255 choices per question, rotate and calibrate choices and limit the share that starts a reasoning pass. |
 | [OpenAI Responses API](https://iamwavecut.github.io/ninfer-all/docs/responses.html) | Create a response, stream events and continue a conversation. |
 | [Anthropic Messages API](https://iamwavecut.github.io/ninfer-all/docs/messages.html) | Pass messages and tools to the Anthropic endpoint. |
-| [Grafts and adapters](https://iamwavecut.github.io/ninfer-all/docs/adapters.html) | Load a prompt prefix, apply LoRA weights or steer a response. |
+| [Grafts and adapters](https://iamwavecut.github.io/ninfer-all/docs/adapters.html) | Load a prompt prefix or set per-request LoRA scales, including [OpenUncensored edits](https://iamwavecut.github.io/ninfer-all/docs/adapters.html#openuncensored-direction-adapters). |
 | [Server command reference](https://iamwavecut.github.io/ninfer-all/docs/server-options.html) | Set startup limits, storage, sampling and network options. |
 | [Server logs](https://iamwavecut.github.io/ninfer-all/docs/request-logs.html) | Interpret startup memory, request timing and errors. |
 | [Server context cache](https://iamwavecut.github.io/ninfer-all/docs/context-cache.html) | Select a cache tier and control prefix reuse. |
@@ -97,6 +97,9 @@ allocated, and media requests and token-count requests fail with HTTP 400 `visio
 `--vision` when the server must accept image or video input. Speculative residency is likewise
 frozen by `--spec mtp|dflash|dflash2` and `--draft-tokens`; omitting `--spec` loads no speculative backend,
 except for the artifacts that draft by default ([`--spec`](https://iamwavecut.github.io/ninfer-all/docs/server-options.html#server-options); `--spec none` turns that off).
+[Muse Glimmer](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#drafting) with its drafter uses 7 DFlash2 drafts at
+`--max-concurrency 1` on a single Volta or newer GPU and 4 on other setups at concurrency 1 or 2; with
+GGUF blocks one request takes 1 to 15 drafts, adapting, on Ampere and newer, and 3 on an older GPU.
 A selected backend also loads the artifact's optimized proposal head when it stores one
 (`--full-draft-head` keeps the full output head instead). DFlash on 35B-A3B and DFlash2 on
 Qwen3.8-27B can be combined with `--vision`; each accelerates generated-text decode after multimodal prefill, while Vision encode
@@ -199,3 +202,21 @@ their own headers (a WebUI's `x-conversation-id`) pass the preflight.
 After the listening line, startup prints the URLs to open: the API base (`/v1`) and the WebUI when
 one is served. A wildcard bind address (`0.0.0.0`, `::`) is announced through loopback, since a
 browser does not accept it as a destination.
+
+## Active LoRA adapters
+
+When the selected model has [LoRA adapters](https://iamwavecut.github.io/ninfer-all/docs/adapters.html)
+loaded, the server sends `X-NInfer-LoRA` on generation responses for Chat Completions,
+Responses, Anthropic Messages, text completions and llama.cpp completion.
+Read the HTTP header once, including for a stream. The JSON array lists the adapters
+with nonzero scales in load order.
+
+```http
+X-NInfer-LoRA: [{"id":0,"name":"Muse-Glimmer-1.5-30B-OpenUncensored.gguf","scale":1.0,"source":"default"}]
+```
+
+Each entry gives the adapter ID, filename without directories, effective scale and source.
+`default` means the request inherited the server settings. `request` means the request supplied
+its own list. If an ID occurs more than once, its last scale wins. The header value is `[]`
+when all loaded adapters are off, including after `"lora": []`. The server omits the header
+when the model has no external LoRA adapters. An embedded ablation has no adapter ID.

@@ -59,9 +59,11 @@ struct SpeculativeOptions {
     // with a core of their own) verifies through the first draft whose drafter probability is at or
     // below it. Zero keeps the full window. Unset keeps it with --spec, and is kAutomaticDraftMinP
     // when the Engine chooses Flash-Next MTP (automatic; kAutomaticLongDraftMinP for
-    // Qwen4-35B-A3B and the Gemma 4 26B-A4B), kAutomaticDFlash2MinP when it chooses DFlash2 and
-    // kAutomaticDSparkMinP when it chooses Inkling 2's DSpark.
+    // Qwen4-35B-A3B and the Gemma 4 26B-A4B), kAutomaticDFlash2MinP when it chooses Flash-Next's
+    // DFlash2 and kAutomaticDSparkMinP when it chooses Inkling 2's DSpark.
     std::optional<float> draft_min_p;
+    // Muse DFlash2 can apply a floor to the product of successive edge confidences.
+    std::optional<float> draft_min_joint_p;
     // DeepSeek-V4.1 DSpark: verify a round's drafts up to the first its confidence head scores below
     // this, in [0,1]; 0 keeps every draft. Unset keeps the drafter's default floor (0.5).
     std::optional<float> draft_confidence;
@@ -89,12 +91,21 @@ struct SpeculativeOptions {
     // (up to 63 when explicitly requested, for sustained copies from the prompt).
     // Otherwise kAutomaticLookupDraftTokens on this family, Gemma 4 and Flint,
     // kNarrowLookupDraftTokens on Inkling 2, DeepSeek-V4.1 and Hy4-Flash.
+    // Muse Glimmer uses 7 by default. At 16..127 (up to 63 with sealed KV),
+    // a lookup may extend a full
+    // DFlash2 proposal up to this limit when its suffix matches the context.
     // Qwen3.5-core models use ngram_draft_tokens to copy past the drafter's window.
     std::uint32_t lookup_draft_tokens = 0;
     // MTP only; Adaptive verifies 1..draft_tokens drafts per round (Qwen3.8-Flash-Next: a lone
     // request's round; a round of several drafts up to kAutomaticDraftTokens). Inkling 2's DSpark
     // drafter adapts a lone request's round the same way.
     MtpDraftPolicy mtp_policy = MtpDraftPolicy::Fixed;
+    // A single Muse DFlash2 request may opt out of timed plain-step and mask-cost probes.
+    bool draft_probes = true;
+    // Keep the one-row NVFP4 projection arithmetic for Muse DFlash2 target verification.
+    bool draft_gemv_order = false;
+    // Muse DFlash2, one slot: propose 1..31 tree nodes when context lookup supplies no copy.
+    std::uint32_t draft_tree = 0;
     // Optional target-verified copy proposals with MTP, DFlash or DFlash2, C1 only.
     // Zero disables the proposer; enabled draft width is 1..63 and minimum match 4..64.
     std::uint32_t ngram_draft_tokens = 0;
@@ -129,18 +140,46 @@ struct SpeculativeOptions {
     // kAutomaticDSparkTokens a round adapting (Adaptive) and ending at the first draft at or below
     // kAutomaticDSparkMinP; Mistral 5 Nano at max_concurrency 1 with device experts with its MTP
     // block, kAutomaticNanoDraftTokens a round and kAutomaticLookupNgram lookup unless set.
-    // Others run without drafts. options() report the
-    // backend.
+    // With host or disk experts it drafts by context lookup alone (no MTP bank), with the sequence
+    // core's live miss-cost gate; a Qwen3.5-core artifact at max_concurrency 1
+    // on one Volta or newer device, the dense model with its DFlash2 drafter where the
+    // artifact keeps the official vocabulary (kAutomaticDenseDFlash2Tokens a round on Ampere and
+    // newer, kAutomaticVoltaDenseDFlash2Tokens on Volta except for a GGUF's blocks; not on
+    // Turing),
+    // else with its MTP block (kAutomaticDraftTokens a round), with copy proposals of
+    // kDefaultNgramDraftTokens tokens beside them; DeepSeek-V4.1 at max_concurrency 1 on Volta and
+    // newer with its DSpark drafter, with device experts or with host experts that the CPU shares
+    // (dma_share below 1) through the first draft below kAutomaticDSparkHostConfidence
+    // (draft_confidence), unless lookup_ngram is set; Muse Glimmer with its DFlash2 drafter at
+    // max_concurrency 1 or 2. One request on a single Volta or newer GPU uses up to
+    // kAutomaticMuseDFlash2Tokens drafts, one over a GGUF's text blocks on Ampere and newer an
+    // adaptive width of up to kAutomaticGgufAdaptiveDFlash2Tokens and on an older card
+    // kAutomaticGgufDFlash2Tokens, other cases up to kAutomaticDFlash2Tokens. At
+    // max_concurrency 1 a lookup of kAutomaticLookupNgram tokens runs beside the drafter
+    // unless lookup_ngram is set, or alone without the drafter. Others run without drafts.
+    // options() report the backend.
     bool automatic = false;
     static constexpr std::uint32_t kAutomaticDraftTokens       = 3;
     static constexpr std::uint32_t kAutomaticLongDraftTokens   = 6;
     static constexpr std::uint32_t kAutomaticNanoDraftTokens   = 2;
     static constexpr float kAutomaticDraftMinP                 = 0.5F;
     static constexpr float kAutomaticLongDraftMinP             = 0.9F;
-    static constexpr std::uint32_t kAutomaticDFlash2Tokens     = 4;
+    static constexpr float kAutomaticNanoDraftMinP             = 0.5F;
+    static constexpr float kAutomaticNanoTuringDraftMinP       = 0.8F;
+    static constexpr std::size_t kAutomaticNanoDiskDraftMemory = std::size_t{30} << 30;
+    static constexpr std::uint32_t kAutomaticNanoHostDraftConcurrency = 2;
+    static constexpr std::uint32_t kAutomaticDFlash2Tokens            = 4;
+    static constexpr std::uint32_t kAutomaticMuseDFlash2Tokens        = 7;
+    static constexpr std::uint32_t kAutomaticGgufDFlash2Tokens        = 3;
+    static constexpr std::uint32_t kAutomaticGgufAdaptiveDFlash2Tokens = 15;
+    static constexpr std::uint32_t kAutomaticDenseDFlash2Tokens       = 5;
+    static constexpr std::uint32_t kAutomaticVoltaDenseDFlash2Tokens  = 7;
+    // The copy proposals' width beside a Qwen3.5-core drafter (ngram_draft_tokens).
+    static constexpr std::uint32_t kDefaultNgramDraftTokens = 15;
     static constexpr float kAutomaticDFlash2MinP               = 0.7F;
     static constexpr std::uint32_t kAutomaticDSparkTokens      = 3;
     static constexpr float kAutomaticDSparkMinP                = 0.5F;
+    static constexpr float kAutomaticDSparkHostConfidence      = 0.7F;
     static constexpr std::uint32_t kAutomaticLookupDraftTokens = 7;
     static constexpr std::uint32_t kNarrowLookupDraftTokens    = 3;
     static constexpr std::uint32_t kAutomaticLookupNgram       = 8;
@@ -418,13 +457,17 @@ struct GraftSource {
     std::filesystem::path path;
 };
 
-// A LoRA adapter in llama.cpp's GGUF form (convert_lora_to_gguf.py, `adapter.type` lora). NInfer
-// runs the adapters that remove one residual direction r: rank one at every site, the same
-// B = -r everywhere and A = r^T W, on the token embedding and on the outputs of the layers that
-// write the residual (attn_output, ssm_out, ffn_down), as abliteration tools write them. Each
-// site's output o becomes o - s * alpha * r (r^T o), which is what llama.cpp computes for such an
-// adapter. A request selects its scale s (PromptOptions::lora); `scale` is the default for
-// requests that name none. Qwen3.5-core models only.
+// A GGUF adapter that removes residual directions. The ninfer.direction format stores a basis
+// and per-column strengths for Nano, Qwen4-35B-A3B, Inkling 2 Mini and DeepSeek-V4.1-Flash 1214.
+// The llama.cpp LoRA format on Qwen3.5-core uses one direction r, rank
+// one at every site, the same B = -r everywhere and A = r^T W, on the token embedding and on the
+// outputs of the layers that write the residual (attn_output, ssm_out, ffn_down), as abliteration
+// tools write them; each site's output o becomes o - s * alpha * r (r^T o), which is what
+// llama.cpp computes for such an adapter. On Mistral 5: up to four orthogonal rows of B a site,
+// which may differ by site, on each decoder layer's attn_output, ffn_down and ffn_down_shexp
+// (models/mistral5/lora.h). Muse Glimmer takes one direction per attn_output or ffn_down.
+// A request selects its scale s (PromptOptions::lora). `scale` is the
+// default for requests that name none.
 struct LoraAdapterSource {
     std::filesystem::path path;
     float scale = 1.0F;
@@ -546,10 +589,18 @@ struct HybridExpertOptions {
     // Host experts: at most this many bytes pinned in host memory; the rest are read from the
     // artifact's files. The routing profile (`routing_profile`, or the family's own) chooses the
     // pinned ones, else the artifact's order. Unset (default): as many as fit the host's available
-    // memory and, on Windows and WSL2, what the GPU's shared memory segment can still lock (about
-    // half of Windows' memory) less 4 GiB. A value replaces that segment estimate; the available
-    // memory and the first part the host refuses still end the block.
+    // memory. On Windows and WSL2 every physical GPU of the group maps them and the mappings share
+    // the tightest shared budget: divide what is left of it by the number of GPUs and keep 4 GiB
+    // and the host tiers of a given size (host_cache_budget_bytes, kv_host_tier) free. A value
+    // overrides this estimate. Available RAM and the first registration refusal still limit the
+    // block.
     std::optional<std::uint64_t> host_bytes;
+    // Host experts the pinned block does not hold: at most this many bytes of them, the next in
+    // the same order, are read at startup into ordinary host memory, locked where the host allows,
+    // where the CPU computes them in place and copies to the GPU start; the rest are read from the
+    // artifact's files. Unset (default): as many as the host's available memory past the pinned
+    // block less 4 GiB holds. 0: none.
+    std::optional<std::uint64_t> locked_bytes;
 };
 
 // The n-gram table of Qwen3.8-Flash-Next's per-layer embedding or DeepSeek-V4.1-Flash's Engram: the
@@ -682,7 +733,12 @@ struct EngineOptions {
     // Mistral 5 Nano: the cross-tokenizer Engram graft sidecar (--engram-graft PATH).
     // Empty: off, and nothing of the graft is constructed, allocated or called.
     std::string engram_graft;
-    // Inkling 2 full-attention KV pool. Zero retains the per-sequence layout.
+    // MiB of one device pool that holds every sequence's context-sized KV (the full-attention or
+    // compressed rows) of the families with a core of their own: a request is granted the pages
+    // of its prompt, output and drafts at admission and waits in the queue while they are not
+    // free, and idle sequences give theirs back, their prefix to the context store first. Zero
+    // keeps each sequence's own caches. Qwen3.5-family models size their paged KV with
+    // kv_capacity.
     std::uint32_t kv_page_budget_mib = 0;
     // Qwen3.8-Flash-Next only: the indexer's pooled keys' format. BF16 halves their device memory,
     // INT8 and E4M3 take about a quarter (704 MiB at 524,288 positions for A3B become 352, 182 or
@@ -713,6 +769,10 @@ struct EngineOptions {
     // Reserves the grammar mask planes that JSON and JSON Schema constrained requests sample
     // through. Off, those requests are refused and a DFlash round carries no grammar stage.
     bool structured_output = false;
+    // Reserves the buffers that score a prompt teacher-forced (ExecutionOptions::prompt_logprobs):
+    // a step of up to 256 prompt tokens whose logits each give a record, on every model family.
+    // Off, such requests are refused and nothing is allocated for them.
+    bool prompt_logprobs = false;
     // Every sampled request draws its tokens by Gumbel-max over keyed noise
     // (ResolvedSamplingParameters::gumbel) instead of by inverse CDF, and its chained drafts (an
     // MTP block, Gemma 4's assistant, the DSpark drafters of Inkling 2 and DeepSeek-V4.1) become
@@ -748,7 +808,7 @@ struct EngineOptions {
     // Prompt tokens per prefill chunk; 0 is automatic: 1024, or 4096 for a native Qwen3.5-family MoE
     // whose routed experts live in host memory or files (each chunk carries the whole expert bank
     // across the bus once). Gemma 4 and Flint choose their own chunk; Mistral 5 Nano takes 8192
-    // with its experts on the GPU and 2048 with host or disk experts; DeepSeek-V4.1-Flash takes
+    // wherever its experts are; DeepSeek-V4.1-Flash takes
     // 2048 by default and at most 4096, and the widest of 2048, 1024 and 512 below that where the
     // device lacks room for its workspace.
     std::uint32_t prefill_chunk        = 0;
@@ -857,9 +917,10 @@ struct EngineOptions {
     // weight-sized, so it wants a large prefill_chunk to amortise; the two belong together.
     bool prefill_cublas                    = false;
     // Lossy prompt routes a family offers past its defaults, off by default (--fast-prefill).
-    // Mistral 5: a prompt's dense products of its text layers (not the router's) run on the MMQ
-    // integer kernels, the weights rounded to Q8_0 and the inputs to Q8_1, on every card but
-    // Volta; decode is unchanged.
+    // Qwen3.5 core: prefill_cublas. Mistral 5: a prompt's dense products of its text layers (not
+    // the router's) run on the MMQ integer kernels, the weights rounded to Q8_0 and the inputs to
+    // Q8_1, on every card but Volta. Decode and the other families are unchanged.
+    // docs/maintainer/quality-trade-experiments.md has the costs.
     bool fast_prefill                      = false;
     // Extends prefill_cublas to the attention and GDN input projections, which hold about a fifth
     // of the linear parameters. Worth +13% prefill for +0.071% perplexity on top of what the route

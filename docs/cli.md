@@ -3,6 +3,7 @@
 Run `ninfer` for one request against a v3 or v4 `.ninfer` file. Use [the server](https://iamwavecut.github.io/ninfer-all/docs/serving.html) for repeated requests.
 [Install the program](https://iamwavecut.github.io/ninfer-all/docs/) and [download the weights](https://iamwavecut.github.io/ninfer-all/docs/models.html#upstream-weights) first.
 For [Mistral 5 Nano](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html), use the MXFP4 v4 file on one GPU with optional host or disk experts.
+For [OpenUncensored direction adapters](https://iamwavecut.github.io/ninfer-all/docs/adapters.html#openuncensored-direction-adapters), [Muse Glimmer LoRA](https://iamwavecut.github.io/ninfer-all/docs/adapters.html#lora-adapters-on-muse-glimmer) or [Mistral 5 LoRA](https://iamwavecut.github.io/ninfer-all/docs/adapters.html#lora-adapters-on-mistral-5), add `--lora adapter.gguf` or `--lora-scaled adapter.gguf:0.5`.
 The commands use a local build and Qwen3.8-27B `groupwise-int` with INT8 KV storage.
 
 | Reference | Use this page to |
@@ -78,7 +79,9 @@ keeps its own step and one of them moves (a loop that counts, `'time1','time2',.
 beside values that change otherwise is an enumeration and does not fire). `conclude` stops
 instead when the output left cannot hold the control span and one more token (Inkling 2 closes its
 thinking block with the guidance and `<|end_message|>`, Flint its `<think>` block with the guidance
-and `</think>`, Gemma 4 its thought channel with the guidance and `<channel|>`). The run summary
+and `</think>`, Gemma 4 its thought channel with the guidance and `<channel|>`, Mistral 5 Nano its `[THINK]` block
+with the guidance and `[/THINK]`, Muse Glimmer its `self` message with the guidance, `<|eom|>`
+and `<|start|>assistant`). The run summary
 prints `reasoning loop`
 when the guard fires. The option cannot be combined with `--no-thinking`. The check and its
 limits are described in [serving](https://iamwavecut.github.io/ninfer-all/docs/chat-completions.html#openai-chat-completions), under `--reasoning-loop`.
@@ -118,12 +121,17 @@ GPU residency is frozen when the Engine starts
 
 - no `--spec` omits MTP/DFlash/DFlash2 weights and state and the optimized proposal head, except
   where the Engine chooses a drafter (Qwen3.8-Flash-Next and Gemma 4 with host experts,
-  Qwen4-35B-A3B also with device experts, Mistral 5 Nano with device experts; see `--spec` below);
+  Qwen4-35B-A3B also with device experts, Mistral 5 Nano with device experts, with host experts
+  from Volta on and with disk experts on such cards of at least 30 GiB, Qwen3.8-27B,
+  Qwen3.6-35B-A3B and DeepSeek-V4.1 serving one request on one Volta or newer card, [Muse Glimmer](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#drafting)
+  serving up to two requests with 7 drafts on one Volta or newer GPU at concurrency 1,
+  4 otherwise). See `--spec` below.
 - `--spec mtp`, `--spec dflash` (35B-A3B), and `--spec dflash2` (Qwen3.8-27B, Qwen3.6-35B-A3B,
-  Qwen3.8-Flash-Next, Qwen4-35B-A3B) load only the selected speculative backend;
+  Qwen3.8-Flash-Next, Qwen4-35B-A3B, Muse Glimmer) load only the selected speculative backend;
 - `--spec dspine --draft-model PATH` loads that drafter artifact on the device of the model's head
   and derives its head-write table from the head;
-- a speculative backend loads the artifact's optimized proposal head when it stores one, unless
+- a speculative backend loads the artifact's optimized proposal head when it stores one, or reads
+  its rows from the output head where they are that head's own GGUF rows, unless
   `--full-draft-head` keeps the drafts on the full output head and omits it;
 - Vision is disabled by default, omitting its weights and Vision-specific unified-workspace extent;
 - `--vision` loads the weights, expands the one Program workspace for Vision encode/handoff, and

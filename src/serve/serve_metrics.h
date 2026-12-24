@@ -23,6 +23,7 @@ public:
     // Accumulates one completed request. Called from the request-done funnel, so every protocol
     // and both streaming modes count exactly once.
     void record_done(const GenerationOutcome& outcome);
+    [[nodiscard]] LoadSample::DraftTotals draft_totals() const;
     // Counts one accepted request that ended in an error instead of an outcome.
     void record_failure();
     // Counts one request refused before it reached the Engine (one per request_rejected event):
@@ -42,6 +43,7 @@ private:
     std::uint64_t prefix_cache_hit_tokens_total_ = 0;
     std::uint64_t draft_tokens_total_            = 0;
     std::uint64_t draft_accepted_tokens_total_   = 0;
+    std::uint64_t draft_rounds_total_            = 0;
     std::uint64_t bad_words_rewinds_total_        = 0;
     std::uint64_t bad_words_dropped_tokens_total_ = 0;
     double bad_words_rewind_seconds_total_        = 0.0;

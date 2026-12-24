@@ -13,6 +13,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -70,6 +71,7 @@ struct FrontendOptions {
 
 struct FrontendResources;
 struct PreparedPromptData;
+struct PreparedMediaPayload;
 class Frontend;
 class FrontendTestAccess;
 class PreparedPromptAccess;
@@ -102,6 +104,10 @@ public:
     [[nodiscard]] explicit operator bool() const noexcept;
     [[nodiscard]] std::unique_ptr<NgramArchive::Request> bind_ngram(NgramArchive& archive,
                                                                     const NgramSessionHints& hints);
+    // Keeps the reply's tokens for the prompts that repeat it (ContextCacheHints::
+    // keep_sampled_tokens). Empty when the prompt keeps none; the prompt gives it up.
+    using ReplyKeeper = std::function<void(std::span<const TokenId>)>;
+    [[nodiscard]] ReplyKeeper take_reply_keeper() noexcept;
 
 private:
     explicit PreparedPrompt(std::unique_ptr<PreparedPromptData> data) noexcept;
@@ -151,9 +157,13 @@ public:
     // and its typed readout.
     [[nodiscard]] TokenLogprob token_logprob(const runtime::RawTokenLogprob& raw) const;
     [[nodiscard]] MediaCacheSummary media_cache_summary() const;
-    void clear_media_cache() const noexcept;
+    // Forgets the prepared media and the tokens of earlier replies.
+    void clear_caches() const noexcept;
     // Borrowed from the model frontend; the executor does not own it.
     [[nodiscard]] runtime::VisionEmbeddingCache* vision_embedding_cache() const noexcept;
+    // Request-owned temporary BF16 output; no eviction or blocking on the media budget.
+    [[nodiscard]] std::shared_ptr<PreparedMediaPayload>
+    try_allocate_vision_output(std::size_t elements) const;
     [[nodiscard]] OutputSession
     make_output_session(const PreparedPrompt& prompt, const StopPolicy& caller_stop,
                         const OutputOptions& output               = {},
@@ -180,5 +190,14 @@ private:
 };
 
 [[nodiscard]] Frontend make_frontend(const FrontendResources& resources, FrontendOptions options);
+
+// Muse Glimmer 1.5's media bounds from its processor_config.json, within a bound of prompt
+// positions an item takes (0: none): the cells of the largest image and of a video's largest pair
+// of frames, as the frontend prepares them.
+struct MuseMediaCells {
+    std::uint32_t image = 0, frame = 0;
+};
+[[nodiscard]] MuseMediaCells muse_media_cells(const FrontendResources& resources,
+                                              std::uint32_t bound);
 
 } // namespace ninfer::models::qwen3_5

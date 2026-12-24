@@ -211,9 +211,67 @@ ExpertTier::Victim ExpertTier::admission_victim(std::size_t layer, std::int32_t 
         if (victim.state != State::Held) { continue; }
         ++held;
         if (l == layer && std::size_t(e) < busy.size() && busy[std::size_t(e)] != 0) { continue; }
-        if (candidate >= key(i) + (options_.gain_ratio - 1) * std::max(0.F, key(i) - inflation_[pool]) + options_.min_gain) { return {l, e}; }
+        // Preserve AW's operation order in the plain tier; the cost-aware 3090 path keeps its
+        // aged/keyed comparison. Besides being clearer, this avoids a last-bit gain change that
+        // the whole-sort regression compares exactly.
+        const bool admits = options_.cost_aware
+                                ? candidate >= key(i) + (options_.gain_ratio - 1) *
+                                                               std::max(0.F, key(i) - inflation_[pool]) +
+                                                           options_.min_gain
+                                : candidate >= options_.gain_ratio * victim.count + options_.min_gain;
+        if (admits) { return {l, e, victim.count, false, true}; }
     }
     return {};
+}
+
+ExpertTier::Victim ExpertTier::background_victim(std::size_t layer, std::int32_t expert,
+                                                 std::size_t busy_layer,
+                                                 std::span<const unsigned char> busy) {
+    const Entry& cand = entries_[index(layer, expert)];
+    if (cand.state != State::Out) { return {}; }
+    const float candidate    = cand.count; // routes already observed: never double-count pairs
+    const std::uint32_t pool = pools_[layer];
+    if (cold_[pool].empty()) { refresh_cold(); }
+    const auto& list   = cold_[pool];
+    std::size_t& first = cold_next_[pool];
+    while (first < list.size()) {
+        order_cold(pool, first);
+        if (entries_[list[first].second].state == State::Held) { break; }
+        ++first;
+    }
+    Victim best;
+    std::size_t held = 0;
+    for (std::size_t at = first; at < list.size() && held < kScan; ++at) {
+        order_cold(pool, at);
+        const std::size_t i   = list[at].second;
+        const Entry& victim   = entries_[i];
+        const std::uint32_t l = layer_of_[i];
+        const auto e          = std::int32_t(i - offset_[l]);
+        if (victim.state != State::Held) { continue; }
+        ++held;
+        if (l == busy_layer && std::size_t(e) < busy.size() && busy[std::size_t(e)] != 0) {
+            if (!best.saw_busy || victim.count < best.busy_count) {
+                best.busy_count = victim.count;
+            }
+            best.saw_busy = true;
+            continue;
+        }
+        if (!best.has_non_busy || victim.count < best.count) {
+            best.has_non_busy = true;
+            best.layer        = l;
+            best.expert       = e;
+            best.count        = victim.count;
+        }
+    }
+    if (!best.has_non_busy) {
+        best.expert = -1;
+        return best;
+    }
+    if (candidate < options_.min_count ||
+        candidate < options_.gain_ratio * best.count + options_.min_gain) {
+        best.expert = -1;
+    }
+    return best;
 }
 
 std::vector<ExpertTier::Swap> ExpertTier::round_swaps(std::size_t cap) const {
@@ -250,8 +308,12 @@ std::vector<ExpertTier::Swap> ExpertTier::round_swaps(std::size_t cap) const {
             }
             if (next == std::min(out.size(), cap)) { break; }
             const float cold = out[next].first;
-            const float gain = -in[c].first - cold -
-                               (options_.gain_ratio - 1) * std::max(0.F, cold - inflation_[pool]);
+            const float gain = options_.cost_aware
+                                   ? -in[c].first - cold -
+                                         (options_.gain_ratio - 1) *
+                                             std::max(0.F, cold - inflation_[pool])
+                                   : entries_[in[c].second].count -
+                                         options_.gain_ratio * entries_[out[next].second].count;
             if (gain < options_.min_gain) { break; }
             const auto [victim_layer, victim] = split(out[next++].second);
             swaps.push_back({layer, expert, victim_layer, victim, gain});

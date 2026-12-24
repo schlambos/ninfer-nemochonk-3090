@@ -14,10 +14,14 @@
 #include "ops/linear/gguf/matrix_activation.cuh"
 #include "ops/linear/gguf/q8_1_value.cuh"
 
+#include <cooperative_groups.h>
+
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 
 #include <algorithm>
+#include <cstdlib>
+#include <map>
 #include <cfloat>
 #include <climits>
 #include <cmath>
@@ -419,8 +423,10 @@ __device__ __forceinline__ float* split_mixed(const MixArgs& a, int q, int t) {
            (std::int64_t(q) * a.tokens + t) * a.hidden;
 }
 
-__global__ void __launch_bounds__(32) mix_split_terms_kernel(MixArgs a) {
-    ninfer::pdl::arch_enter_glue();
+// The split kernels' phases as device functions, so a fused cooperative kernel can run them with
+// a grid sync between the passes (one launch instead of two or three). The arithmetic, including
+// every warp reduction's order, is exactly the separate kernels'.
+__device__ __forceinline__ void mix_split_terms_body(const MixArgs& a) {
     const int w = int(blockIdx.x), t = int(blockIdx.y), i = 32 * w + int(threadIdx.x);
     const bool valid = i < (a.hidden >> 2);
     float4 s[kMaxStates], qv[kMaxQueries];
@@ -431,11 +437,7 @@ __global__ void __launch_bounds__(32) mix_split_terms_kernel(MixArgs a) {
     keep_warp_sums(split_terms(a, t, w), v);
 }
 
-// Block (w, t): the mixed quads of row t from its sums. The first pass (`normed` false) writes the
-// raw mixes and, for normed outputs, the mixed rows and the warps' sums of their squares; the
-// second the normed outputs.
-__global__ void __launch_bounds__(32) mix_split_rows_kernel(MixArgs a, bool normed) {
-    ninfer::pdl::arch_enter_glue();
+__device__ __forceinline__ void mix_split_rows_body(const MixArgs& a, bool normed) {
     const int w = int(blockIdx.x), t = int(blockIdx.y), i = 32 * w + int(threadIdx.x);
     const bool valid = i < (a.hidden >> 2);
     const int warps  = row_warps(a.hidden);
@@ -468,6 +470,33 @@ __global__ void __launch_bounds__(32) mix_split_rows_kernel(MixArgs a, bool norm
     keep_warp_sums(split_squares(a, t, w), squares);
 }
 
+__global__ void __launch_bounds__(32) mix_split_terms_kernel(MixArgs a) {
+    ninfer::pdl::arch_enter_glue();
+    mix_split_terms_body(a);
+}
+
+// Block (w, t): the mixed quads of row t from its sums. The first pass (`normed` false) writes the
+// raw mixes and, for normed outputs, the mixed rows and the warps' sums of their squares; the
+// second the normed outputs.
+__global__ void __launch_bounds__(32) mix_split_rows_kernel(MixArgs a, bool normed) {
+    ninfer::pdl::arch_enter_glue();
+    mix_split_rows_body(a, normed);
+}
+
+// A whole split mix in one cooperative launch: the warps' term sums, then the raw pass, then the
+// normed pass, with a grid-wide sync between them. Grid (row_warps, tokens).
+__global__ void __launch_bounds__(32) mix_split_fused_kernel(MixArgs a) {
+    ninfer::pdl::arch_enter_glue();
+    const auto grid = cooperative_groups::this_grid();
+    mix_split_terms_body(a);
+    grid.sync();
+    mix_split_rows_body(a, false);
+    if (mix_normed(a)) {
+        grid.sync();
+        mix_split_rows_body(a, true);
+    }
+}
+
 // ---- FP32 products ------------------------------------------------------------------------------
 
 constexpr int kGemvThreads = 256;
@@ -485,12 +514,13 @@ __device__ __forceinline__ void gemv_row(const float* __restrict__ w, const floa
     if (k % 4 == 0 && x_stride % 4 == 0) {
         const int quads = k / 4;
         const auto* w4  = reinterpret_cast<const float4*>(wr);
-        // The thread's quads i, i + 256, ... in order, the loads of up to kGemvAhead of them
+        constexpr int kAhead = N <= 2 ? kGemvAhead : (N <= 4 ? 2 : 1);
+        // The thread's quads i, i + 256, ... in order, the loads of up to kAhead of them
         // issued before their products.
-        for (int i = threadIdx.x; i < quads; i += kGemvAhead * kGemvThreads) {
-            float4 wv[kGemvAhead], xv[kGemvAhead][N];
+        for (int i = threadIdx.x; i < quads; i += kAhead * kGemvThreads) {
+            float4 wv[kAhead], xv[kAhead][N];
 #pragma unroll
-            for (int a = 0; a < kGemvAhead; ++a) {
+            for (int a = 0; a < kAhead; ++a) {
                 const int at = i + a * kGemvThreads;
                 if (at >= quads) { continue; }
                 wv[a] = w4[at];
@@ -500,7 +530,7 @@ __device__ __forceinline__ void gemv_row(const float* __restrict__ w, const floa
                 }
             }
 #pragma unroll
-            for (int a = 0; a < kGemvAhead; ++a) {
+            for (int a = 0; a < kAhead; ++a) {
                 if (i + a * kGemvThreads >= quads) { continue; }
 #pragma unroll
                 for (int t = 0; t < N; ++t) { dot[t] += dot4(wv[a], xv[a][t]); }
@@ -580,6 +610,44 @@ __global__ void __launch_bounds__(kGemvThreads)
     if (lane == 0) {
 #pragma unroll
         for (int t = 0; t < N; ++t) { b.out[e][std::int64_t(t) * out_stride + row] = 0.0f + dot[t]; }
+    }
+}
+
+constexpr int kShort64Rows = kGemvThreads / 16; // 16 rows/block (2 rows/warp) for k <= 64
+
+template <int N>
+__global__ void __launch_bounds__(kGemvThreads)
+    gemv_short64_kernel(GemvBatch b, int m, int k, std::int64_t x_stride, std::int64_t out_stride) {
+    ninfer::pdl::arch_enter();
+    const int e      = int(blockIdx.y);
+    const int sub    = int(threadIdx.x & 15);
+    const int row    = int(blockIdx.x) * kShort64Rows + int(threadIdx.x >> 4);
+    const int rquads = k >> 2;
+    __shared__ float4 sx[N][16];
+    const float* x = b.x[e];
+    for (int idx = int(threadIdx.x); idx < N * rquads; idx += kGemvThreads) {
+        const int t = idx / rquads, q = idx % rquads;
+        sx[t][q] = reinterpret_cast<const float4*>(x + std::int64_t(t) * x_stride)[q];
+    }
+    __syncthreads();
+    if (row >= m) { return; }
+    float dot[N] = {};
+    if (sub < rquads) {
+        const float4 wv = reinterpret_cast<const float4*>(b.w[e] + std::int64_t(row) * k)[sub];
+#pragma unroll
+        for (int t = 0; t < N; ++t) { dot[t] += dot4(wv, sx[t][sub]); }
+    }
+    const unsigned mask16 = (threadIdx.x & 16) ? 0xFFFF0000u : 0x0000FFFFu;
+#pragma unroll
+    for (int t = 0; t < N; ++t) {
+        dot[t] = dot[t] + 0.0f; // match o=16 XOR with idle lanes 16..31 (+0.0f)
+#pragma unroll
+        for (int o = 8; o > 0; o >>= 1) { dot[t] += __shfl_xor_sync(mask16, dot[t], o); }
+    }
+    if (sub == 0) {
+        float* out = b.out[e];
+#pragma unroll
+        for (int t = 0; t < N; ++t) { out[std::int64_t(t) * out_stride + row] = 0.0f + dot[t]; }
     }
 }
 
@@ -971,7 +1039,8 @@ __device__ __forceinline__ bool split_keys(const AttentionArgs& a, int t0, int t
 // kFar: a prompt chunk whose far field far_attention_kernel computed (a.far): its rows start from
 // those states and read the keys after the far field. A separate instantiation keeps the other
 // calls' kernels free of that code.
-template <int kRows, bool kFar = false>
+// Wide: the planes of fp8, nvfp4, k8v4, rk4v4-e8 or rk2v4-e8 (kv_codec.cuh's plane_word).
+template <int kRows, bool kFar = false, bool Wide = false>
 __global__ void __launch_bounds__(kRows == 1 ? 128 * kMaxRowGroup : 256)
     attention_kernel(AttentionArgs a) {
     ninfer::pdl::arch_enter();
@@ -1087,7 +1156,8 @@ __global__ void __launch_bounds__(kRows == 1 ? 128 * kMaxRowGroup : 256)
                     const std::int64_t scales_row =
                         kv_plane_offset(plane, sequence, kv_head, slot, plane.scale_seq,
                                         plane.scale_head, plane.scale_row, plane.scale_page);
-                    word = chunk_word(plane, plane.codes + codes_row, plane.scales + scales_row, c);
+                    word = plane_word<Wide>(plane, plane.codes + codes_row,
+                                            plane.scales + scales_row, c);
                 } else {
                     const __half* cache = matrix == 0 ? a.k_cache : a.v_cache;
                     word = *reinterpret_cast<const uint4*>(cache + base + std::int64_t(slot) * kD + c * 8);
@@ -1285,7 +1355,7 @@ __device__ __forceinline__ unsigned half2_bits(float x, float y) {
 // Two groups: one block a multiprocessor, three warps to each scheduler; its 34 KiB of shared
 // memory fits Turing's 64 KiB too. One group (Volta's small calls, far_attention): two blocks a
 // multiprocessor.
-template <int Group, int Groups>
+template <int Group, int Groups, bool Wide = false>
 __global__ void __launch_bounds__(64 * Group * Groups, 2 / Groups)
     far_attention_kernel(AttentionArgs a) {
     static_assert(Groups == 1 || Groups == 2);
@@ -1332,7 +1402,7 @@ __global__ void __launch_bounds__(64 * Group * Groups, 2 / Groups)
                 const std::int64_t scales_row =
                     kv_plane_offset(plane, sequence, kv_head, slot, plane.scale_seq,
                                     plane.scale_head, plane.scale_row, plane.scale_page);
-                words[i] = chunk_bits(plane, plane.codes + codes_row, plane.scales + scales_row, c);
+                words[i] = plane_bits<Wide>(plane, plane.codes + codes_row, plane.scales + scales_row, c);
             } else {
                 const __half* cache = matrix == 0 ? a.k_cache : a.v_cache;
                 words[i] = *reinterpret_cast<const uint4*>(cache + base +
@@ -1351,7 +1421,7 @@ __global__ void __launch_bounds__(64 * Group * Groups, 2 / Groups)
             const KvPlaneView& plane = matrix == 0 ? a.k_plane : a.v_plane;
             __half* to = matrix == 0 ? &k_s[buffer][r][c * 8] : &v_s[buffer][r][c * 8];
             *reinterpret_cast<uint4*>(to) =
-                plane.coding != KvCoding::F16 ? chunk_decode(plane, words[i]) : words[i];
+                plane.coding != KvCoding::F16 ? plane_decode<Wide>(plane, words[i]) : words[i];
         }
     };
 
@@ -1543,7 +1613,7 @@ __device__ __forceinline__ void near_range(const AttentionArgs& a, int g, int fr
     consecutive = __all_sync(0xFFFFFFFFu, p == p0 + lane);
 }
 
-template <int Group, bool kFar>
+template <int Group, bool kFar, bool Wide = false>
 __global__ void __launch_bounds__(64 * Group) near_attention_kernel(AttentionArgs a) {
     ninfer::pdl::arch_enter();
     if constexpr (kVoltaImage) { return; } // Volta runs attention_kernel<8>
@@ -1591,7 +1661,7 @@ __global__ void __launch_bounds__(64 * Group) near_attention_kernel(AttentionArg
                 const std::int64_t scales_row =
                     kv_plane_offset(plane, sequence, kv_head, slot, plane.scale_seq,
                                     plane.scale_head, plane.scale_row, plane.scale_page);
-                words[i] = chunk_bits(plane, plane.codes + codes_row, plane.scales + scales_row, c);
+                words[i] = plane_bits<Wide>(plane, plane.codes + codes_row, plane.scales + scales_row, c);
             } else {
                 const __half* cache = matrix == 0 ? a.k_cache : a.v_cache;
                 words[i] = *reinterpret_cast<const uint4*>(cache + base +
@@ -1612,7 +1682,7 @@ __global__ void __launch_bounds__(64 * Group) near_attention_kernel(AttentionArg
             const KvPlaneView& plane = matrix == 0 ? a.k_plane : a.v_plane;
             __half* to = matrix == 0 ? &sm.k[r][c * 8] : &sm.v[r][c * 8];
             *reinterpret_cast<uint4*>(to) =
-                plane.coding != KvCoding::F16 ? chunk_decode(plane, words[i]) : words[i];
+                plane.coding != KvCoding::F16 ? plane_decode<Wide>(plane, words[i]) : words[i];
         }
         const Rows& rows = a.rows;
         const int l0 = k0 >= rows.first ? rows.positions[k0 - rows.first] : k0;
@@ -2059,8 +2129,11 @@ __global__ void __launch_bounds__(32 * kOctetWarps * (kRows == 1 ? 1 : kMaxRowGr
     if constexpr (kVoltaImage) { return; } // Volta runs attention_kernel<1>
     using KR = RowChunk<KC>;
     using VR = RowChunk<VC>;
-    // A lane's K chunks 4t..4t+3 share a scale, and so do its V chunks 2g, 2g + 1.
-    static_assert(KR::kPerGroup % 4 == 0 && VR::kPerGroup % 2 == 0, "scale groups of the chunks");
+    // A lane's K chunks 4t..4t+3 share a scale, or (NVFP4 keys) each pair of them does; its V
+    // chunks 2g, 2g + 1 share one.
+    constexpr int kKeyGroup  = KR::kPerGroup < 4 ? KR::kPerGroup : 4; // K chunks a scale
+    constexpr int kKeyScales = 4 / kKeyGroup;
+    static_assert(4 % kKeyGroup == 0 && VR::kPerGroup % 2 == 0, "scale groups of the chunks");
     extern __shared__ float fold[]; // [octet][warp 1..3][row][head][kD + 2]: O, then m and l
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int gid = lane >> 2, tid4 = lane & 3;
@@ -2140,7 +2213,7 @@ __global__ void __launch_bounds__(32 * kOctetWarps * (kRows == 1 ? 1 : kMaxRowGr
     // stay unread and count as zeros.
     struct Codes {
         typename KR::Raw k[2][4];
-        typename KR::Scale ks[2];
+        typename KR::Scale ks[2][kKeyScales];
         typename VR::Raw v[4][2];
         typename VR::Scale vs[4];
     };
@@ -2160,7 +2233,10 @@ __global__ void __launch_bounds__(32 * kOctetWarps * (kRows == 1 ? 1 : kMaxRowGr
                                             a.k_plane.scale_page),
                             a.ring != 0 ? p % a.ring : p, codes, scales);
                 KR::load(codes, 4 * tid4, c.k[i]);
-                c.ks[i] = KR::scale(scales, 4 * tid4);
+#pragma unroll
+                for (int j = 0; j < kKeyScales; ++j) {
+                    c.ks[i][j] = KR::scale(scales, 4 * tid4 + j * kKeyGroup);
+                }
             }
         }
 #pragma unroll
@@ -2205,8 +2281,8 @@ __global__ void __launch_bounds__(32 * kOctetWarps * (kRows == 1 ? 1 : kMaxRowGr
         for (int r = 0; r < kRows; ++r) { sc[r][0] = sc[r][1] = sc[r][2] = sc[r][3] = 0.0f; }
 #pragma unroll
         for (int c = 0; c < 4; ++c) {
-            const uint4 k0 = kok[0] ? KR::halves(kraw[0][c], kscale[0]) : zero;
-            const uint4 k1 = kok[1] ? KR::halves(kraw[1][c], kscale[1]) : zero;
+            const uint4 k0 = kok[0] ? KR::halves(kraw[0][c], kscale[0][c / kKeyGroup]) : zero;
+            const uint4 k1 = kok[1] ? KR::halves(kraw[1][c], kscale[1][c / kKeyGroup]) : zero;
 #pragma unroll
             for (int h = 0; h < 2; ++h) {
                 const int ks = 2 * c + h;
@@ -2488,8 +2564,7 @@ __global__ void __launch_bounds__(kRowBlock)
 
 // Block (w, t) of a split call: the update of warp w's quads of row t and their sums of its mix,
 // whose other states and queries load before the update.
-__global__ void __launch_bounds__(32) residual_split_kernel(ResidualArgs a) {
-    ninfer::pdl::arch_enter_glue();
+__device__ __forceinline__ void residual_split_body(const ResidualArgs& a) {
     const int w = int(blockIdx.x), t = int(blockIdx.y), i = 32 * w + int(threadIdx.x);
     const MixArgs& m = a.mix;
     const bool valid = i < (a.hidden >> 2);
@@ -2507,6 +2582,25 @@ __global__ void __launch_bounds__(32) residual_split_kernel(ResidualArgs a) {
     float v[kMixValues];
     mix_terms(s, qv, v);
     keep_warp_sums(split_terms(m, t, w), v);
+}
+
+__global__ void __launch_bounds__(32) residual_split_kernel(ResidualArgs a) {
+    ninfer::pdl::arch_enter_glue();
+    residual_split_body(a);
+}
+
+// The residual update and its depth mix in one cooperative launch. Grid (row_warps, tokens).
+__global__ void __launch_bounds__(32) residual_split_fused_kernel(ResidualArgs a) {
+    ninfer::pdl::arch_enter_glue();
+    const auto grid = cooperative_groups::this_grid();
+    residual_split_body(a);
+    if (a.mix.query_count == 0) { return; }
+    grid.sync();
+    mix_split_rows_body(a.mix, false);
+    if (mix_normed(a.mix)) {
+        grid.sync();
+        mix_split_rows_body(a.mix, true);
+    }
 }
 
 // Block per row: its raw inputs into its history slot.
@@ -2717,6 +2811,50 @@ __global__ void situ_q8_kernel(const float* __restrict__ gu, std::int64_t stride
     ops::gguf::quantize_q8_1_value(m, r, p, qs, ds, width);
 }
 
+__global__ void __launch_bounds__(128)
+    situ_q8_f4_kernel(const float* __restrict__ gu, std::int64_t stride, int width,
+                      const float* __restrict__ pair_scale, float gate_cap, float up_cap,
+                      std::int8_t* __restrict__ qs, half2* __restrict__ ds) {
+    ninfer::pdl::arch_enter_glue();
+    const int p  = int(blockIdx.x);
+    const int q  = int(blockIdx.y) * 128 + int(threadIdx.x);
+    const int r0 = 4 * q;
+    if (r0 >= width) { return; }
+    const float s    = pair_scale[p];
+    const float* row = gu + std::int64_t(p) * stride;
+    const float4 gv  = *reinterpret_cast<const float4*>(row + r0);
+    const float4 uv  = *reinterpret_cast<const float4*>(row + width + r0);
+    const auto one   = [&](float g, float u) {
+        return __bfloat162float(__float2bfloat16(
+            situ(ops::silu_detail::mul(g, s), ops::silu_detail::mul(u, s), gate_cap, up_cap)));
+    };
+    float v[4] = {one(gv.x, uv.x), one(gv.y, uv.y), one(gv.z, uv.z), one(gv.w, uv.w)};
+    const unsigned mask8 = 0xFFu << (int(threadIdx.x) & 24);
+    float amax = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+#pragma unroll
+    for (int o = 4; o > 0; o >>= 1) { amax = fmaxf(amax, __shfl_xor_sync(mask8, amax, o)); }
+    float t[4];
+#pragma unroll
+    for (int e = 0; e < 4; ++e) { t[e] = v[e] + __shfl_xor_sync(mask8, v[e], 4); }
+#pragma unroll
+    for (int e = 0; e < 4; ++e) { t[e] += __shfl_xor_sync(mask8, t[e], 2); }
+#pragma unroll
+    for (int e = 0; e < 4; ++e) { t[e] += __shfl_xor_sync(mask8, t[e], 1); }
+    const float sum = (t[0] + t[2]) + (t[1] + t[3]);
+    const float d   = amax / 127.0f;
+    char4 c         = make_char4(0, 0, 0, 0);
+    if (amax != 0.0f) {
+        c = make_char4(static_cast<signed char>(roundf(v[0] / d)),
+                       static_cast<signed char>(roundf(v[1] / d)),
+                       static_cast<signed char>(roundf(v[2] / d)),
+                       static_cast<signed char>(roundf(v[3] / d)));
+    }
+    *reinterpret_cast<char4*>(qs + std::int64_t(p) * width + r0) = c;
+    if ((q & 7) == 0) {
+        ds[std::int64_t(p) * (width / 32) + (q >> 3)] = make_half2(__float2half(d), __float2half(sum));
+    }
+}
+
 // situ_rows_kernel's middles of pair p, values i0 .. i0 + 3, for quantize_moe_glu_activation.
 struct SituMiddle {
     const float* __restrict__ gu;
@@ -2874,6 +3012,18 @@ __global__ void add_rows_kernel(float* h, const float* y, std::int64_t y_stride,
     if (at >= n) { return; }
     const std::int64_t t = at / hidden, c = at % hidden;
     h[at] += y[t * y_stride + c];
+}
+
+__global__ void add_rows_f4_kernel(float* __restrict__ h, const float* __restrict__ y,
+                                   std::int64_t y_stride4, int hidden4, std::int64_t n4) {
+    ninfer::pdl::arch_enter_glue();
+    const std::int64_t at = std::int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (at >= n4) { return; }
+    const std::int64_t t = at / hidden4, c = at % hidden4;
+    auto* h4       = reinterpret_cast<float4*>(h);
+    const auto* y4 = reinterpret_cast<const float4*>(y);
+    const float4 a = h4[at], b = y4[t * y_stride4 + c];
+    h4[at] = make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w);
 }
 
 __global__ void silu_mul_kernel(const float* gu, int width, std::int64_t n, __nv_bfloat16* out) {
@@ -3268,11 +3418,55 @@ void mix_split_rows(const MixArgs& a, cudaStream_t stream) {
 
 } // namespace
 
+// A cooperative launch of `kernel` over `blocks` blocks of 32 threads, where the grid fits the
+// device's cooperative capacity (else false, and the caller keeps the separate launches). CUDA
+// graph capture records it like any launch; sm_89 needs no special attribute beyond cooperative.
+bool split_fused_enabled() {
+    static const bool on = std::getenv("NINFER_SPLIT_FUSED") == nullptr ||
+                           std::atoi(std::getenv("NINFER_SPLIT_FUSED")) != 0;
+    return on;
+}
+
+bool cooperative_fits(const void* kernel, unsigned blocks) {
+    static std::map<const void*, int> resident;
+    auto it = resident.find(kernel);
+    if (it == resident.end()) {
+        int count = 0;
+        if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&count, kernel, 32, 0) != cudaSuccess) {
+            (void)cudaGetLastError();
+            count = 0;
+        }
+        it = resident.emplace(kernel, count).first;
+    }
+    if (it->second <= 0) { return false; }
+    int device = 0, sms = 0;
+    if (cudaGetDevice(&device) != cudaSuccess ||
+        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    return blocks <= unsigned(it->second) * unsigned(sms);
+}
+
+template <class... Args>
+void launch_cooperative(const void* kernel, dim3 grid, cudaStream_t stream, Args&&... args) {
+    void* params[] = {const_cast<void*>(static_cast<const void*>(&args))...};
+    CUDA_CHECK(cudaLaunchCooperativeKernel(kernel, grid, dim3(32), params, 0, stream));
+}
+
 void mix(const MixArgs& args, cudaStream_t stream) {
     check_mix(args);
     row_threads(args.hidden);
     if (args.tokens <= 0 || args.query_count == 0) { return; }
     if (split_mix(args)) {
+        const unsigned blocks = unsigned(row_warps(args.hidden)) * unsigned(args.tokens);
+        if (split_fused_enabled() && cooperative_fits((const void*)mix_split_fused_kernel, blocks)) {
+            launch_cooperative((const void*)mix_split_fused_kernel,
+                               dim3(unsigned(row_warps(args.hidden)), unsigned(args.tokens)),
+                               stream, args);
+            check_launch("mix_split_fused");
+            return;
+        }
         ninfer::pdl::launch_arch(dim3(unsigned(row_warps(args.hidden)), unsigned(args.tokens)), 32,
                                  0, stream, mix_split_terms_kernel, args);
         check_launch("mix_split_terms");
@@ -3340,10 +3534,15 @@ void gemm_f32_batch(int m, int n, int k, const GemvBatch& batch, float* split,
         check_launch("f32 tile products");
         return;
     }
-    const bool short_k = k <= 128 && k % 4 == 0 && x_stride % 4 == 0;
+    const bool short_64 = k <= 64 && k % 4 == 0 && x_stride % 4 == 0;
+    const bool short_k  = k <= 128 && k % 4 == 0 && x_stride % 4 == 0;
     const auto launch = [&](auto tokens) {
         constexpr int N = decltype(tokens)::value;
-        if (short_k) {
+        if (short_64) {
+            ninfer::pdl::launch_arch(dim3(blocks_for(m, kShort64Rows), unsigned(batch.count)),
+                                     kGemvThreads, 0, stream, gemv_short64_kernel<N>, batch, m, k,
+                                     x_stride, out_stride);
+        } else if (short_k) {
             ninfer::pdl::launch_arch(dim3(blocks_for(m, kShortRows), unsigned(batch.count)),
                                      kGemvThreads, 0, stream, gemv_short_kernel<N>, batch, m, k,
                                      x_stride, out_stride);
@@ -3446,12 +3645,19 @@ void attention(const AttentionArgs& args, cudaStream_t stream) {
     }
     const int t = args.rows.tokens;
     if (t <= 0) { return; }
+    // The planes of a format only the wide run-time reads cover (kv_codec.cuh).
+    const bool wide = wide_coding(args.k_plane.coding) || wide_coding(args.v_plane.coding);
     if (args.uniform) {
         if (args.rows.chunk || t > 8 || (args.splits > 1 && args.partial == nullptr)) {
             throw std::invalid_argument("inkling2 attention: a uniform block of 1..8 decode rows");
         }
-        ninfer::pdl::launch_arch(dim3(1, args.kv_heads, args.splits), 256, 0, stream,
-                                 attention_kernel<8>, args);
+        if (wide) {
+            ninfer::pdl::launch_arch(dim3(1, args.kv_heads, args.splits), 256, 0, stream,
+                                     attention_kernel<8, false, true>, args);
+        } else {
+            ninfer::pdl::launch_arch(dim3(1, args.kv_heads, args.splits), 256, 0, stream,
+                                     attention_kernel<8>, args);
+        }
         check_launch("attention");
         if (args.splits > 1) {
             ninfer::pdl::launch_arch(dim3(args.query_heads, t, 1), kCombineThreads, 0, stream,
@@ -3479,11 +3685,18 @@ void attention(const AttentionArgs& args, cudaStream_t stream) {
 #endif
             const dim3 grid(blocks_for(t, groups * kFarRows), unsigned(args.kv_heads));
             const unsigned threads = unsigned(64 * group * groups);
+            const auto pick = [&]<int Groups, bool Wide>() {
+                void (*kernel)(AttentionArgs) = group == 1 ? far_attention_kernel<1, Groups, Wide>
+                                                : group == 2
+                                                    ? far_attention_kernel<2, Groups, Wide>
+                                                : group == 3
+                                                    ? far_attention_kernel<3, Groups, Wide>
+                                                    : far_attention_kernel<4, Groups, Wide>;
+                return kernel;
+            };
             const auto launch = [&]<int Groups>() {
-                void (*kernel)(AttentionArgs) = group == 1   ? far_attention_kernel<1, Groups>
-                                                : group == 2 ? far_attention_kernel<2, Groups>
-                                                : group == 3 ? far_attention_kernel<3, Groups>
-                                                             : far_attention_kernel<4, Groups>;
+                void (*kernel)(AttentionArgs) = wide ? pick.template operator()<Groups, true>()
+                                                     : pick.template operator()<Groups, false>();
                 ninfer::pdl::launch_arch(grid, threads, 0, stream, kernel, args);
             };
 #if defined(NINFER_TIER_PASCAL) || defined(NINFER_TIER_VOLTA)
@@ -3505,23 +3718,21 @@ void attention(const AttentionArgs& args, cudaStream_t stream) {
 #endif
         if (tensor) {
             const dim3 grid(blocks_for(t, kFarRows), unsigned(args.kv_heads));
-            if (args.far != nullptr) {
-                ninfer::pdl::launch_arch(grid, 192, 0, stream, near_attention_kernel<3, true>,
-                                         args);
-            } else {
-                ninfer::pdl::launch_arch(grid, 192, 0, stream, near_attention_kernel<3, false>,
-                                         args);
-            }
+            void (*kernel)(AttentionArgs) =
+                args.far != nullptr ? (wide ? near_attention_kernel<3, true, true>
+                                            : near_attention_kernel<3, true>)
+                                    : (wide ? near_attention_kernel<3, false, true>
+                                            : near_attention_kernel<3, false>);
+            ninfer::pdl::launch_arch(grid, 192, 0, stream, kernel, args);
             check_launch("near_attention");
             return;
         }
-        if (args.far != nullptr) {
-            ninfer::pdl::launch_arch(dim3(blocks_for(t, 8), args.kv_heads, 1), 256, 0, stream,
-                                     attention_kernel<8, true>, args);
-        } else {
-            ninfer::pdl::launch_arch(dim3(blocks_for(t, 8), args.kv_heads, 1), 256, 0, stream,
-                                     attention_kernel<8>, args);
-        }
+        void (*kernel)(AttentionArgs) =
+            args.far != nullptr
+                ? (wide ? attention_kernel<8, true, true> : attention_kernel<8, true>)
+                : (wide ? attention_kernel<8, false, true> : attention_kernel<8>);
+        ninfer::pdl::launch_arch(dim3(blocks_for(t, 8), args.kv_heads, 1), 256, 0, stream, kernel,
+                                 args);
         check_launch("attention");
         return;
     }
@@ -3533,7 +3744,9 @@ void attention(const AttentionArgs& args, cudaStream_t stream) {
 #if defined(NINFER_TIER_PASCAL) || defined(NINFER_TIER_VOLTA)
     if (ops::current_device_pre_turing()) {
         ninfer::pdl::launch_arch(dim3(groups, args.kv_heads, args.splits), 128 * args.row_group, 0,
-                                 stream, attention_kernel<1>, args);
+                                 stream,
+                                 wide ? attention_kernel<1, false, true> : attention_kernel<1>,
+                                 args);
         check_launch("attention");
         if (args.splits > 1) {
             ninfer::pdl::launch_arch(dim3(args.query_heads, t, 1), kCombineThreads, 0, stream,
@@ -3571,6 +3784,16 @@ void attention(const AttentionArgs& args, cudaStream_t stream) {
         launch(Codings<KvCoding::Int8G64, KvCoding::Int4G32>{});
     } else if (kc == KvCoding::Lloyd4 && vc == KvCoding::Int4G32) {
         launch(Codings<KvCoding::Lloyd4, KvCoding::Int4G32>{});
+    } else if (kc == KvCoding::Fp8Row && vc == KvCoding::Fp8Row) {
+        launch(Codings<KvCoding::Fp8Row, KvCoding::Fp8Row>{});
+    } else if (kc == KvCoding::Nvfp4G16 && vc == KvCoding::Nvfp4G16) {
+        launch(Codings<KvCoding::Nvfp4G16, KvCoding::Nvfp4G16>{});
+    } else if (kc == KvCoding::Fp8Row && vc == KvCoding::Nvfp4G16) {
+        launch(Codings<KvCoding::Fp8Row, KvCoding::Nvfp4G16>{});
+    } else if (kc == KvCoding::Int4E8 && vc == KvCoding::Int4G32) {
+        launch(Codings<KvCoding::Int4E8, KvCoding::Int4G32>{});
+    } else if (kc == KvCoding::RootE8 && vc == KvCoding::Int4G32) {
+        launch(Codings<KvCoding::RootE8, KvCoding::Int4G32>{});
     } else {
         throw std::invalid_argument("inkling2 attention: K and V planes of a --kv-dtype this family builds");
     }
@@ -3611,6 +3834,15 @@ void residual(const ResidualArgs& args, cudaStream_t stream) {
     // A short call given the split scratch spreads its rows over one-warp blocks.
     if (args.mix.split != nullptr && args.rows.tokens <= kSplitRows &&
         (args.mix.query_count == 0 || args.mix.tokens == args.rows.tokens)) {
+        const unsigned blocks = unsigned(row_warps(args.hidden)) * unsigned(args.rows.tokens);
+        if (args.mix.query_count > 0 && split_fused_enabled() &&
+            cooperative_fits((const void*)residual_split_fused_kernel, blocks)) {
+            launch_cooperative((const void*)residual_split_fused_kernel,
+                               dim3(unsigned(row_warps(args.hidden)), unsigned(args.rows.tokens)),
+                               stream, args);
+            check_launch("residual_split_fused");
+            return;
+        }
         ninfer::pdl::launch_arch(dim3(unsigned(row_warps(args.hidden)), unsigned(args.rows.tokens)),
                                  32, 0, stream, residual_split_kernel, args);
         check_launch("residual_split");
@@ -3676,6 +3908,13 @@ void situ_q8(const float* gu, std::int64_t stride, int pairs, int width, const f
              float gate_cap, float up_cap, std::int8_t* qs, half2* ds, cudaStream_t stream) {
     if (width % 32 != 0) { throw std::invalid_argument("inkling2 situ_q8: whole 32-value groups"); }
     if (pairs <= 0) { return; }
+    if (pairs >= 128 && (stride & 3) == 0 && (reinterpret_cast<std::uintptr_t>(gu) & 15) == 0) {
+        ninfer::pdl::launch_arch(dim3(pairs, blocks_for(width / 4, 128)), 128, 0, stream,
+                                 situ_q8_f4_kernel, gu, stride, width, pair_scale, gate_cap, up_cap,
+                                 qs, ds);
+        check_launch("situ_q8");
+        return;
+    }
     ninfer::pdl::launch_arch(dim3(pairs, blocks_for(width, kSituThreads)), kSituThreads, 0, stream,
                              situ_q8_kernel, gu, stride, width, pair_scale, gate_cap, up_cap, qs,
                              ds);
@@ -3760,6 +3999,15 @@ void add_rows(float* h, const float* y, std::int64_t y_stride, int hidden, int r
               cudaStream_t stream) {
     const std::int64_t n = std::int64_t(rows) * hidden;
     if (n <= 0) { return; }
+    if (n >= 16384 && (hidden & 3) == 0 && (y_stride & 3) == 0 &&
+        (reinterpret_cast<std::uintptr_t>(h) & 15) == 0 &&
+        (reinterpret_cast<std::uintptr_t>(y) & 15) == 0) {
+        const std::int64_t n4 = n >> 2;
+        ninfer::pdl::launch_arch(blocks_for(n4, 256), 256, 0, stream, add_rows_f4_kernel, h, y,
+                                 y_stride >> 2, hidden >> 2, n4);
+        check_launch("add_rows");
+        return;
+    }
     ninfer::pdl::launch_arch(blocks_for(n, 256), 256, 0, stream, add_rows_kernel, h, y, y_stride,
                              hidden, n);
     check_launch("add_rows");

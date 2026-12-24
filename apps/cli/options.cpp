@@ -140,7 +140,8 @@ KvCacheStorage parse_kv_cache(std::string_view text) {
     if (text == "sk4v4") { return KvCacheStorage::SealedK4V4; }
     if (text == "sk4v2") { return KvCacheStorage::SealedK4V2; }
     if (text == "sk2v2") { return KvCacheStorage::SealedK2V2; }
-    // mxfp8: E4M3 values over a power-of-two scale per 32 (Inkling 2, its default).
+    // mxfp8: E4M3 values over a power-of-two scale per 32 (Inkling 2's default; Flint, Muse
+    // Glimmer and Mistral 5 Nano take it too).
     if (text == "mxfp8") { return KvCacheStorage::Mxfp8; }
     throw std::invalid_argument("invalid kv-dtype: " + std::string(text));
 }
@@ -266,8 +267,9 @@ std::string usage_text(const char* argv0) {
            "  --kv-dtype T                  bf16 (default), int8, fp8, rk8v4, rk4v4,\n"
            "                                rk4v4-e8, rk2v4-e8, nvfp4, k8v4, bf16p,\n"
            "                                sk4v4, sk4v2 or sk2v2;\n"
-           "                                fp16: Flash-Next, Gemma 4 and Flint; mxfp8:\n"
-           "                                Inkling 2 (its default)\n" +
+           "                                fp16: Flash-Next, Gemma 4, Flint and Muse\n"
+           "                                Glimmer; mxfp8: Inkling 2 (its default), Flint,\n"
+           "                                Muse Glimmer and Mistral 5 Nano\n" +
            std::string(product::kKvResidentHelp) + std::string(product::kLoopKvHelp) +
            std::string(product::kLoopDepthHelp) +
            "\n"
@@ -282,10 +284,14 @@ std::string usage_text(const char* argv0) {
            "                                experts whose artifact has the drafter, dspark\n"
            "                                with 3 adapting for Inkling 2 serving one\n"
            "                                request at a time whose artifact has its\n"
-           "                                drafter, else none; dspark: the release's\n"
+           "                                drafter, dflash2 for Muse Glimmer with its\n"
+           "                                drafter up to 2 slots (7 drafts for one slot\n"
+           "                                on a single Volta or newer GPU, 4 otherwise),\n"
+           "                                else none; dspark: the release's\n"
            "                                DSpark drafter\n"
            "                                (DeepSeek-V4.1, Inkling 2); dflash2 on Inkling 2:\n"
-           "                                incoai's DFlash2 drafter; dflash and dspark on\n"
+           "                                incoai's DFlash2 drafter; on Muse Glimmer: the\n"
+           "                                release's assistant; dflash and dspark on\n"
            "                                the Gemma 4 31B: the artifact's DFlash or DSpark\n"
            "                                drafter;\n"
            "                                dmtp: Qwen4-35B-A3B MTP and 1..6 more drafts\n"
@@ -295,18 +301,27 @@ std::string usage_text(const char* argv0) {
            "  --draft-tokens N              drafts per round, 1..15 (Flash-Next dflash2: 1..7;\n"
            "                                Mistral 5 Nano mtp: 1..3;\n"
            "                                Inkling 2 dflash2: 1..7, 7 the default;\n"
+           "                                Muse Glimmer with --spec dflash2: up to 15,\n"
+           "                                the block less one by default;\n"
            "                                dspark: up to its block of 5, the default, 7 for\n"
            "                                Inkling 2; Gemma 4 dflash and dspark: 1..7;\n"
            "                                dspine: up to its block less one, 7 for Gemma 4,\n"
            "                                Flint and DeepSeek-V4.1)\n"
+           "  --draft-tree N                Muse DFlash2: 1..31 nodes (one slot, F16 KV, greedy)\n"
+           "  --draft-gemv-order            Muse DFlash2: keep single-token NVFP4 sums during\n"
+           "                                verification (one GPU and slot, F16 KV, slower)\n"
+           "  --no-draft-probes             Muse DFlash2 with one slot: skip timed switches\n"
+           "                                to plain decode (requires fixed draft width)\n"
+           "  --draft-min-joint-p P         Muse DFlash2, one slot: stop after cumulative\n"
+           "                                confidence falls to P or below (0..1)\n"
            "  --draft-min-p P               draft probability floor 0..1 for Flash-Next MTP,\n"
            "                                DFlash2 and DSpine; Gemma 4 MTP, DSpark and\n"
            "                                DSpine; Flint and DeepSeek-V4.1 DSpine;\n"
-           "                                Inkling 2 DSpark, DFlash2 and DSpine; and\n"
-           "                                Mistral 5 Nano MTP. Verify through the first\n"
-           "                                draft at or below P. Default 0 with --spec, 0.5\n"
-           "                                for automatic Flash-Next MTP and Inkling 2 DSpark,\n"
-           "                                0.7 for automatic DFlash2, 0.9\n"
+           "                                Inkling 2 DSpark, DFlash2 and DSpine; Muse\n"
+           "                                Glimmer DFlash2; and Mistral 5 Nano MTP. Verify\n"
+           "                                through the first draft at or below P. Default 0\n"
+           "                                with --spec, 0.5 for automatic Flash-Next MTP and\n"
+           "                                Inkling 2 DSpark, 0.7 for automatic DFlash2, 0.9\n"
            "                                for automatic MTP of six drafts (Qwen4-35B-A3B,\n"
            "                                Gemma 4 26B-A4B).\n"
            "  --draft-confidence C          dspark: verify drafts while their confidence is\n"
@@ -334,15 +349,17 @@ std::string usage_text(const char* argv0) {
            "  --lookup-ngram N              context-lookup drafting: the last N tokens are\n"
            "                                matched against the sequence so far and what\n"
            "                                followed is proposed, alone (Flint, Hy4-Flash,\n"
-           "                                DeepSeek-V4.1, Inkling 2, Mistral 5 Nano) or\n"
-           "                                where the drafter's proposal would be (default\n"
-           "                                0: off; without --spec 8 on Flint and beside the\n"
-           "                                MTP of Qwen4-35B-A3B, Gemma 4 26B-A4B and\n"
-           "                                Mistral 5 Nano)\n"
+           "                                DeepSeek-V4.1, Inkling 2, Mistral 5 Nano, Muse\n"
+           "                                Glimmer) or where the drafter's proposal would be\n"
+           "                                (default 0: off; without --spec 8 on Flint and\n"
+           "                                beside the MTP of Qwen4-35B-A3B, Gemma 4 26B-A4B\n"
+           "                                and Mistral 5 Nano)\n"
            "  --lookup-draft-tokens N       drafts a context lookup proposes a round, apart\n"
            "                                from --draft-tokens: 1..63 on Flash-Next's family\n"
            "                                (past 15 with device-resident GGUF experts on\n"
-           "                                one device), 1..7 where a family verifies at most 7\n"
+           "                                one device), 1..127 on Muse Glimmer (1..63 with\n"
+           "                                sealed KV, above 15 may extend DFlash2), 1..7\n"
+           "                                on other families\n"
            "                                (default 31 on a wide route, 7 elsewhere, 3 on\n"
            "                                Inkling 2, DeepSeek-V4.1 and Hy4-Flash)\n"
            "\n"
@@ -376,9 +393,13 @@ std::string usage_text(const char* argv0) {
            "  --nvfp4-w4a16                 on a native-FP4 card, run NVFP4 weights on the\n"
            "                                dequantising A16 routes instead of W4A4 (no-op\n"
            "                                elsewhere; wins over --nvfp4-w4a8-int)\n"
-           "  --fast-prefill                lossy prompt routes past the defaults (Mistral 5:\n"
-           "                                dense products in int8 on the MMQ kernels);\n"
-           "                                decode is unchanged. Off by default\n"
+           "  --fast-prefill                lossy prompt routes past the defaults (Qwen3.5\n"
+           "                                core: --prefill-cublas. Mistral 5: Q8 dense products\n"
+           "                                except on Volta, Turing, A100-class and RTX A6000.\n"
+           "                                Experts: E4M3 on Ada and Blackwell, int8 on Ampere.\n"
+           "                                Muse Glimmer on Ada: int8 for NVFP4 blocks).\n"
+           "                                Decode keeps its usual routes. Off by\n"
+           "                                default\n"
            "  --prefill-cublas              hand wide prefill GEMMs to cuBLAS: a large\n"
            "                                prefill speedup for a small perplexity cost;\n"
            "                                wants a larger --prefill-chunk\n"
@@ -628,6 +649,17 @@ Options parse_arguments(const std::vector<std::string>& arguments,
                 parse_float(value(arg), "draft-confidence", 0.0F, 1.0F);
         } else if (arg == "--draft-experts") {
             options.speculative.draft_experts = parse_u32(value(arg), "draft-experts", true);
+        } else if (arg == "--draft-tree") {
+            options.speculative.draft_tree = parse_u32(value(arg), "draft-tree");
+        } else if (product::switch_option(arg, "draft-gemv-order", [&](bool on) {
+                       options.speculative.draft_gemv_order = on;
+                   })) {
+        } else if (product::switch_option(arg, "draft-probes", [&](bool on) {
+                       options.speculative.draft_probes = on;
+                   })) {
+        } else if (arg == "--draft-min-joint-p") {
+            options.speculative.draft_min_joint_p =
+                parse_float(value(arg), "draft-min-joint-p", 0.0F, 1.0F);
         } else if (arg == "--draft-min-p") {
             options.speculative.draft_min_p = parse_float(value(arg), "draft-min-p", 0.0F, 1.0F);
         } else if (arg == "--ngram-draft-tokens") {

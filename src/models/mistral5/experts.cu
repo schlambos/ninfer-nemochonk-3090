@@ -14,8 +14,11 @@
 #include "ops/common/mma.cuh"
 #include "ops/linear/gguf/ggml_bridge.h"
 
+#include <cuda_fp16.h>
+
 #include <algorithm>
 #include <cstdint>
+#include <type_traits>
 
 namespace ninfer::models::mistral5::kernels {
 namespace {
@@ -385,7 +388,7 @@ __device__ __forceinline__ void grouped_body(Weight base, const void* const* tab
                                              const int* __restrict__ sorted,
                                              const int* __restrict__ active,
                                              const int* __restrict__ active_count,
-                                             const B* __restrict__ x, B* __restrict__ y,
+                                             const B* __restrict__ x, B* __restrict__ y, int routes,
                                              const std::uint32_t* __restrict__ pal2_mask) {
 #if !defined(NINFER_PRE_SM80_DEVICE)
     // A tile's pairs, and the sets of 64 rows and of 64 pairs a thread loads.
@@ -494,7 +497,7 @@ __device__ __forceinline__ void grouped_body(Weight base, const void* const* tab
 #    pragma unroll
         for (int i = 0; i < kPairSets; ++i) {
             const int p = 64 * i + own;
-            from[i] = p < n ? x + std::int64_t(Up ? sorted[g + p] / selected : sorted[g + p]) * K +
+            from[i] = p < n ? x + std::int64_t(Up ? sorted[g + p] / routes : sorted[g + p]) * K +
                                   8 * quarter
                             : nullptr;
         }
@@ -593,14 +596,210 @@ __device__ __forceinline__ void grouped_body(Weight base, const void* const* tab
 #endif
 }
 
+// Four codes, one a byte of `codes` from bit `shift`, as FP16 pairs: every E2M1 value is exact in
+// FP16 with a zero low byte.
+__device__ __forceinline__ void codes_f16(unsigned codes, int shift, unsigned& a, unsigned& b) {
+    codes >>= shift;
+    unsigned pick = codes & 0x07070707u;
+    pick          = __byte_perm(pick | (pick >> 4), 0, 0x4420) & 0x7777u;
+    // The high bytes of 0, .5, 1, 1.5, 2, 3, 4 and 6.
+    const unsigned high =
+        __byte_perm(0x3E3C3800u, 0x46444240u, pick) | (codes & 0x08080808u) << 4;
+    a = __byte_perm(high, 0, 0x1404);
+    b = __byte_perm(high, 0, 0x3424);
+}
+
+// factors[r] for row r of `x` (K BF16 values): the exponent of the power of two that brings the
+// row's largest magnitude into [2^14, 2^15), at most 127; 0 for a row of zeros. Times it, every
+// value of the row above 2^-31 of the largest is exactly an FP16 value.
+template <int K>
+__global__ void __launch_bounds__(256) factor_rows_kernel(const B* x, int* factors) {
+    static_assert(K % 256 == 0);
+    __shared__ unsigned most[8];
+    const int t     = threadIdx.x;
+    const auto* row = reinterpret_cast<const unsigned short*>(x) + std::int64_t(blockIdx.x) * K;
+    unsigned high   = 0;
+#pragma unroll
+    for (int i = 0; i < K / 256; ++i) { high = max(high, unsigned(row[t + 256 * i]) & 0x7fffu); }
+#pragma unroll
+    for (int o = 16; o; o >>= 1) { high = max(high, __shfl_xor_sync(0xffffffffu, high, o)); }
+    if ((t & 31) == 0) { most[t >> 5] = high; }
+    __syncthreads();
+    if (t == 0) {
+#pragma unroll
+        for (int i = 1; i < 8; ++i) { high = max(high, most[i]); }
+        factors[blockIdx.x] = high ? min(141 - int(high >> 7), 127) : 0;
+    }
+}
+
+// Turing's tensor cores multiply FP16 operands only (sm75_mma.cuh), so there a prompt's routed
+// experts run as grouped_kernel's blocks do on FP16 ones: the codes as FP16 values, and each input
+// row (a token's for the up products, a pair's for the down ones) times the power of two of its
+// factor_rows_kernel exponent, which the sums give back before the squared ReLU and the BF16
+// rounding. Turing has no cp.async: a step's inputs pass through registers two steps ahead, as its
+// codes do, into two stages.
+template <int K, int N, bool Up>
+__global__ void __launch_bounds__(kWarps * 32, 2)
+    turing_grouped_kernel(Weight base, const void* const* table, int count,
+                          const int* __restrict__ bounds, const int* __restrict__ sorted,
+                          const int* __restrict__ active, const int* __restrict__ active_count,
+                          const B* __restrict__ x, const int* __restrict__ factors,
+                          B* __restrict__ y, int routes) {
+#if defined(NINFER_SM75_DEVICE)
+    static_assert(N % kRows == 0 && K % kCols == 0 && K / kCols % 2 == 0);
+    if (int(blockIdx.y) >= *active_count) { return; }
+    constexpr int kSteps = K / kCols, kStride = kSteps * kBlock;
+    __shared__ __align__(16) __half ws[2][kRows][kPitch];
+    __shared__ float scales[2][kRows];
+    __shared__ __align__(16) __half xs[2][kPairs][kPitch];
+    const int e = active[blockIdx.y], begin = bounds[e], end = bounds[e + 1];
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, gid = lane >> 2, tig = lane & 3;
+    const int wm = warp & 1, wn = warp >> 1, row0 = blockIdx.x * kRows;
+    const int own = tid >> 2, quarter = tid & 3;
+    const auto* w = table ? static_cast<const unsigned char*>(table[(Up ? 0 : 3) * count + e])
+                          : static_cast<const unsigned char*>(base) + std::int64_t(e) * N * kStride;
+    w += (row0 + own) * kStride + 1 + 4 * quarter;
+
+    struct Step {
+        unsigned low, high, scale;
+        uint4 in[2];
+    };
+
+    const B* from[2];
+    float factor[2]; // 2^f of the rows from[] reads
+    const auto fetch = [&](Step& c, int step) {
+        if (step >= kSteps) { return; }
+        const auto at = reinterpret_cast<std::uintptr_t>(w + step * kBlock);
+        c.low         = *reinterpret_cast<const unsigned*>(at & ~std::uintptr_t(3));
+        c.high        = *reinterpret_cast<const unsigned*>((at + 3) & ~std::uintptr_t(3));
+        if (quarter == 0) { c.scale = w[step * kBlock - 1]; }
+#    pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            if (from[i]) { c.in[i] = *reinterpret_cast<const uint4*>(from[i] + step * kCols); }
+        }
+    };
+    const auto stash = [&](const Step& c, int step) {
+        if (step >= kSteps) { return; }
+        const unsigned shift =
+            8 * (unsigned(reinterpret_cast<std::uintptr_t>(w + step * kBlock)) & 3);
+        const unsigned codes = __funnelshift_rc(c.low, c.high, shift);
+        uint2 a, b;
+        codes_f16(codes, 0, a.x, a.y);
+        codes_f16(codes, 4, b.x, b.y);
+        __half* row                                       = ws[step & 1][own];
+        *reinterpret_cast<uint2*>(row + 4 * quarter)      = a;
+        *reinterpret_cast<uint2*>(row + 16 + 4 * quarter) = b;
+        if (quarter == 0) { scales[step & 1][own] = block_scale(c.scale); }
+#    pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            if (from[i]) {
+                uint4 v      = c.in[i];
+                unsigned* h  = &v.x;
+#    pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const __half2 pair = __floats2half2_rn(__uint_as_float(h[j] << 16) * factor[i],
+                                                           __uint_as_float(h[j] & 0xffff0000u) *
+                                                               factor[i]);
+                    h[j] = *reinterpret_cast<const unsigned*>(&pair);
+                }
+                *reinterpret_cast<uint4*>(&xs[step & 1][64 * i + own][8 * quarter]) = v;
+            }
+        }
+    };
+    for (int g = begin; g < end; g += kPairs) {
+        const int n = min(kPairs, end - g);
+#    pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int p = 64 * i + own, r = p < n ? sorted[g + p] / (Up ? routes : 1) : 0;
+            from[i]     = p < n ? x + std::int64_t(r) * K + 8 * quarter : nullptr;
+            factor[i]   = __uint_as_float(unsigned(factors[r] + 127) << 23);
+        }
+        const bool computes = 32 * wn < n;
+        float acc[2][4][4];
+#    pragma unroll
+        for (int i = 0; i < 32; ++i) { acc[i / 16][i / 4 % 4][i % 4] = 0.f; }
+        const auto run = [&](int step) {
+            if (!computes) { return; }
+            const auto& a_rows = ws[step & 1];
+            const auto& b_rows = xs[step & 1];
+            float part[2][4][4];
+#    pragma unroll
+            for (int i = 0; i < 32; ++i) { part[i / 16][i / 4 % 4][i % 4] = 0.f; }
+#    pragma unroll
+            for (int k = 0; k < kCols; k += 16) {
+                unsigned a[2][4], b[4][2];
+#    pragma unroll
+                for (int m = 0; m < 2; ++m) {
+                    ops::ldmatrix_x4(
+                        a[m][0], a[m][1], a[m][2], a[m][3],
+                        ops::smem_addr(
+                            &a_rows[32 * wm + 16 * m + (lane & 15)][k + 8 * (lane >> 4)]));
+                    ops::ldmatrix_x4(
+                        b[2 * m][0], b[2 * m][1], b[2 * m + 1][0], b[2 * m + 1][1],
+                        ops::smem_addr(&b_rows[32 * wn + 16 * m + (lane & 7) + 8 * (lane >> 4)]
+                                              [k + 8 * ((lane >> 3) & 1)]));
+                }
+#    pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    auto& c       = part[i / 4][i % 4];
+                    const auto& u = a[i / 4];
+                    ops::mma_f16(c[0], c[1], c[2], c[3], u[0], u[1], u[2], u[3], b[i % 4][0],
+                                 b[i % 4][1]);
+                }
+            }
+#    pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const float scale = scales[step & 1][32 * wm + 16 * (i / 2) + 8 * (i % 2) + gid];
+#    pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    float& sum = acc[i / 2][j / 2][2 * (i % 2) + j % 2];
+                    sum        = fmaf(part[i / 2][j / 2][2 * (i % 2) + j % 2], scale, sum);
+                }
+            }
+        };
+        const auto advance = [&](Step& next, int step) {
+            __syncthreads(); // this step's rows and pairs are in place, the last step's read
+            stash(next, step + 1);
+            fetch(next, step + 3);
+            run(step);
+        };
+        Step even{}, odd{};
+        __syncthreads(); // the previous pairs' last reads are done
+        fetch(even, 0);
+        fetch(odd, 1);
+        stash(even, 0);
+        fetch(even, 2);
+        for (int step = 0; step < kSteps; step += 2) {
+            advance(odd, step);
+            advance(even, step + 1);
+        }
+        if (!computes) { continue; }
+#    pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int p = 32 * wn + 8 * (j / 2) + 2 * tig + j % 2;
+            if (p >= n) { continue; }
+            const int r = sorted[g + p], f = factors[Up ? r / routes : r];
+            B* out      = y + std::int64_t(r) * N + row0 + 32 * wm + gid;
+#    pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const float sum = ldexpf(acc[i / 2][j / 2][2 * (i % 2) + j % 2], -f);
+                out[16 * (i / 2) + 8 * (i % 2)] =
+                    __float2bfloat16_rn(Up ? expert_relu2(sum) : sum);
+            }
+        }
+    }
+#endif
+}
+
 template <int K, int N, bool Up, int Rows, bool Staged>
 __global__ void __launch_bounds__(kWarps * 32, 2)
     grouped_kernel(Weight base, const void* const* table, int count, const int* __restrict__ bounds,
                    const int* __restrict__ sorted, const int* __restrict__ active,
                    const int* __restrict__ active_count, const B* __restrict__ x,
-                   B* __restrict__ y, const std::uint32_t* __restrict__ pal2_mask) {
+                   B* __restrict__ y, int routes,
+                   const std::uint32_t* __restrict__ pal2_mask) {
     grouped_body<K, N, Up, Rows, Staged, false>(base, table, count, bounds, sorted, active,
-                                                active_count, x, y, pal2_mask);
+                                                active_count, x, y, routes, pal2_mask);
 }
 
 template <int K, int N, bool Up, int Rows, bool Staged>
@@ -608,10 +807,10 @@ __global__ void __launch_bounds__(kWarps * 32, 2)
     grouped_pal2_kernel(Weight base, const void* const* table, int count,
                         const int* __restrict__ bounds, const int* __restrict__ sorted,
                         const int* __restrict__ active, const int* __restrict__ active_count,
-                        const B* __restrict__ x, B* __restrict__ y,
+                        const B* __restrict__ x, B* __restrict__ y, int routes,
                         const std::uint32_t* __restrict__ pal2_mask) {
     grouped_body<K, N, Up, Rows, Staged, true>(base, table, count, bounds, sorted, active,
-                                               active_count, x, y, pal2_mask);
+                                               active_count, x, y, routes, pal2_mask);
 }
 
 // Ampere unified grouped MoE path:
@@ -703,7 +902,8 @@ __global__ void __launch_bounds__(Warps * 32, MinBlocks)
     grouped_ampere_kernel(Weight base, const void* const* __restrict__ table, int count,
                           const int* __restrict__ sorted, const int2* __restrict__ tiles,
                           const int* __restrict__ tile_count, const B* __restrict__ x,
-                          B* __restrict__ y, const std::uint32_t* __restrict__ pal2_mask) {
+                          B* __restrict__ y, int routes,
+                          const std::uint32_t* __restrict__ pal2_mask) {
 #if !defined(NINFER_PRE_SM80_DEVICE)
     constexpr int kThreads   = Warps * 32;
     constexpr int kOwnSpan   = kThreads / 4;
@@ -833,7 +1033,7 @@ __global__ void __launch_bounds__(Warps * 32, MinBlocks)
 #    pragma unroll
         for (int i = 0; i < kXLoads; ++i) {
             const int p = i * kXOwnSpan + x_own;
-            from[i] = p < n ? x + std::int64_t(Up ? sorted[g + p] / selected : sorted[g + p]) * K +
+            from[i] = p < n ? x + std::int64_t(Up ? sorted[g + p] / routes : sorted[g + p]) * K +
                                   8 * x_lane
                             : nullptr;
         }
@@ -1015,7 +1215,8 @@ __global__ void __launch_bounds__(128)
     grouped_simt_kernel(Weight base, const void* const* table, int count, const int* __restrict__ bounds,
                         const int* __restrict__ sorted, const int2* __restrict__ groups,
                         const int* __restrict__ group_count, const B* __restrict__ x,
-                        B* __restrict__ y, const std::uint32_t* __restrict__ pal2_mask) {
+                        B* __restrict__ y, int routes,
+                        const std::uint32_t* __restrict__ pal2_mask) {
     if (int(blockIdx.y) >= *group_count) { return; }
     constexpr int kSteps = K / kCols, kStride = kSteps * kBlock;
     // Five words hold a block from any of its four alignments; the last block of a row ends its
@@ -1048,7 +1249,7 @@ __global__ void __launch_bounds__(128)
     const uint2* from = nullptr;
     if (own < n) {
         const int at = sorted[g + own];
-        from = reinterpret_cast<const uint2*>(x + std::int64_t(Up ? at / selected : at) * K) + quad;
+        from = reinterpret_cast<const uint2*>(x + std::int64_t(Up ? at / routes : at) * K) + quad;
     }
     unsigned words[2][5];
     const auto load = [&](int s) {
@@ -1181,7 +1382,7 @@ __global__ void __launch_bounds__(128)
 template <int K, int N, bool Up, int Tile, int KAhead, int FUSED, bool Pal = true>
 __device__ __forceinline__ void narrow_body(Weight base, const void* const* table, int count,
                                             const int* __restrict__ ids,
-                                            const B* __restrict__ x, B* __restrict__ y,
+                                            const B* __restrict__ x, B* __restrict__ y, int routes,
                                             const std::uint32_t* __restrict__ pal2_mask, int pair,
                                             int tile_block, int pairs, int* arrived, int* finished,
                                             int up_tiles, int down_tiles) {
@@ -1360,7 +1561,7 @@ __device__ __forceinline__ void narrow_body(Weight base, const void* const* tabl
         const int now = min(kTogether, members - done);
         for (int g = 0; g < now; ++g) {
             const int p      = list[done + g];
-            const auto* from = reinterpret_cast<const uint4*>(x + std::int64_t(Up ? p / selected : p) * K);
+            const auto* from = reinterpret_cast<const uint4*>(x + std::int64_t(Up ? p / routes : p) * K);
             for (int i = tid; i < K / 8; i += kThreads) { reinterpret_cast<uint4*>(xs[g])[i] = from[i]; }
         }
         __syncthreads();
@@ -1461,9 +1662,9 @@ __device__ __forceinline__ void narrow_body(Weight base, const void* const* tabl
 template <int K, int N, bool Up, int Tile = 32, int KAhead = 8, bool Pal = true>
 __global__ void __launch_bounds__(Tile * 4)
     narrow_kernel(Weight base, const void* const* table, int count, const int* __restrict__ ids,
-                  const B* __restrict__ x, B* __restrict__ y,
+                  const B* __restrict__ x, B* __restrict__ y, int routes,
                   const std::uint32_t* __restrict__ pal2_mask) {
-    narrow_body<K, N, Up, Tile, KAhead, 0, Pal>(base, table, count, ids, x, y, pal2_mask,
+    narrow_body<K, N, Up, Tile, KAhead, 0, Pal>(base, table, count, ids, x, y, routes, pal2_mask,
                                                 blockIdx.y, blockIdx.x, int(gridDim.y), nullptr,
                                                 nullptr, 0, 0);
 }
@@ -1524,7 +1725,7 @@ __device__ __noinline__ void narrow_n1_pal2_fallback(const unsigned char* expert
 template <int K, int N, bool Up, int Tile, int KAhead, int MinBlocks>
 __global__ void __launch_bounds__(Tile * 4, MinBlocks)
     narrow_n1_pal1_kernel(const void* const* table, int count, const int* __restrict__ ids,
-                          const B* __restrict__ x, B* __restrict__ y,
+                          const B* __restrict__ x, B* __restrict__ y, int routes,
                           const std::uint32_t* __restrict__ pal2_mask) {
     constexpr int kSteps      = K / kCols;
     constexpr int kAhead      = KAhead;
@@ -1551,7 +1752,7 @@ __global__ void __launch_bounds__(Tile * 4, MinBlocks)
     const bool pal_active   = pal2_is_set(pal2_mask, Up ? 0 : 1, count, e);
 
     const auto* xfrom =
-        reinterpret_cast<const uint4*>(x + std::int64_t(Up ? pair / selected : pair) * K);
+        reinterpret_cast<const uint4*>(x + std::int64_t(Up ? pair / routes : pair) * K);
     for (int i = tid; i < K / 8; i += kThreads) { reinterpret_cast<uint4*>(xs)[i] = xfrom[i]; }
 
     if (pal_active) {
@@ -1670,42 +1871,47 @@ __global__ void __launch_bounds__(Tile * 4, MinBlocks)
 // waiting down block's up blocks are already running; and with no cooperative launch the kernel
 // stays capturable in a CUDA Graph. The intermediate keeps its exact BF16 write and
 // expert_relu2() rounding: the bodies are narrow_kernel's, unchanged.
+template <class G>
 __global__ void __launch_bounds__(128)
     fused_narrow_kernel(Weight w1, Weight w2, const void* const* table, int count,
                         const int* __restrict__ ids, const B* __restrict__ input,
-                        B* __restrict__ intermediate, B* __restrict__ products,
+                        B* __restrict__ intermediate, B* __restrict__ products, int routes,
                         const std::uint32_t* __restrict__ pal2_mask, int* __restrict__ counters,
                         int pairs) {
-    constexpr int kUpTiles = width / 32, kDownTiles = latent / 32;
+    constexpr int kUpTiles = G::width / 32, kDownTiles = G::latent / 32;
     constexpr int kSegment = kUpTiles + kDownTiles;
     const int pair = blockIdx.x / kSegment, within = blockIdx.x % kSegment;
     int* arrived  = counters;
     int* finished = counters + fused_max_pairs;
     if (within < kUpTiles) {
-        narrow_body<latent, width, true, 32, 8, 1>(w1, table, count, ids, input, intermediate,
-                                                   pal2_mask, pair, within, pairs, arrived, finished,
+        narrow_body<G::latent, G::width, true, 32, 8, 1>(w1, table, count, ids, input,
+                                                   intermediate, routes, pal2_mask, pair, within, pairs,
+                                                   arrived, finished,
                                                    kUpTiles, kDownTiles);
     } else {
-        narrow_body<width, latent, false, 32, 16, 2>(w2, table, count, ids, intermediate, products,
-                                                     pal2_mask, pair, within - kUpTiles, pairs,
+        narrow_body<G::width, G::latent, false, 32, 16, 2>(w2, table, count, ids, intermediate,
+                                                     products, routes, pal2_mask, pair,
+                                                     within - kUpTiles, pairs,
                                                      arrived, finished, kUpTiles, kDownTiles);
     }
 }
 
 // Block p: the CPU's row of pair p, which neither stage of the call computed.
+template <class G>
 __global__ void take_kernel(const uint4* from, uint4* to, const int* cached, const int* missing,
                             const int* cpu) {
     const int p = blockIdx.x;
     if (!*cpu || cached[p] >= 0 || missing[p] >= 0) { return; }
-    const int i = p * (latent / 8) + threadIdx.x;
+    const int i = p * (G::latent / 8) + threadIdx.x;
     to[i]       = from[i];
 }
 
 // Block p: the row of pair p from another rank's products, where that rank holds its expert.
+template <class G>
 __global__ void gather_kernel(const uint4* from, uint4* to, const int* ids, int first, int last) {
     const int p = blockIdx.x, e = ids[p];
     if (e < first || e >= last) { return; }
-    const int i = p * (latent / 8) + threadIdx.x;
+    const int i = p * (G::latent / 8) + threadIdx.x;
     to[i]       = from[i];
 }
 
@@ -1730,7 +1936,9 @@ std::size_t round256(std::size_t bytes) { return (bytes + 255) / 256 * 256; }
 
 // Volta's part of the workspace after the routing: an FP16 plane of the pairs' inputs, then their
 // FP32 products; the down product's plane takes the up products' place.
+template <class G>
 std::size_t volta_bytes(int pairs) {
+    constexpr int latent = G::latent, width = G::width;
     const auto plane = [&](int k) {
         return round256(ops::gguf::moe_matrix_activation_bytes(k, pairs));
     };
@@ -1743,13 +1951,15 @@ std::size_t volta_bytes(int pairs) {
 // the blocks' values in FP16 (every E2M1 value times a scale from 2^-23 to 2^13 is exact there),
 // FP32 sums. The table's experts carry the zero tail the MXFP4 decoder reads past a row's last
 // block.
+template <class G>
 void volta_experts(const void* const* table, int count, const ops::gguf::MoeRouting& r, int slots,
                    const B* input, B* intermediate, B* products, std::byte* space, int pairs,
-                   cudaStream_t stream) {
+                   int routes, cudaStream_t stream) {
+    constexpr int latent = G::latent, width = G::width;
     const auto product = [&]<bool Up>(const void* const* experts, int rows, int k, const B* x,
                                       B* out) {
         const auto plan = ops::gguf::moe_matrix_activation(ops::gguf::GgmlType::MXFP4, k, false);
-        ops::gguf::quantize_moe_matrix_activation(plan, x, r, pairs, Up ? selected : 1, space,
+        ops::gguf::quantize_moe_matrix_activation(plan, x, r, pairs, Up ? routes : 1, space,
                                                   stream);
         auto* sums = reinterpret_cast<float*>(
             space + round256(ops::gguf::moe_matrix_activation_bytes(k, pairs)));
@@ -1771,62 +1981,87 @@ void volta_experts(const void* const* table, int count, const ops::gguf::MoeRout
 
 } // namespace
 
+template <class G>
 void take_rows(const void* rows, B* products, const int* cached, const int* missing, const int* cpu,
-               int n, cudaStream_t stream) {
-    take_kernel<<<n * selected, latent / 8, 0, stream>>>(
+               int n, int routes, cudaStream_t stream) {
+    take_kernel<G><<<n * routes, G::latent / 8, 0, stream>>>(
         static_cast<const uint4*>(rows), reinterpret_cast<uint4*>(products), cached, missing, cpu);
     CUDA_CHECK(cudaGetLastError());
 }
 
+template <class G>
 void gather_rows(const B* rows, B* products, const int* ids, int first, int last, int n,
-                 cudaStream_t stream) {
-    gather_kernel<<<n * selected, latent / 8, 0, stream>>>(
+                 int routes, cudaStream_t stream) {
+    gather_kernel<G><<<n * routes, G::latent / 8, 0, stream>>>(
         reinterpret_cast<const uint4*>(rows), reinterpret_cast<uint4*>(products), ids, first, last);
     CUDA_CHECK(cudaGetLastError());
 }
 
+namespace {
+
+__global__ void map_kernel(int* __restrict__ ids, const int* __restrict__ map, int count) {
+    const int i = int(blockIdx.x * blockDim.x + threadIdx.x);
+    if (i < count) { ids[i] = map[ids[i]]; }
+}
+
+} // namespace
+
+void map_ids(int* ids, const int* map, int count, cudaStream_t stream) {
+    map_kernel<<<(count + 255) / 256, 256, 0, stream>>>(ids, map, count);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+template <class G>
 void narrow_experts(const Layer& l, const void* const* table, int count, const int* ids,
-                    const B* input, B* intermediate, B* products, int n, cudaStream_t stream,
-                    bool sparse_stage, const std::uint32_t* pal2_mask, int* fused_counters) {
+                    const B* input, B* intermediate, B* products, int n, int routes,
+                    cudaStream_t stream, bool sparse_stage, const std::uint32_t* pal2_mask,
+                    int* fused_counters) {
+    constexpr int latent = G::latent, width = G::width;
     // One flag-wait launch for the stage's up and down products (the fused down half keeps the
     // resident stage's 32-row tile, also for a sparse stage). Without counters (or past
     // fused_max_pairs pairs) the two launches below run exactly as before.
-    if (fused_counters && n * selected <= fused_max_pairs) {
-        constexpr int segment = width / 32 + latent / 32;
-        fused_narrow_kernel<<<n * selected * segment, 128, 0, stream>>>(
-            l.w1, l.w2, table, count, ids, input, intermediate, products, pal2_mask,
-            fused_counters, n * selected);
-        CUDA_CHECK(cudaGetLastError());
-        return;
+    if constexpr (std::is_same_v<G, Nano>) {
+        if (fused_counters && n * routes <= fused_max_pairs) {
+            constexpr int segment = width / 32 + latent / 32;
+            fused_narrow_kernel<G><<<n * routes * segment, 128, 0, stream>>>(
+                l.w1, l.w2, table, count, ids, input, intermediate, products, routes, pal2_mask,
+                fused_counters, n * routes);
+            CUDA_CHECK(cudaGetLastError());
+            return;
+        }
     }
     const auto launch_narrow = [&]<bool Pal>() {
         narrow_kernel<latent, width, true, 32, 8, Pal>
-            <<<dim3(width / 32, n * selected), 128, 0, stream>>>(
-                l.w1, table, count, ids, input, intermediate, pal2_mask);
-        // The sparse missing-expert stage has only a few live pairs: spread its 768-row down
-        // projection across more SMs. The resident stage keeps the wider tile.
+            <<<dim3(width / 32, n * routes), 128, 0, stream>>>(
+                l.w1, table, count, ids, input, intermediate, routes, pal2_mask);
+        // The sparse missing-expert stage has only a few live pairs: spread its down projection
+        // across more SMs. The resident stage keeps the wider tile.
         if (n == 1 && sparse_stage) {
             narrow_kernel<width, latent, false, 16, 16, Pal>
-                <<<dim3(latent / 16, selected), 64, 0, stream>>>(
-                    l.w2, table, count, ids, intermediate, products, pal2_mask);
+                <<<dim3(latent / 16, routes), 64, 0, stream>>>(
+                    l.w2, table, count, ids, intermediate, products, routes, pal2_mask);
         } else {
             narrow_kernel<width, latent, false, 32, 16, Pal>
-                <<<dim3(latent / 32, n * selected), 128, 0, stream>>>(
-                    l.w2, table, count, ids, intermediate, products, pal2_mask);
+                <<<dim3(latent / 32, n * routes), 128, 0, stream>>>(
+                    l.w2, table, count, ids, intermediate, products, routes, pal2_mask);
         }
     };
-    if (table && pal2_mask) {
-        if (n == 1) {
-            // Single-token PAL1 decode: low-register fast path (Tile=32 Up, Tile=16 Down for both
-            // resident and sparse stages -> 6+ CTAs/SM, single wave across all 1..10 active experts).
-            narrow_n1_pal1_kernel<latent, width, true, 32, 8, 4>
-                <<<dim3(width / 32, selected), 128, 0, stream>>>(
-                    table, count, ids, input, intermediate, pal2_mask);
-            narrow_n1_pal1_kernel<width, latent, false, 16, 16, 4>
-                <<<dim3(latent / 16, selected), 64, 0, stream>>>(
-                    table, count, ids, intermediate, products, pal2_mask);
+    if constexpr (std::is_same_v<G, Nano>) {
+        if (table && pal2_mask) {
+            if (n == 1) {
+                // Single-token PAL1 decode: low-register fast path (Tile=32 Up, Tile=16 Down for both
+                // resident and sparse stages).
+                narrow_n1_pal1_kernel<latent, width, true, 32, 8, 4>
+                    <<<dim3(width / 32, routes), 128, 0, stream>>>(
+                        table, count, ids, input, intermediate, routes, pal2_mask);
+                narrow_n1_pal1_kernel<width, latent, false, 16, 16, 4>
+                    <<<dim3(latent / 16, routes), 64, 0, stream>>>(
+                        table, count, ids, intermediate, products, routes, pal2_mask);
+            } else {
+                launch_narrow.template operator()<true>();
+            }
         } else {
-            launch_narrow.template operator()<true>();
+            launch_narrow.template operator()<false>();
         }
     } else {
         launch_narrow.template operator()<false>();
@@ -1842,75 +2077,130 @@ bool simt_tier() {
     return tier != ops::DeviceTier::Ampere && tier != ops::DeviceTier::Blackwell;
 }
 
-std::size_t expert_workspace_bytes(int n) {
-    const int pairs        = n * selected;
-    const auto tier        = ops::current_device_tier();
+bool turing_tier() { return ops::current_device_tier() == ops::DeviceTier::Turing; }
+
+// Turing's part of the workspace after the routing: the factors of the tokens' input rows, then
+// those of the pairs' up products.
+std::size_t turing_bytes(int n, int pairs) {
+    return round256(std::size_t(n + pairs) * sizeof(int));
+}
+
+template <class G>
+std::size_t expert_workspace_bytes(int n, int routes) {
+    const int pairs = n * routes;
+    const auto tier = ops::current_device_tier();
     const std::size_t simt =
         simt_tier() ? std::size_t(simt_groups(pairs)) * sizeof(int2) + sizeof(int) : 0;
     const std::size_t ampere =
-        (tier == ops::DeviceTier::Ampere)
+        tier == ops::DeviceTier::Ampere
             ? std::size_t(ampere_up_tiles(pairs) + ampere_down_tiles(pairs)) * sizeof(int2) +
                   2 * sizeof(int)
             : 0;
     return round256(ops::gguf::moe_routing_bytes(experts, pairs)) +
-           std::max({ops::current_device_volta() ? volta_bytes(pairs) : std::size_t(0),
-                     round256(simt), round256(ampere)});
+           std::max({ops::current_device_volta() ? volta_bytes<G>(pairs) : std::size_t{0},
+                     round256(simt), round256(ampere),
+                     tier == ops::DeviceTier::Turing ? turing_bytes(n, pairs) : std::size_t{0}});
 }
 
+template <class G>
 void grouped_experts(const Layer& l, const void* const* table, int count, const int* ids,
                      const B* input, B* intermediate, B* products, void* workspace, int n,
-                     cudaStream_t stream, const std::uint32_t* pal2_mask) {
-    const int pairs = n * selected;
+                     int routes, cudaStream_t stream, bool fast,
+                     const std::uint32_t* pal2_mask) {
+    constexpr int latent = G::latent, width = G::width;
+    const int pairs = n * routes;
     const auto r    = ops::gguf::moe_sort_routes(ids, pairs, count, workspace, stream);
     const int slots = std::min(pairs, count);
+    // The fast raw-MXFP4 readers do not accept PAL's compressed representation.
+    if (fast && !pal2_mask && ops::current_device_fp8_mma()) {
+        e4m3_experts<G>(l, table, count, r.bounds, r.sorted, r.active, r.active_count, slots, input,
+                        intermediate, products, n, routes, stream);
+        return;
+    }
+    if (fast && !pal2_mask && ops::current_device_tier() == ops::DeviceTier::Ampere) {
+        i8_experts<G>(l, table, count, r.bounds, r.sorted, r.active, r.active_count, slots, input,
+                      intermediate, products, n, routes, stream);
+        return;
+    }
     if (table && !pal2_mask && ops::current_device_volta()) {
         auto* space = static_cast<std::byte*>(workspace) +
                       round256(ops::gguf::moe_routing_bytes(experts, pairs));
-        volta_experts(table, count, r, slots, input, intermediate, products, space, pairs, stream);
+        volta_experts<G>(table, count, r, slots, input, intermediate, products, space, pairs, routes,
+                         stream);
+        return;
+    }
+    if (turing_tier() && !pal2_mask) {
+        auto* factors = reinterpret_cast<int*>(
+            static_cast<std::byte*>(workspace) +
+            round256(ops::gguf::moe_routing_bytes(experts, pairs)));
+        factor_rows_kernel<latent><<<n, 256, 0, stream>>>(input, factors);
+        turing_grouped_kernel<latent, width, true>
+            <<<dim3(width / kRows, slots), kWarps * 32, 0, stream>>>(
+                l.w1, table, count, r.bounds, r.sorted, r.active, r.active_count, input, factors,
+                intermediate, routes);
+        factor_rows_kernel<width><<<pairs, 256, 0, stream>>>(intermediate, factors + n);
+        turing_grouped_kernel<width, latent, false>
+            <<<dim3(latent / kRows, slots), kWarps * 32, 0, stream>>>(
+                l.w2, table, count, r.bounds, r.sorted, r.active, r.active_count, intermediate,
+                factors + n, products, routes);
+        CUDA_CHECK(cudaGetLastError());
         return;
     }
     if (!simt_tier()) {
-        if (ops::current_device_tier() == ops::DeviceTier::Ampere) {
-            const int max_up = ampere_up_tiles(pairs, count);
-            const int max_dn = ampere_down_tiles(pairs, count);
-            auto* up_tiles   = reinterpret_cast<int2*>(
-                static_cast<std::byte*>(workspace) +
-                round256(ops::gguf::moe_routing_bytes(experts, pairs)));
-            auto* dn_tiles = up_tiles + max_up;
-            auto* up_cnt   = reinterpret_cast<int*>(dn_tiles + max_dn);
-            auto* dn_cnt   = up_cnt + 1;
-            build_ampere_tiles_kernel<<<1, 512, 0, stream>>>(r.bounds, count, up_tiles, up_cnt,
-                                                             dn_tiles, dn_cnt);
-            grouped_ampere_kernel<latent, width, true, 128, kAmperePairTile, 16, 2>
-                <<<dim3(width / 128, max_up), 16 * 32, 0, stream>>>(
-                    l.w1, table, count, r.sorted, up_tiles, up_cnt, input, intermediate,
-                    pal2_mask);
-            grouped_ampere_kernel<width, latent, false, 64, kAmperePairTile, 8, 3>
-                <<<dim3(latent / 64, max_dn), 8 * 32, 0, stream>>>(
-                    l.w2, table, count, r.sorted, dn_tiles, dn_cnt, intermediate, products,
-                    pal2_mask);
-        } else {
-            // Blackwell cp.async path (upstream PRs #1026 + #1030).
-            grouped_kernel<latent, width, true, 128, false>
+        // Raw and, on Nano, PAL experts take complementary readers of the same grouped geometry.
+        const auto run = [&]<bool Staged>() {
+            grouped_kernel<latent, width, true, 128, Staged>
                 <<<dim3(width / 128, slots), kWarps * 32, 0, stream>>>(
                     l.w1, table, count, r.bounds, r.sorted, r.active, r.active_count, input,
-                    intermediate, pal2_mask);
-            if (table && pal2_mask) {
-                grouped_pal2_kernel<latent, width, true, 128, false>
-                    <<<dim3(width / 128, slots), kWarps * 32, 0, stream>>>(
-                        l.w1, table, count, r.bounds, r.sorted, r.active, r.active_count, input,
-                        intermediate, pal2_mask);
+                    intermediate, routes, pal2_mask);
+            if constexpr (std::is_same_v<G, Nano>) {
+                if (table && pal2_mask) {
+                    grouped_pal2_kernel<latent, width, true, 128, Staged>
+                        <<<dim3(width / 128, slots), kWarps * 32, 0, stream>>>(
+                            l.w1, table, count, r.bounds, r.sorted, r.active, r.active_count, input,
+                            intermediate, routes, pal2_mask);
+                }
             }
-            grouped_kernel<width, latent, false, kRows, false>
+            grouped_kernel<width, latent, false, kRows, Staged>
                 <<<dim3(latent / kRows, slots), kWarps * 32, 0, stream>>>(
                     l.w2, table, count, r.bounds, r.sorted, r.active, r.active_count, intermediate,
-                    products, pal2_mask);
-            if (table && pal2_mask) {
-                grouped_pal2_kernel<width, latent, false, kRows, false>
-                    <<<dim3(latent / kRows, slots), kWarps * 32, 0, stream>>>(
-                        l.w2, table, count, r.bounds, r.sorted, r.active, r.active_count,
-                        intermediate, products, pal2_mask);
+                    products, routes, pal2_mask);
+            if constexpr (std::is_same_v<G, Nano>) {
+                if (table && pal2_mask) {
+                    grouped_pal2_kernel<width, latent, false, kRows, Staged>
+                        <<<dim3(latent / kRows, slots), kWarps * 32, 0, stream>>>(
+                            l.w2, table, count, r.bounds, r.sorted, r.active, r.active_count,
+                            intermediate, products, routes, pal2_mask);
+                }
             }
+        };
+        if (ops::current_device_tier() == ops::DeviceTier::Ampere) {
+            if constexpr (std::is_same_v<G, Nano>) {
+                const int max_up = ampere_up_tiles(pairs, count);
+                const int max_dn = ampere_down_tiles(pairs, count);
+                auto* up_tiles   = reinterpret_cast<int2*>(
+                    static_cast<std::byte*>(workspace) +
+                    round256(ops::gguf::moe_routing_bytes(experts, pairs)));
+                auto* dn_tiles = up_tiles + max_up;
+                auto* up_cnt   = reinterpret_cast<int*>(dn_tiles + max_dn);
+                auto* dn_cnt   = up_cnt + 1;
+                build_ampere_tiles_kernel<<<1, 512, 0, stream>>>(r.bounds, count, up_tiles, up_cnt,
+                                                                 dn_tiles, dn_cnt);
+                grouped_ampere_kernel<latent, width, true, 128, kAmperePairTile, 16, 2>
+                    <<<dim3(width / 128, max_up), 16 * 32, 0, stream>>>(
+                        l.w1, table, count, r.sorted, up_tiles, up_cnt, input, intermediate, routes,
+                        pal2_mask);
+                grouped_ampere_kernel<width, latent, false, 64, kAmperePairTile, 8, 3>
+                    <<<dim3(latent / 64, max_dn), 8 * 32, 0, stream>>>(
+                        l.w2, table, count, r.sorted, dn_tiles, dn_cnt, intermediate, products, routes,
+                        pal2_mask);
+            } else {
+                run.template operator()<true>();
+            }
+        } else if (ops::current_device_tier() == ops::DeviceTier::Blackwell) {
+            run.template operator()<false>();
+        } else {
+            run.template operator()<true>();
         }
     } else {
         const int most = simt_groups(pairs);
@@ -1919,11 +2209,27 @@ void grouped_experts(const Layer& l, const void* const* table, int count, const 
         auto* found    = reinterpret_cast<int*>(groups + most);
         simt_groups_kernel<<<1, 1024, 0, stream>>>(r.bounds, count, groups, found);
         grouped_simt_kernel<latent, width, true><<<dim3(width / kSimtRows, most), 128, 0, stream>>>(
-            l.w1, table, count, r.bounds, r.sorted, groups, found, input, intermediate, pal2_mask);
+            l.w1, table, count, r.bounds, r.sorted, groups, found, input, intermediate, routes,
+            pal2_mask);
         grouped_simt_kernel<width, latent, false><<<dim3(latent / kSimtRows, most), 128, 0, stream>>>(
-            l.w2, table, count, r.bounds, r.sorted, groups, found, intermediate, products, pal2_mask);
+            l.w2, table, count, r.bounds, r.sorted, groups, found, intermediate, products, routes,
+            pal2_mask);
     }
     CUDA_CHECK(cudaGetLastError());
 }
 
+#define NINFER_MISTRAL5_EXPERTS(G)                                                                  \
+    template void take_rows<G>(const void*, B*, const int*, const int*, const int*, int, int,       \
+                               cudaStream_t);                                                       \
+    template void gather_rows<G>(const B*, B*, const int*, int, int, int, int, cudaStream_t);       \
+    template void narrow_experts<G>(const Layer&, const void* const*, int, const int*, const B*,    \
+                                    B*, B*, int, int, cudaStream_t, bool, const std::uint32_t*,     \
+                                    int*);                                                          \
+    template std::size_t expert_workspace_bytes<G>(int, int);                                       \
+    template void grouped_experts<G>(const Layer&, const void* const*, int, const int*,             \
+                                     const B*, B*, B*, void*, int, int, cudaStream_t, bool,         \
+                                     const std::uint32_t*);
+NINFER_MISTRAL5_EXPERTS(Nano)
+NINFER_MISTRAL5_EXPERTS(Flash)
+#undef NINFER_MISTRAL5_EXPERTS
 } // namespace ninfer::models::mistral5::kernels

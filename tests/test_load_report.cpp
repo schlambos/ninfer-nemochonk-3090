@@ -129,11 +129,17 @@ int main() {
     sample.stats.experts.ahead_landed = 4;
     sample.stats.experts.bank_wait_ns = 42;
     sample.stats.respell_gap_tokens = 7;
+    sample.speculative = {60, 42, 20};
     const Json stats = Json::parse(make_stats_report(capacity, sample));
     failures += check(stats.at("experts").at("ahead_landed") == 4 &&
                           stats.at("experts").at("bank_wait_ns") == 42 &&
                           stats.at("counters").at("respell_gap_tokens") == 7,
                       "stats report lost expert or respell counters");
+    failures += check(stats.at("speculative").at("drafted_tokens") == 60 &&
+                          stats.at("speculative").at("accepted_tokens") == 42 &&
+                          stats.at("speculative").at("rounds") == 20 &&
+                          !Json::parse(make_load_report(capacity, sample)).contains("speculative"),
+                      "completed draft totals are stats-only");
     failures += check(stats.at("object") == "ninfer.stats" &&
                           stats.at("capacity") == report.at("capacity") &&
                           stats.at("requests").at("admitted") == 6 &&

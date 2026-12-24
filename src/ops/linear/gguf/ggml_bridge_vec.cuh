@@ -82,6 +82,9 @@ bool cooperative_loads(int width) {
             if (width > 4) { return false; }
         }
     }
+    if constexpr (type == GGML_TYPE_Q5_K && Family == VectorFamily::Dense) {
+        return device_route_schedule("gguf_vector/q5_k", width) == "cooperative";
+    }
     if constexpr (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q6_K) {
         constexpr bool q4 = type == GGML_TYPE_Q4_K;
         constexpr std::string_view key = Family == VectorFamily::Dense
@@ -236,6 +239,40 @@ __device__ __forceinline__ void iq4_inputs(int* a) {
 
 __device__ __forceinline__ int iq4_dot(const int* w, const int* h, const int* a) {
     return dot4(h + 4, a + 4, dot4(w + 4, a + 4, dot4(h, a, dot4(w, a, 0))));
+}
+
+// Adapted from upstream iamwavecut/ninfer-all (6803c7772e): exact dynamic SMEM budget from compiled kernel.
+class SharedRoom {
+public:
+    std::size_t of(const void* kernel) {
+        int device = 0;
+        check(cudaGetDevice(&device), "device");
+        std::call_once(once_.at(std::size_t(device)), [&] {
+            cudaFuncAttributes attributes{};
+            check(cudaFuncGetAttributes(&attributes, kernel), "kernel attributes");
+            const std::size_t limit = device_facts().shared_per_block_optin,
+                              own   = std::size_t(attributes.sharedSizeBytes);
+            room_[std::size_t(device)] = limit > own ? limit - own : 0;
+        });
+        return room_[std::size_t(device)];
+    }
+
+private:
+    std::array<std::size_t, 16> room_{};
+    std::array<std::once_flag, 16> once_;
+};
+
+// Adapted from Basalt-Ada (6ba3be40, src/kernels/cuda/iq_kernels_vecdot.cuh): branchless 2-prmt
+// E2M1 doubled signed bytes (zero LUT/constant-memory loads, exact match to kvalues_mxfp4).
+__device__ __forceinline__ std::uint32_t mx4_four(std::uint32_t x) {
+    std::uint32_t a, b;
+    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(a) : "r"(0x8281807fu), "r"(0x8b878583u), "r"(x));
+    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(b) : "r"(0x7d7e7f7fu), "r"(0x74787a7cu), "r"(x ^ 0x8888u));
+    return a + b - 0x7f7f7f7fu;
+}
+__device__ __forceinline__ int2 mx4_signed_pair(std::uint32_t word) {
+    const std::uint32_t a = mx4_four(word), b = mx4_four(word >> 16);
+    return make_int2(__byte_perm(a, b, 0x6420), __byte_perm(a, b, 0x7531));
 }
 
 // dot() is the contribution of one slice to one column: d and sum are the column's slice scale and
@@ -416,6 +453,7 @@ template <class D, bool Cooperative = false>
 __device__ __forceinline__ void decode_words(const std::uint8_t* b, int sub,
                                              const std::uint32_t* table, Slice& s) {
     if constexpr (Cooperative && (std::is_same_v<D, Decoder<GGML_TYPE_Q4_K>> ||
+                                  std::is_same_v<D, Decoder<GGML_TYPE_Q5_K>> ||
                                   std::is_same_v<D, Decoder<GGML_TYPE_Q6_K>>)) {
         D::template decode<true>(b, sub, table, s);
     } else {
@@ -495,8 +533,7 @@ struct Decoder<GGML_TYPE_MXFP4> {
         for (int i = 0; i < 5; ++i) { word[i] = w[i]; }
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
-            const int2 v = get_int_from_table_16(int(__funnelshift_r(word[j], word[j + 1], skew)),
-                                                 kvalues_mxfp4);
+            const int2 v = mx4_signed_pair(__funnelshift_r(word[j], word[j + 1], skew));
             s.w[j]       = v.x;
             s.w[j + 4]   = v.y;
         }
@@ -532,6 +569,22 @@ struct Decoder<GGML_TYPE_NVFP4> {
     __device__ __forceinline__ static float dot(const Slice& s, const int* a, float d, float) {
         return __fmul_rn(d, __fadd_rn(__fmul_rn(s.f[0], float(dot4(s.w, a, 0))),
                                       __fmul_rn(s.f[1], float(dot4(s.w + 4, a + 4, 0)))));
+    }
+};
+
+// Branchless 2-prmt NVFP4 decoder for low-register kernels (moe_rows1_kernel: +3.8% to +11.7% on sm_89).
+struct FastNvfp4 : Decoder<GGML_TYPE_NVFP4> {
+    __device__ __forceinline__ static void decode(const std::uint8_t* b, int u,
+                                                  const std::uint32_t*, Slice& s) {
+        const std::uint32_t d = u32_a4(b);
+        s.f[0]                = ue4m3_half(d >> (16 * u));
+        s.f[1]                = ue4m3_half(d >> (16 * u + 8));
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int2 v                 = mx4_signed_pair(u32_a4(b + 4 + 16 * u + 4 * k));
+            s.w[4 * (k / 2) + k % 2]     = v.x;
+            s.w[4 * (k / 2) + 2 + k % 2] = v.y;
+        }
     }
 };
 
@@ -617,6 +670,7 @@ template <>
 struct Decoder<GGML_TYPE_Q5_K> {
     static constexpr int kBlockElems = 256, kBlockBytes = 176, kTableWords = 0;
     __device__ static const std::uint32_t* table() { return nullptr; }
+    template <bool Cooperative = false>
     __device__ __forceinline__ static void decode(const std::uint8_t* b, int u,
                                                   const std::uint32_t*, Slice& s) {
         const float2 dm = __half22float2(*reinterpret_cast<const half2*>(b));
@@ -624,15 +678,32 @@ struct Decoder<GGML_TYPE_Q5_K> {
         scale_min_k4(b + 4, u, sc, m);
         s.f[0]          = dm.x * float(sc);
         s.f[1]          = dm.y * float(m);
-        const uint4* qh = reinterpret_cast<const uint4*>(b + 16);
         const uint4* ql = reinterpret_cast<const uint4*>(b + 48 + 32 * (u / 2));
-        const uint4 h0 = qh[0], h1 = qh[1], l0 = ql[0], l1 = ql[1];
-        const std::uint32_t hv[8] = {h0.x, h0.y, h0.z, h0.w, h1.x, h1.y, h1.z, h1.w};
-        const std::uint32_t lv[8] = {l0.x, l0.y, l0.z, l0.w, l1.x, l1.y, l1.z, l1.w};
         const int shift = 4 * (u & 1);
+        if constexpr (Cooperative) {
+            const unsigned mask      = 0xFFu << (threadIdx.x & 24);
+            const std::uint32_t my_h = reinterpret_cast<const std::uint32_t*>(b + 16)[u];
+            const uint4 own          = ql[u & 1];
+            const std::uint32_t own_v[4] = {own.x, own.y, own.z, own.w};
 #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            s.w[i] = int(((lv[i] >> shift) & 0x0F0F0F0Fu) | (((hv[i] >> u) << 4) & 0x10101010u));
+            for (int i = 0; i < 4; ++i) {
+                const std::uint32_t p  = __shfl_xor_sync(mask, own_v[i], 1, 8);
+                const std::uint32_t w0 = (u & 1) ? p : own_v[i];
+                const std::uint32_t w1 = (u & 1) ? own_v[i] : p;
+                const std::uint32_t h0 = __shfl_sync(mask, my_h, i, 8);
+                const std::uint32_t h1 = __shfl_sync(mask, my_h, i + 4, 8);
+                s.w[i]     = int(((w0 >> shift) & 0x0F0F0F0Fu) | (((h0 >> u) << 4) & 0x10101010u));
+                s.w[i + 4] = int(((w1 >> shift) & 0x0F0F0F0Fu) | (((h1 >> u) << 4) & 0x10101010u));
+            }
+        } else {
+            const uint4* qh           = reinterpret_cast<const uint4*>(b + 16);
+            const uint4 h0 = qh[0], h1 = qh[1], l0 = ql[0], l1 = ql[1];
+            const std::uint32_t hv[8] = {h0.x, h0.y, h0.z, h0.w, h1.x, h1.y, h1.z, h1.w};
+            const std::uint32_t lv[8] = {l0.x, l0.y, l0.z, l0.w, l1.x, l1.y, l1.z, l1.w};
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                s.w[i] = int(((lv[i] >> shift) & 0x0F0F0F0Fu) | (((hv[i] >> u) << 4) & 0x10101010u));
+            }
         }
     }
     __device__ __forceinline__ static float dot(const Slice& s, const int* a, float d, float sum) {
@@ -672,10 +743,23 @@ struct Decoder<GGML_TYPE_Q6_K> {
                 }
             }
         } else {
+            const auto at_l        = reinterpret_cast<std::uintptr_t>(ql);
+            const auto at_h        = reinterpret_cast<std::uintptr_t>(qh);
+            const auto* wl         = reinterpret_cast<const std::uint32_t*>(at_l & ~std::uintptr_t(3));
+            const auto* wh         = reinterpret_cast<const std::uint32_t*>(at_h & ~std::uintptr_t(3));
+            const unsigned shift   = unsigned(at_l & 3) * 8; // ql and qh are 32-byte multiples from b
+            std::uint32_t rl[9], rh[9];
+#pragma unroll
+            for (int i = 0; i < 9; ++i) {
+                rl[i] = wl[i];
+                rh[i] = wh[i];
+            }
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
-                const std::uint32_t v = ((u32_a2(ql + 4 * i) >> (4 * (q >> 1))) & 0x0F0F0F0Fu) |
-                                        (((u32_a2(qh + 4 * i) >> (2 * q)) << 4) & 0x30303030u);
+                const std::uint32_t l = __funnelshift_r(rl[i], rl[i + 1], shift);
+                const std::uint32_t r = __funnelshift_r(rh[i], rh[i + 1], shift);
+                const std::uint32_t v = ((l >> (4 * (q >> 1))) & 0x0F0F0F0Fu) |
+                                        (((r >> (2 * q)) << 4) & 0x30303030u);
                 // v - 32 per byte, v in [0, 64): flip the high bits by whether v is below 32.
                 s.w[i] = int(v ^ 0xE0E0E0E0u ^ ((v & 0x20202020u) * 6u));
             }
@@ -968,10 +1052,15 @@ inline constexpr bool kSpreadForm = type != GGML_TYPE_Q2_K && type != GGML_TYPE_
 // each group as a launch of T columns takes it (the last group's missing columns read the last
 // column and store nothing), so every column keeps the bits of a call of up to T columns and the
 // weight rows come from memory once.
+// Gather: output row r reads stored row p.row_map[r] (VecArgs::row_map). Only the gathering
+// kernels (launch_gathered) read the map: in the others it would cost registers (the static-K
+// IQ3_S kernel at K = 17408 and eight columns went from 183 to 250 a thread and ran 65% longer on
+// an RTX 3090).
 template <ggml_type type, int T, bool Fused, int KS, bool Cooperative, int Rows = 2,
-          class D = Decoder<type>, bool Wide = false, int Warps = kVecWarps>
+          class D = Decoder<type>, bool Wide = false, int Warps = kVecWarps, bool Gather = false>
 __device__ __forceinline__ void vec_rows(const VecArgs& p, int block, int blocks,
                                          const std::uint32_t* table) {
+    static_assert(!(Gather && Fused), "a fused product takes no row map");
     constexpr int kPerBlock = D::kBlockElems / 32;
     constexpr int kRows     = Fused ? 2 : Rows;
     const int warp   = threadIdx.x >> 5;
@@ -990,7 +1079,12 @@ __device__ __forceinline__ void vec_rows(const VecArgs& p, int block, int blocks
         } else {
 #pragma unroll
             for (int r = 0; r < kRows; ++r) {
-                rowb[r] = p.weight + std::int64_t(min(row0 + r, p.rows - 1)) * p.row_bytes;
+                const int row = min(row0 + r, p.rows - 1);
+                if constexpr (Gather) {
+                    rowb[r] = p.weight + std::int64_t(p.row_map[row]) * p.row_bytes;
+                } else {
+                    rowb[r] = p.weight + std::int64_t(row) * p.row_bytes;
+                }
             }
         }
         const int width = Wide ? p.columns : T;
@@ -1013,6 +1107,7 @@ __device__ __forceinline__ void vec_rows(const VecArgs& p, int block, int blocks
                 const int4 v0 = q[0], v1 = q[1];
                 a[j][0] = v0.x; a[j][1] = v0.y; a[j][2] = v0.z; a[j][3] = v0.w;
                 a[j][4] = v1.x; a[j][5] = v1.y; a[j][6] = v1.z; a[j][7] = v1.w;
+                order_inputs<D>(a[j]);
             }
         };
         const auto slice = [&](int it) {
@@ -1024,9 +1119,19 @@ __device__ __forceinline__ void vec_rows(const VecArgs& p, int block, int blocks
                 Slice sl;
                 const auto* block =
                     rowb[r] + lane_offset + std::int64_t(32 / kPerBlock) * it * D::kBlockBytes;
-                decode_words<D, Cooperative>(block, sub, table, sl);
+                if constexpr (code_ordered<D>) {
+                    D::decode_o(block, sub, sl);
+                } else {
+                    decode_words<D, Cooperative>(block, sub, table, sl);
+                }
 #pragma unroll
-                for (int j = 0; j < T; ++j) { acc[r][j] += D::dot(sl, a[j], d[j], sum[j]); }
+                for (int j = 0; j < T; ++j) {
+                    if constexpr (code_ordered<D>) {
+                        acc[r][j] += D::dot_o(sl, a[j], d[j]);
+                    } else {
+                        acc[r][j] += D::dot(sl, a[j], d[j], sum[j]);
+                    }
+                }
             }
         };
         if constexpr (KS != 0) {
@@ -1054,10 +1159,20 @@ __device__ __forceinline__ void vec_rows(const VecArgs& p, int block, int blocks
                     for (int r = 1; r < kRows; ++r) {
                         if (item >= r * rem) { tail_row = rowb[r]; }
                     }
-                    decode_words<D, false>(tail_row + std::int64_t(s / kPerBlock) * D::kBlockBytes,
-                                           s % kPerBlock, table, sl);
+                    const auto* tb = tail_row + std::int64_t(s / kPerBlock) * D::kBlockBytes;
+                    if constexpr (code_ordered<D>) {
+                        D::decode_o(tb, s % kPerBlock, sl);
+                    } else {
+                        decode_words<D, false>(tb, s % kPerBlock, table, sl);
+                    }
 #pragma unroll
-                    for (int j = 0; j < T; ++j) { tail[j] = D::dot(sl, a[j], d[j], sum[j]); }
+                    for (int j = 0; j < T; ++j) {
+                        if constexpr (code_ordered<D>) {
+                            tail[j] = D::dot_o(sl, a[j], d[j]);
+                        } else {
+                            tail[j] = D::dot(sl, a[j], d[j], sum[j]);
+                        }
+                    }
                 }
 #pragma unroll
                 for (int r = 0; r < kRows; ++r) {
@@ -1116,7 +1231,7 @@ inline bool prefetch_dependent(cudaStream_t stream) { return ninfer::pdl::arch_d
 
 // A dependent launch's weight lines before it waits (sm_90+): the rows the warp takes first, read
 // into L2 while the kernel before it finishes. The weight is immutable; the reads change nothing.
-template <bool Fused, int Rows, int Warps = kVecWarps>
+template <bool Fused, int Rows, int Warps = kVecWarps, bool Gather = false>
 __device__ __forceinline__ void prefetch_first_rows(const VecArgs& p, int block) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -1124,7 +1239,8 @@ __device__ __forceinline__ void prefetch_first_rows(const VecArgs& p, int block)
     if (row0 >= p.rows) { return; }
 #    pragma unroll
     for (int r = 0; r < (Fused ? 2 : Rows); ++r) {
-        const int row = Fused ? (r == 0 ? row0 : p.rows + row0) : min(row0 + r, p.rows - 1);
+        int row = Fused ? (r == 0 ? row0 : p.rows + row0) : min(row0 + r, p.rows - 1);
+        if constexpr (Gather) { row = p.row_map[row]; }
         const std::uint8_t* base = p.weight + std::int64_t(row) * p.row_bytes;
         for (std::int64_t o = std::int64_t(lane) * 128; o < p.row_bytes; o += 32 * 128) {
             asm volatile("prefetch.global.L2 [%0];" ::"l"(base + o));
@@ -1134,9 +1250,9 @@ __device__ __forceinline__ void prefetch_first_rows(const VecArgs& p, int block)
 }
 
 template <ggml_type type, int T, bool Fused, int KS, bool Cooperative = false, int Rows = 2,
-          class D = Decoder<type>, bool Wide = false, int Warps = kVecWarps>
+          class D = Decoder<type>, bool Wide = false, int Warps = kVecWarps, bool Gather = false>
 __launch_bounds__(Warps * 32) __global__ void kernel(VecArgs p) {
-    if (p.prefetch) { prefetch_first_rows<Fused, Rows, Warps>(p, int(blockIdx.x)); }
+    if (p.prefetch) { prefetch_first_rows<Fused, Rows, Warps, Gather>(p, int(blockIdx.x)); }
     ninfer::pdl::arch_enter();
     constexpr int kTable = D::kTableWords > 0 ? D::kTableWords : 4;
     __shared__ __align__(16) std::uint32_t table[kTable];
@@ -1145,8 +1261,8 @@ __launch_bounds__(Warps * 32) __global__ void kernel(VecArgs p) {
         for (int i = threadIdx.x; i < D::kTableWords; i += Warps * 32) { table[i] = src[i]; }
         __syncthreads();
     }
-    vec_rows<type, T, Fused, KS, Cooperative, Rows, D, Wide, Warps>(p, blockIdx.x, gridDim.x,
-                                                                    table);
+    vec_rows<type, T, Fused, KS, Cooperative, Rows, D, Wide, Warps, Gather>(p, blockIdx.x,
+                                                                            gridDim.x, table);
 }
 
 // Up to kMaxVecJobs products of one K (KS, or the runtime K when KS is 0) in one launch: blocks
@@ -1179,17 +1295,18 @@ __launch_bounds__(kVecWarps * 32) __global__ void jobs_kernel(VecJobs p) {
     }
     if (job.prefetch) { prefetch_first_rows<false, Rows>(job, b - first); }
     ninfer::pdl::arch_enter();
-    vec_rows<type, T, false, KS, Cooperative, Rows, Decoder<type>, Wide>(job, b - first,
-                                                                        last - first, table);
+    using JD = std::conditional_t<type == GGML_TYPE_Q8_0, AlignedQ8, Decoder<type>>;
+    vec_rows<type, T, false, KS, Cooperative, Rows, JD, Wide>(job, b - first,
+                                                              last - first, table);
 }
 
 template <ggml_type type, int T, bool Fused, int KS, bool Cooperative = false, int Rows = 2,
-          class D = Decoder<type>, bool Wide = false, int Warps = kVecWarps>
+          class D = Decoder<type>, bool Wide = false, int Warps = kVecWarps, bool Gather = false>
 void launch(const VecArgs& args, cudaStream_t stream) {
     static const int resident = [] {
         int blocks = 0;
         check(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-                  &blocks, kernel<type, T, Fused, KS, Cooperative, Rows, D, Wide, Warps>,
+                  &blocks, kernel<type, T, Fused, KS, Cooperative, Rows, D, Wide, Warps, Gather>,
                   Warps * 32, 0),
               "vector occupancy");
         return std::max(blocks, 1);
@@ -1199,9 +1316,41 @@ void launch(const VecArgs& args, cudaStream_t stream) {
     const int blocks    = std::min(groups, resident * device_facts().sm_count);
     VecArgs a           = args;
     a.prefetch          = prefetch_dependent(stream);
-    ninfer::pdl::launch_arch(blocks, Warps * 32, 0, stream,
-                             kernel<type, T, Fused, KS, Cooperative, Rows, D, Wide, Warps>, a);
+    ninfer::pdl::launch_arch(
+        blocks, Warps * 32, 0, stream,
+        kernel<type, T, Fused, KS, Cooperative, Rows, D, Wide, Warps, Gather>, a);
     check(cudaGetLastError(), "vector product launch");
+}
+
+// A product with an output-row gather (VecArgs::row_map): the runtime-K kernel of the call's
+// columns up to eight, and the wide form of eight columns at a time for more, which leaves a short
+// group's missing columns out; each column keeps the bits of a call of that column alone. The wide
+// form computes the missing columns of a shorter call: Qwen4-35B-A3B's DFlash2 drafts read four
+// columns of a Q5_K head's 131,072 rows in 289.5 us a call that way on an RTX 3090, in 229.5 us with
+// the four-column kernel, and in 221.6 us from a contiguous copy of the rows.
+template <ggml_type type, bool Cooperative>
+void launch_gathered(const VecArgs& args, int columns, cudaStream_t stream) {
+    using D          = Decoder<type>;
+    const auto exact = [&]<int T>() {
+        launch<type, T, false, 0, Cooperative, 2, D, false, kVecWarps, true>(args, stream);
+    };
+    switch (columns) {
+    case 1: return exact.template operator()<1>();
+    case 2: return exact.template operator()<2>();
+    case 3: return exact.template operator()<3>();
+    case 4: return exact.template operator()<4>();
+    case 5: return exact.template operator()<5>();
+    case 6: return exact.template operator()<6>();
+    case 7: return exact.template operator()<7>();
+    case 8: return exact.template operator()<8>();
+    default: break;
+    }
+    if (columns < 1 || columns > kWideVectorColumns) {
+        throw std::invalid_argument("gguf vector product: columns must be 1..64");
+    }
+    VecArgs wide = args;
+    wide.columns = columns;
+    launch<type, 8, false, 0, Cooperative, 2, D, true, kVecWarps, true>(wide, stream);
 }
 
 // Whether a product of width k takes its static-K kernel on the current device: below sm_90 the
@@ -1264,17 +1413,27 @@ void launch_k(const VecArgs& args, cudaStream_t stream) {
             break;
         }
     }
-    // The format schedule covers single, unfused products of up to eight columns only.
-    if constexpr (type == GGML_TYPE_Q8_0 && !Fused && !Wide) {
+    // The format schedules cover single products of up to eight columns (unfused and fused).
+    if constexpr (type == GGML_TYPE_Q8_0 && !Wide) {
         if (device_facts().cc < 900) {
-            const auto schedule = device_route_schedule("gguf_vector/q8_0", T);
+            const auto schedule = device_route_schedule(
+                Fused ? "gguf_vector_fused/q8_0" : "gguf_vector/q8_0", T);
             if (schedule == "w1") {
-                return launch<type, T, false, 0, Cooperative, 2, D, false, 1>(args, stream);
+                return launch<type, T, Fused, 0, Cooperative, 2, D, false, 1>(args, stream);
             }
             if (schedule == "aligned_w1" &&
                 (reinterpret_cast<std::uintptr_t>(args.weight) & 1) == 0 &&
                 (args.row_bytes & 1) == 0) {
-                return launch<type, T, false, 0, Cooperative, 2, AlignedQ8, false, 1>(args, stream);
+                return launch<type, T, Fused, 0, Cooperative, 2, AlignedQ8, false, 1>(args, stream);
+            }
+        }
+    }
+    if constexpr ((type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q5_0) && !Wide) {
+        if (device_facts().cc < 900) {
+            constexpr std::string_view key =
+                type == GGML_TYPE_Q4_0 ? "gguf_vector/q4_0" : "gguf_vector/q5_0";
+            if (device_route_schedule(key, T) == "w1") {
+                return launch<type, T, Fused, 0, Cooperative, 2, D, false, 1>(args, stream);
             }
         }
     }
@@ -1287,11 +1446,191 @@ void launch_k(const VecArgs& args, cudaStream_t stream) {
         default: break;
         }
     }
+    if constexpr (type == GGML_TYPE_Q8_0 && T <= 3) {
+        if ((reinterpret_cast<std::uintptr_t>(args.weight) & 1) == 0 && (args.row_bytes & 1) == 0) {
+            return launch<type, T, Fused, 0, Cooperative, 2, AlignedQ8, Wide>(args, stream);
+        }
+    }
     launch<type, T, Fused, 0, Cooperative, 2, D, Wide>(args, stream);
+}
+
+// Adapted from Basalt-Ada (6ba3be40, src/kernels/cuda/native_mmvq_wide_q80.cu & native_mmvq_wide_common.cuh):
+// Exact-tree INT8 Tensor-Core MMA (mma.sync.aligned.m16n8k32.s8) for Q8_0 dense products.
+// Warp wp owns lanes {wp, wp+16, wp+8, wp+24}, folding r16[wp] = s[wp] + s[wp+16] and
+// r16[wp+8] = s[wp+8] + s[wp+24] directly into s_part[16][SLOTS] (half SMEM -> 32 KiB for NTILES=4,
+// 2 blocks/SM on sm_89!), then completing the exact XOR butterfly (8, 4, 2, 1) -> memcmp == 0.
+template <int NTILES>
+__device__ __forceinline__ void q80_mma_body(const VecArgs& p, int ncols, int row0, int c0,
+                                             float* s_part) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    constexpr int SLOTS = 128 * NTILES;
+    const int wp = int(threadIdx.x >> 5), lane = int(threadIdx.x & 31);
+    const int g = lane >> 2, t = lane & 3;
+    const int nc     = min(8 * NTILES, ncols - c0);
+    const int k      = p.k;
+    const int slices = k / 32;
+    const std::uint8_t* wa = p.weight + std::int64_t(min(row0 + g, p.rows - 1)) * p.row_bytes;
+    const std::uint8_t* wb = p.weight + std::int64_t(min(row0 + g + 8, p.rows - 1)) * p.row_bytes;
+    const auto mma_s8 = [](int (&d)[4], std::uint32_t a0, std::uint32_t a1, std::uint32_t a2,
+                           std::uint32_t a3, std::uint32_t b0, std::uint32_t b1) {
+        asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};\n"
+            : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
+            : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(0));
+    };
+    // Order: (wp, wp+16) -> s_part[wp]; (wp+8, wp+24) -> s_part[wp+8].
+    constexpr int kOrder[4] = {0, 2, 1, 3};
+#pragma unroll
+    for (int step = 0; step < 4; ++step) {
+        const int yy = kOrder[step];
+        const int L  = 8 * yy + wp;
+        float acc[NTILES][4];
+#pragma unroll
+        for (int nt = 0; nt < NTILES; ++nt) {
+            acc[nt][0] = acc[nt][1] = acc[nt][2] = acc[nt][3] = 0.0f;
+        }
+        for (int s = L; s < slices; s += 32) {
+            const std::uint8_t* ba = wa + std::int64_t(s) * 34;
+            const std::uint8_t* bb = wb + std::int64_t(s) * 34;
+            const std::uint32_t a0 = u32_a2(ba + 2 + 4 * t);
+            const std::uint32_t a2 = u32_a2(ba + 18 + 4 * t);
+            const std::uint32_t a1 = u32_a2(bb + 2 + 4 * t);
+            const std::uint32_t a3 = u32_a2(bb + 18 + 4 * t);
+            const float da = half_at(ba), db = half_at(bb);
+#pragma unroll
+            for (int nt = 0; nt < NTILES; ++nt) {
+                const int cb = c0 + 8 * nt;
+                if (cb >= ncols) { continue; }
+                const int cg = cb + g;
+                std::uint32_t b0 = 0u, b1 = 0u;
+                if (cg < ncols) {
+                    const auto* q = reinterpret_cast<const std::uint32_t*>(
+                        p.qs + std::int64_t(cg) * k + 32 * s);
+                    b0 = __ldg(q + t);
+                    b1 = __ldg(q + 4 + t);
+                }
+                const float dx0 = __low2float(
+                    p.ds[std::int64_t(min(cb + 2 * t, ncols - 1)) * slices + s]);
+                const float dx1 = __low2float(
+                    p.ds[std::int64_t(min(cb + 2 * t + 1, ncols - 1)) * slices + s]);
+                int si[4];
+                mma_s8(si, a0, a1, a2, a3, b0, b1);
+                acc[nt][0] = __fadd_rn(acc[nt][0], cpu_product(da, dx0, si[0]));
+                acc[nt][1] = __fadd_rn(acc[nt][1], cpu_product(da, dx1, si[1]));
+                acc[nt][2] = __fadd_rn(acc[nt][2], cpu_product(db, dx0, si[2]));
+                acc[nt][3] = __fadd_rn(acc[nt][3], cpu_product(db, dx1, si[3]));
+            }
+        }
+        const int dst_row = (yy & 1) * 8 + wp;
+        const bool fold   = (yy >= 2);
+#pragma unroll
+        for (int nt = 0; nt < NTILES; ++nt) {
+            if (c0 + 8 * nt >= ncols) { continue; }
+#pragma unroll
+            for (int f = 0; f < 4; ++f) {
+                const int slot = (nt * 4 + f) * 32 + lane;
+                const int idx  = dst_row * SLOTS + slot;
+                s_part[idx]    = fold ? __fadd_rn(s_part[idx], acc[nt][f]) : acc[nt][f];
+            }
+        }
+    }
+    __syncthreads();
+    for (int slot = int(threadIdx.x); slot < SLOTS; slot += 256) {
+        const int l    = slot & 31;
+        const int f    = (slot >> 5) & 3;
+        const int nt   = slot >> 7;
+        const int row  = (l >> 2) + 8 * (f >> 1);
+        const int lcol = 8 * nt + 2 * (l & 3) + (f & 1);
+        if (lcol < nc && row0 + row < p.rows) {
+            float r8[8], r4[4];
+#pragma unroll
+            for (int L = 0; L < 8; ++L) {
+                r8[L] = s_part[L * SLOTS + slot] + s_part[(L + 8) * SLOTS + slot];
+            }
+#pragma unroll
+            for (int L = 0; L < 4; ++L) { r4[L] = r8[L] + r8[L + 4]; }
+            const float val = (r4[0] + r4[2]) + (r4[1] + r4[3]);
+            vec_store(p.out, row0 + row, c0 + lcol, val);
+        }
+    }
+#endif
+}
+
+template <int NTILES>
+__global__ void __launch_bounds__(256, NTILES <= 2 ? 3 : 2)
+    q80_mma_wide_kernel(VecArgs p, int ncols) {
+    ninfer::pdl::arch_enter();
+    extern __shared__ float s_part[];
+    q80_mma_body<NTILES>(p, ncols, int(blockIdx.x) * 16, int(blockIdx.y) * (8 * NTILES), s_part);
+}
+
+template <int NTILES>
+__global__ void __launch_bounds__(256, NTILES <= 2 ? 3 : 2)
+    q80_mma_jobs_kernel(VecJobs p, int ncols) {
+    ninfer::pdl::arch_enter();
+    extern __shared__ float s_part[];
+    const int b = int(blockIdx.x);
+    int j       = 0;
+#pragma unroll
+    for (int i = 1; i < kMaxVecJobs; ++i) {
+        if (i < p.count && b >= p.first[i]) { j = i; }
+    }
+    VecArgs job = p.job[0];
+    int first   = p.first[0];
+#pragma unroll
+    for (int i = 1; i < kMaxVecJobs; ++i) {
+        if (i == j) {
+            job   = p.job[i];
+            first = p.first[i];
+        }
+    }
+    q80_mma_body<NTILES>(job, ncols, (b - first) * 16, int(blockIdx.y) * (8 * NTILES), s_part);
+}
+
+template <int NTILES>
+bool launch_q80_mma(const VecArgs& args, int columns, cudaStream_t stream) {
+    constexpr std::size_t kBytes = std::size_t(16) * std::size_t(128 * NTILES) * sizeof(float);
+    const auto kernel            = q80_mma_wide_kernel<NTILES>;
+    static SharedRoom room;
+    if (kBytes > room.of(reinterpret_cast<const void*>(kernel))) { return false; }
+    const unsigned gx = unsigned((args.rows + 15) / 16);
+    const unsigned gy = unsigned((columns + 8 * NTILES - 1) / (8 * NTILES));
+    if (gy > 65535u) { return false; }
+    ninfer::pdl::launch_arch(dim3(gx, gy, 1), 256, kBytes, stream, kernel, args, columns);
+    check(cudaGetLastError(), "q80 mma launch");
+    return true;
+}
+
+template <int NTILES>
+bool launch_q80_mma_jobs(const VecJobs& args, int columns, cudaStream_t stream) {
+    constexpr std::size_t kBytes = std::size_t(16) * std::size_t(128 * NTILES) * sizeof(float);
+    const auto kernel            = q80_mma_jobs_kernel<NTILES>;
+    static SharedRoom room;
+    if (kBytes > room.of(reinterpret_cast<const void*>(kernel))) { return false; }
+    VecJobs part = args;
+    part.first[0] = 0;
+    for (int i = 0; i < part.count; ++i) {
+        part.first[i + 1] = part.first[i] + (part.job[i].rows + 15) / 16;
+    }
+    const unsigned gx = unsigned(part.first[part.count]);
+    const unsigned gy = unsigned((columns + 8 * NTILES - 1) / (8 * NTILES));
+    if (gx == 0 || gy > 65535u) { return false; }
+    ninfer::pdl::launch_arch(dim3(gx, gy, 1), 256, kBytes, stream, kernel, part, columns);
+    check(cudaGetLastError(), "q80 mma jobs launch");
+    return true;
 }
 
 template <ggml_type type, bool Fused, bool Cooperative = false>
 void launch_columns(const VecArgs& args, int columns, cudaStream_t stream) {
+    if constexpr (type == GGML_TYPE_Q8_0 && !Fused) {
+        if (device_facts().cc >= 800 && args.k % 32 == 0 && args.row_map == nullptr) {
+            if (columns > 16 && launch_q80_mma<4>(args, columns, stream)) { return; }
+            if (columns > 8 && launch_q80_mma<2>(args, columns, stream)) { return; }
+            if (columns >= 5 && columns <= 8 && (args.k / 32) % 32 != 0 &&
+                launch_q80_mma<1>(args, columns, stream)) {
+                return;
+            }
+        }
+    }
     switch (columns) {
     case 1: return launch_k<type, 1, Fused, Cooperative>(args, stream);
     case 2: return launch_k<type, 2, Fused, Cooperative>(args, stream);
@@ -1422,6 +1761,16 @@ void jobs_k(const VecJobs& args, cudaStream_t stream) {
 
 template <ggml_type type, bool Cooperative>
 void jobs_columns(const VecJobs& args, int columns, cudaStream_t stream) {
+    if constexpr (type == GGML_TYPE_Q8_0) {
+        if (device_facts().cc >= 800 && args.count > 0 && args.job[0].k % 32 == 0) {
+            if (columns > 16 && launch_q80_mma_jobs<4>(args, columns, stream)) { return; }
+            if (columns > 8 && launch_q80_mma_jobs<2>(args, columns, stream)) { return; }
+            if (columns >= 5 && columns <= 8 && (args.job[0].k / 32) % 32 != 0 &&
+                launch_q80_mma_jobs<1>(args, columns, stream)) {
+                return;
+            }
+        }
+    }
     switch (columns) {
     case 1: return jobs_k<type, 1, Cooperative>(args, stream);
     case 2: return jobs_k<type, 2, Cooperative>(args, stream);
@@ -1778,7 +2127,7 @@ __launch_bounds__(kVecWarps * 32) __global__ void moe_rows_kernel(MoeVecArgs p) 
 template <ggml_type type, bool Cooperative = false>
 __launch_bounds__(kVecWarps * 32) __global__ void moe_rows1_kernel(MoeVecArgs p) {
     ninfer::pdl::arch_enter();
-    using D                 = Decoder<type>;
+    using D                 = std::conditional_t<type == GGML_TYPE_NVFP4, FastNvfp4, Decoder<type>>;
     constexpr int kTable    = D::kTableWords > 0 ? D::kTableWords : 4;
     constexpr int kPerBlock = D::kBlockElems / 32;
     constexpr int R         = kMoeRows;
@@ -1929,7 +2278,7 @@ __device__ __forceinline__ float butterfly(float (&v)[N], int lane) {
 // them (its sums bit for bit); weighted products are summed in fixed point in shared memory over a
 // row group's experts and join the call's sum once.
 inline constexpr int kShareWarps  = 16;
-inline constexpr int kSharePairs  = 128; // a call's most routed pairs
+inline constexpr int kSharePairs  = 256; // a call's most routed pairs (covers t=28 x top_k=8 = 224!)
 inline constexpr int kShareTokens = 8;   // and tokens
 
 struct MoeShare {
@@ -1937,8 +2286,8 @@ struct MoeShare {
     int begin, n; // the expert's pairs: sorted[begin .. begin + n)
 };
 
-template <ggml_type type, int T, bool Staged = false>
-__launch_bounds__(kShareWarps * 32) __global__ void moe_shares_kernel(MoeVecArgs p) {
+template <ggml_type type, int T, bool Staged = false, int ShareWarps = kShareWarps, bool UseTotals = true>
+__launch_bounds__(ShareWarps * 32, ShareWarps <= 8 ? 2 : 1) __global__ void moe_shares_kernel(MoeVecArgs p) {
     ninfer::pdl::arch_enter();
     using D                 = Decoder<type>;
     constexpr int kTable    = D::kTableWords > 0 ? D::kTableWords : 4;
@@ -1947,7 +2296,7 @@ __launch_bounds__(kShareWarps * 32) __global__ void moe_shares_kernel(MoeVecArgs
     extern __shared__ __align__(16) std::uint8_t stage_mem[];
     __shared__ MoeShare shares[kSharePairs];
     __shared__ int pairs[kSharePairs];
-    __shared__ unsigned long long totals[kShareWarps][R][kShareTokens];
+    __shared__ unsigned long long totals[UseTotals ? ShareWarps : 1][UseTotals ? R : 1][UseTotals ? kShareTokens : 1];
     __shared__ __align__(16) std::uint32_t table[kTable];
     if constexpr (D::kTableWords > 0) {
         const std::uint32_t* src = D::table();
@@ -1960,8 +2309,10 @@ __launch_bounds__(kShareWarps * 32) __global__ void moe_shares_kernel(MoeVecArgs
         shares[threadIdx.x] = {p.first[expert], begin, p.bounds[expert + 1] - begin};
     }
     if (threadIdx.x < unsigned(p.pairs)) { pairs[threadIdx.x] = p.sorted[threadIdx.x]; }
-    for (int i = threadIdx.x; i < kShareWarps * R * kShareTokens; i += blockDim.x) {
-        totals[i / (R * kShareTokens)][i / kShareTokens % R][i % kShareTokens] = 0;
+    if constexpr (UseTotals) {
+        for (int i = threadIdx.x; i < ShareWarps * R * kShareTokens; i += blockDim.x) {
+            totals[i / (R * kShareTokens)][i / kShareTokens % R][i % kShareTokens] = 0;
+        }
     }
     __syncthreads();
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -1971,21 +2322,23 @@ __launch_bounds__(kShareWarps * 32) __global__ void moe_shares_kernel(MoeVecArgs
     // Warp w of the grid's W takes units [w U / W, (w + 1) U / W) of the U, a unit one expert's R
     // rows: the rows' groups in turn, every expert of a group before the next.
     const int units   = experts * ((p.rows + R - 1) / R);
-    const int workers = gridDim.x * kShareWarps, worker = blockIdx.x * kShareWarps + warp;
+    const int workers = gridDim.x * ShareWarps, worker = blockIdx.x * ShareWarps + warp;
     const int begin = int(std::int64_t(units) * worker / workers);
     const int end   = int(std::int64_t(units) * (worker + 1) / workers);
     const auto add  = [&](int group) {
-        __syncwarp();
+        if constexpr (UseTotals) {
+            __syncwarp();
 #pragma unroll
-        for (int c = lane; c < R * kShareTokens; c += 32) {
-            const int row = group * R + c / kShareTokens, t = c % kShareTokens;
-            const unsigned long long value = totals[warp][c / kShareTokens][t];
-            if (value != 0 && row < p.rows) {
-                atomicAdd(p.weighted + std::int64_t(t) * p.rows + row, value);
+            for (int c = lane; c < R * kShareTokens; c += 32) {
+                const int row = group * R + c / kShareTokens, t = c % kShareTokens;
+                const unsigned long long value = totals[warp][c / kShareTokens][t];
+                if (value != 0 && row < p.rows) {
+                    atomicAdd(p.weighted + std::int64_t(t) * p.rows + row, value);
+                }
+                totals[warp][c / kShareTokens][t] = 0;
             }
-            totals[warp][c / kShareTokens][t] = 0;
+            __syncwarp();
         }
-        __syncwarp();
     };
     // Staged: a unit's R rows (contiguous, R * row_bytes a multiple of 16, rows a multiple of R) go
     // to this warp's half of a two-slot ring by cp.async while the warp decodes the unit before.
@@ -2131,8 +2484,13 @@ __launch_bounds__(kShareWarps * 32) __global__ void moe_shares_kernel(MoeVecArgs
             if (lane % kEach != 0 || j >= n || row >= p.rows) { return; }
             const int pair = pairs[c0 + j];
             if (p.weighted != nullptr) {
-                atomicAdd(&totals[warp][own / C][pair / p.per_token],
-                          static_cast<unsigned long long>(fixed_product(value, p.weights[pair])));
+                if constexpr (UseTotals) {
+                    atomicAdd(&totals[warp][own / C][pair / p.per_token],
+                              static_cast<unsigned long long>(fixed_product(value, p.weights[pair])));
+                } else {
+                    atomicAdd(p.weighted + std::int64_t(pair / p.per_token) * p.rows + row,
+                              static_cast<unsigned long long>(fixed_product(value, p.weights[pair])));
+                }
             } else if (p.out_f32 != nullptr) {
                 p.out_f32[std::int64_t(pair) * p.rows + row] = value;
             } else {
@@ -2168,56 +2526,80 @@ __launch_bounds__(kShareWarps * 32) __global__ void moe_shares_kernel(MoeVecArgs
 template <ggml_type type, int T>
 bool moe_shares(const MoeVecArgs& args) {
     constexpr bool kRows = type != GGML_TYPE_Q8_0 && (T <= 4 || type != GGML_TYPE_IQ4_NL);
+    const bool tok_ok = (type == GGML_TYPE_NVFP4 && T > 1) ? true : (args.pairs <= kShareTokens * args.per_token);
     return (kSpreadForm<type> || (args.k / 32) % 32 == 0) && args.gate == nullptr &&
-           args.pairs <= kSharePairs && args.pairs <= kShareTokens * args.per_token &&
-           (kRows || args.weighted != nullptr);
+           args.pairs <= kSharePairs && tok_ok && (kRows || args.weighted != nullptr);
 }
 
-// NVFP4's rows go through the ring of moe_shares_kernel (Staged): its 36-byte blocks leave a lane's
-// words unaligned for wide loads, and 16-byte cp.async copies of whole units are not. On an RTX 3090
-// Inkling 2's down products took 22.4 us instead of 24.4 at one token (moe_rows1_kernel before),
-// 31.2 instead of 34.5 at two and 46.5 instead of 50.2 at four; without drafts it decoded 119.4
-// tok/s instead of 118.2, with DSpark 170.2 instead of 169.3. IQ4_NL's products at four tokens kept
-// their time (48.9 us and 48.8), so the other formats load in place. The ring's bytes for a call
-// when the device can stage its rows, else 0: cp.async (sm_80 and later), whole units of kMoeRows
-// rows of 16-byte multiples, and two of them a warp within the block's shared memory beside the
-// kernel's own.
-template <ggml_type type, int T>
-std::size_t moe_shares_ring(const MoeVecArgs& args) {
+template <ggml_type type, int T, int ShareWarps, bool UseTotals>
+std::size_t moe_shares_ring_for(const MoeVecArgs& args) {
     static_assert(type == GGML_TYPE_NVFP4);
     const DeviceFacts& facts = device_facts();
     const std::size_t span   = std::size_t(kMoeRows) * args.row_bytes;
     if (facts.cc < 800 || args.rows % kMoeRows != 0 || span % 16 != 0) { return 0; }
-    static std::array<std::size_t, 16> room{};
-    static std::array<std::once_flag, 16> once;
-    int device = 0;
-    check(cudaGetDevice(&device), "device");
-    std::call_once(once[std::size_t(device)], [&] {
-        cudaFuncAttributes attributes{};
-        check(cudaFuncGetAttributes(&attributes, moe_shares_kernel<type, T, true>),
-              "moe staged attributes");
-        const std::size_t limit = facts.shared_per_block_optin - attributes.sharedSizeBytes;
-        check(cudaFuncSetAttribute(moe_shares_kernel<type, T, true>,
-                                   cudaFuncAttributeMaxDynamicSharedMemorySize, int(limit)),
-              "moe staged shared memory");
-        room[std::size_t(device)] = limit;
-    });
-    const std::size_t bytes = std::size_t(kShareWarps) * 2 * span;
-    return bytes <= room[std::size_t(device)] ? bytes : 0;
+    static SharedRoom room;
+    const auto kernel = reinterpret_cast<const void*>(moe_shares_kernel<type, T, true, ShareWarps, UseTotals>);
+    const std::size_t bytes = std::size_t(ShareWarps) * 2 * span;
+    if (bytes > room.of(kernel)) { return 0; }
+    ninfer::raise_dynamic_shared_memory(kernel, int(bytes));
+    return bytes;
+}
+
+template <ggml_type type, int T>
+std::size_t moe_shares_ring(const MoeVecArgs& args) {
+    if (const std::size_t b = moe_shares_ring_for<type, T, kShareWarps, true>(args); b != 0) { return b; }
+    return 0;
 }
 
 template <ggml_type type, int T>
 void moe_shares_launch(const MoeVecArgs& args, cudaStream_t stream) {
+    const bool use_totals = args.weighted != nullptr && args.pairs <= kShareTokens * args.per_token;
     if constexpr (type == GGML_TYPE_NVFP4) {
-        if (const std::size_t ring = moe_shares_ring<type, T>(args); ring != 0) {
-            ninfer::pdl::launch_arch(device_facts().sm_count, kShareWarps * 32, ring, stream,
-                                     moe_shares_kernel<type, T, true>, args);
-            check(cudaGetLastError(), "moe product launch");
-            return;
+        // 8-warp staged ring ONLY when 2 blocks/SM fit (ring <= 46 KiB -> 16 warps/SM, e.g. down K=1152)!
+        // Keeps full 16 warps/SM on gate_up (K=2304) without halving occupancy.
+        const std::size_t span  = std::size_t(kMoeRows) * args.row_bytes;
+        const std::size_t ring8 = std::size_t(8) * 2 * span;
+        if (ring8 <= 46 * 1024) {
+            if (use_totals) {
+                if (const std::size_t ring = moe_shares_ring_for<type, T, 8, true>(args); ring != 0) {
+                    ninfer::pdl::launch_arch(2 * device_facts().sm_count, 8 * 32, ring, stream,
+                                             moe_shares_kernel<type, T, true, 8, true>, args);
+                    check(cudaGetLastError(), "moe product launch");
+                    return;
+                }
+            } else {
+                if (const std::size_t ring = moe_shares_ring_for<type, T, 8, false>(args); ring != 0) {
+                    ninfer::pdl::launch_arch(2 * device_facts().sm_count, 8 * 32, ring, stream,
+                                             moe_shares_kernel<type, T, true, 8, false>, args);
+                    check(cudaGetLastError(), "moe product launch");
+                    return;
+                }
+            }
+        }
+        // Fallback: 16-warp staged ring if GPU opt-in SMEM fits (e.g. Hopper/Blackwell 228 KiB).
+        if (use_totals) {
+            if (const std::size_t ring = moe_shares_ring_for<type, T, kShareWarps, true>(args); ring != 0) {
+                ninfer::pdl::launch_arch(device_facts().sm_count, kShareWarps * 32, ring, stream,
+                                         moe_shares_kernel<type, T, true, kShareWarps, true>, args);
+                check(cudaGetLastError(), "moe product launch");
+                return;
+            }
+        } else {
+            if (const std::size_t ring = moe_shares_ring_for<type, T, kShareWarps, false>(args); ring != 0) {
+                ninfer::pdl::launch_arch(device_facts().sm_count, kShareWarps * 32, ring, stream,
+                                         moe_shares_kernel<type, T, true, kShareWarps, false>, args);
+                check(cudaGetLastError(), "moe product launch");
+                return;
+            }
         }
     }
-    ninfer::pdl::launch_arch(device_facts().sm_count, kShareWarps * 32, 0, stream,
-                             moe_shares_kernel<type, T>, args);
+    if (use_totals) {
+        ninfer::pdl::launch_arch(device_facts().sm_count, kShareWarps * 32, 0, stream,
+                                 moe_shares_kernel<type, T, false, kShareWarps, true>, args);
+    } else {
+        ninfer::pdl::launch_arch(device_facts().sm_count, kShareWarps * 32, 0, stream,
+                                 moe_shares_kernel<type, T, false, kShareWarps, false>, args);
+    }
     check(cudaGetLastError(), "moe product launch");
 }
 
@@ -2444,6 +2826,13 @@ inline constexpr int kUpPasses      = 2;
 inline constexpr int kUpRows        = kUpWarps * kUpPasses;
 inline constexpr int kUpGroupBlocks = QK8_1 / kUpRows;
 
+template <ggml_type type>
+inline constexpr bool kIqUp1PassT1 =
+    type == GGML_TYPE_IQ2_S || type == GGML_TYPE_IQ3_S;
+
+template <ggml_type type>
+using FastDecoder = std::conditional_t<type == GGML_TYPE_Q8_0, AlignedQ8, Decoder<type>>;
+
 // Whether the decode kernels of `type` apply an expert's multipliers (MoeDecodeUpArgs::scales):
 // NVFP4 banks alone carry them, and the other formats' kernels hold no code for them.
 template <ggml_type type>
@@ -2455,10 +2844,13 @@ inline constexpr bool kMoeDecodeScaled = type == GGML_TYPE_NVFP4;
 // order, so every row's sums are moe_kernel's. The block stores the middles; with quantized
 // middles the last of a group's four blocks to finish then quantizes the group's 32 values of
 // every pair (one warp per pair, quantize_vector_kernel's arithmetic).
-template <ggml_type type, int T, bool Cooperative, int K>
-__launch_bounds__(kUpWarps * 32, 4) __global__ void moe_decode_up_kernel(MoeDecodeUpArgs p) {
+template <ggml_type type, int T, bool Cooperative, int K, int UpWarps = kUpWarps, int UpPasses = kUpPasses>
+__launch_bounds__(UpWarps * 32, UpWarps == 2 ? 8 : (UpPasses == 1 ? 6 : 4))
+    __global__ void moe_decode_up_kernel(MoeDecodeUpArgs p) {
     ninfer::pdl::arch_enter();
-    using D                   = Decoder<type>;
+    using D                   = FastDecoder<type>;
+    constexpr int kRows       = UpWarps * UpPasses;
+    constexpr int kGrpBlocks  = QK8_1 / kRows;
     constexpr int kTable      = D::kTableWords > 0 ? D::kTableWords : 4;
     constexpr int kPerBlock   = D::kBlockElems / 32;
     constexpr int k           = K; // the launch checks p.k
@@ -2545,7 +2937,7 @@ __launch_bounds__(kUpWarps * 32, 4) __global__ void moe_decode_up_kernel(MoeDeco
     const std::uint8_t* second = p.up[expert];
     const int warp             = threadIdx.x >> 5;
     const int lane             = threadIdx.x & 31;
-    const int row_begin        = blockIdx.x * kUpRows;
+    const int row_begin        = blockIdx.x * kRows;
     const bool scaled          = kMoeDecodeScaled<type> && p.scales != nullptr;
     const float gate_scale     = scaled ? p.scales[3 * expert] : 1.0f;
     const float up_scale       = scaled ? p.scales[3 * expert + 1] : 1.0f;
@@ -2554,9 +2946,9 @@ __launch_bounds__(kUpWarps * 32, 4) __global__ void moe_decode_up_kernel(MoeDeco
     // Each column's sums are the same whatever the unrolling.
     const auto up_columns = [&]<int C>(int c0) {
         const int m_cols = min(C, n - c0);
-        float acc[kUpPasses][2][C];
+        float acc[UpPasses][2][C];
 #pragma unroll
-        for (int pass = 0; pass < kUpPasses; ++pass) {
+        for (int pass = 0; pass < UpPasses; ++pass) {
 #pragma unroll
             for (int r = 0; r < 2; ++r) {
 #pragma unroll
@@ -2586,8 +2978,8 @@ __launch_bounds__(kUpWarps * 32, 4) __global__ void moe_decode_up_kernel(MoeDeco
                 order_inputs<D>(a[j]);
             }
 #pragma unroll
-            for (int pass = 0; pass < kUpPasses; ++pass) {
-                const int row = min(row_begin + kUpWarps * pass + warp, p.rows - 1);
+            for (int pass = 0; pass < UpPasses; ++pass) {
+                const int row = min(row_begin + UpWarps * pass + warp, p.rows - 1);
                 // Slice s of the row (a dead lane reads the last one).
                 const std::int64_t at = std::int64_t(row) * p.row_bytes +
                                         std::int64_t(s / kPerBlock) * D::kBlockBytes;
@@ -2607,12 +2999,12 @@ __launch_bounds__(kUpWarps * 32, 4) __global__ void moe_decode_up_kernel(MoeDeco
         }
         // Lane l of the sums holds pass l / kEach / kPad and column l / kEach % kPad.
         constexpr int kPad  = C == 3 ? 4 : C;
-        constexpr int kEach = 32 / (kUpPasses * kPad);
-        float sums[2][kUpPasses * kPad];
+        constexpr int kEach = 32 / (UpPasses * kPad);
+        float sums[2][UpPasses * kPad];
 #pragma unroll
         for (int r = 0; r < 2; ++r) {
 #pragma unroll
-            for (int pass = 0; pass < kUpPasses; ++pass) {
+            for (int pass = 0; pass < UpPasses; ++pass) {
 #pragma unroll
                 for (int j = 0; j < kPad; ++j) { sums[r][pass * kPad + j] = acc[pass][r][min(j, C - 1)]; }
             }
@@ -2620,7 +3012,7 @@ __launch_bounds__(kUpWarps * 32, 4) __global__ void moe_decode_up_kernel(MoeDeco
         const float gate_sum = butterfly<32>(sums[0], lane);
         const float up_sum   = butterfly<32>(sums[1], lane);
         const int pass = lane / kEach / kPad, j = lane / kEach % kPad;
-        const int row = row_begin + kUpWarps * pass + warp;
+        const int row = row_begin + UpWarps * pass + warp;
         if (lane % kEach != 0 || j >= m_cols || row >= p.rows) { return; }
         // The multipliers as swiglu_kernel applies them (moe_experts_gguf).
         p.middle[std::int64_t(pairs[c0 + j]) * p.rows + row] =
@@ -2640,11 +3032,11 @@ __launch_bounds__(kUpWarps * 32, 4) __global__ void moe_decode_up_kernel(MoeDeco
     if (p.middle_qs == nullptr) { return; }
     // The group's last block to finish quantizes it. Every thread's middles are made visible
     // before its block counts itself done; the count returns to zero for the next call.
-    const int g = blockIdx.x / kUpGroupBlocks; // the group: 32 rows
+    const int g = blockIdx.x / kGrpBlocks; // the group: 32 rows
     unsigned int* done = p.group_done + std::int64_t(blockIdx.y) * (p.rows / QK8_1) + g;
     __threadfence();
     __syncthreads();
-    if (threadIdx.x == 0) { last = atomicAdd(done, 1u) == kUpGroupBlocks - 1; }
+    if (threadIdx.x == 0) { last = atomicAdd(done, 1u) == kGrpBlocks - 1; }
     __syncthreads();
     if (!last) { return; }
     __threadfence();
@@ -2652,7 +3044,7 @@ __launch_bounds__(kUpWarps * 32, 4) __global__ void moe_decode_up_kernel(MoeDeco
     // Warp w quantizes pair w's 32 values, lane l value l: the warp butterfly of
     // quantize_vector_kernel (offsets 16 .. 1) for the maximum and the sum. Through L2: other
     // blocks wrote the group.
-    for (int j = warp; j < n; j += kUpWarps) {
+    for (int j = warp; j < n; j += UpWarps) {
         const float v = __bfloat162float(__ushort_as_bfloat16(__ldcg(
             reinterpret_cast<const unsigned short*>(p.middle) + std::int64_t(pairs[j]) * p.rows +
             QK8_1 * g + lane)));
@@ -2695,7 +3087,7 @@ inline constexpr int kDownHalves = Slices <= 16 ? 2 : 1;
 template <ggml_type type, int T, int W, int Passes>
 __launch_bounds__(kVecWarps * 32) __global__ void moe_decode_down_kernel(MoeDecodeDownArgs p) {
     ninfer::pdl::arch_enter();
-    using D                 = Decoder<type>;
+    using D                 = FastDecoder<type>;
     constexpr int kTable    = D::kTableWords > 0 ? D::kTableWords : 4;
     constexpr int kPerBlock = D::kBlockElems / 32;
     constexpr int kRows     = 2; // a lane's
@@ -2883,7 +3275,7 @@ template <ggml_type type, int T, int W>
 __launch_bounds__(kDownWarps * 32) __global__ void moe_decode_down_rows_kernel(MoeDecodeDownArgs p) {
     ninfer::pdl::arch_enter();
     const bool scaled       = kMoeDecodeScaled<type> && p.scales != nullptr;
-    using D                 = Decoder<type>;
+    using D                 = FastDecoder<type>;
     constexpr int kTable    = D::kTableWords > 0 ? D::kTableWords : 4;
     constexpr int kPerBlock = D::kBlockElems / 32;
     constexpr int slices    = W / 32;
@@ -3014,6 +3406,9 @@ __launch_bounds__(kDownWarps * 32) __global__ void moe_decode_down_rows_kernel(M
             const float total   = butterfly<kLanes, kOwn * C>(v, part);
             constexpr int kEach = kLanes / (kOwn * C);
             const int own = part / kEach, j = own % C;
+            // Another lane may have added the last expert's product to this token's sum, and the
+            // shuffles above order no memory.
+            __syncwarp();
             if (part % kEach == 0 && j < n) {
                 const int pair    = record.pairs[j];
                 const float value = scaled ? total * p.scales[3 * record.expert + 2] : total;
@@ -3049,12 +3444,31 @@ void moe_decode_up_chunk(const MoeDecodeUpArgs& args, cudaStream_t stream) {
     if (args.middle_qs != nullptr && (args.rows % QK8_1 != 0 || args.group_done == nullptr)) {
         throw std::invalid_argument("gguf moe decode: quantized middles need whole groups and counts");
     }
-    const int groups    = (args.rows + kUpRows - 1) / kUpRows;
-    const int columns   = args.slots / args.per_token;
+    const int columns = args.slots / args.per_token;
     const std::size_t shared_bytes =
         args.qs != nullptr ? 0
                            : std::size_t(columns) * K +
                                  std::size_t(columns) * (K / QK8_1) * (sizeof(half2) + sizeof(int));
+    if constexpr (type == GGML_TYPE_Q8_0) {
+        if (args.per_token == 1) {
+            // Shared expert (1 active expert): 2 warps x 1 pass = 256 blocks for 512 rows (7.1 blocks/SM)!
+            constexpr int kW = 2, kP = 1, kR = kW * kP;
+            const int groups = (args.rows + kR - 1) / kR;
+            ninfer::pdl::launch_arch(dim3(groups, args.slots, 1), kW * 32, shared_bytes, stream,
+                                     moe_decode_up_kernel<type, T, Cooperative, K, kW, kP>, args);
+            check(cudaGetLastError(), "moe decode up launch");
+            return;
+        }
+    }
+    if constexpr (kIqUp1PassT1<type> && T == 1) {
+        constexpr int kW = kUpWarps, kP = 1, kR = kW * kP;
+        const int groups = (args.rows + kR - 1) / kR;
+        ninfer::pdl::launch_arch(dim3(groups, args.slots, 1), kW * 32, shared_bytes, stream,
+                                 moe_decode_up_kernel<type, T, Cooperative, K, kW, kP>, args);
+        check(cudaGetLastError(), "moe decode up launch");
+        return;
+    }
+    const int groups = (args.rows + kUpRows - 1) / kUpRows;
     ninfer::pdl::launch_arch(dim3(groups, args.slots, 1), kUpWarps * 32, shared_bytes, stream,
                              moe_decode_up_kernel<type, T, Cooperative, K>, args);
     check(cudaGetLastError(), "moe decode up launch");
@@ -3063,19 +3477,28 @@ void moe_decode_up_chunk(const MoeDecodeUpArgs& args, cudaStream_t stream) {
 template <ggml_type type, int T, int W>
 void moe_decode_down_chunk(const MoeDecodeDownArgs& args, cudaStream_t stream) {
     // Wider experimental routes use the per-slot kernel below, with no shared slot array.
+    if constexpr (type == GGML_TYPE_Q8_0 && T <= 2) {
+        if (args.per_token == 1 && args.y == nullptr && args.records != nullptr && args.qs != nullptr) {
+            const int per_block = 2 * kDownHalves<W / 32> * kVecWarps;
+            ninfer::pdl::launch_arch(dim3((args.rows + per_block - 1) / per_block, args.slots, 1),
+                                     kVecWarps * 32, 0, stream,
+                                     moe_decode_down_kernel<type, T, W, 1>, args);
+            check(cudaGetLastError(), "moe decode down launch");
+            return;
+        }
+    }
     if (args.records != nullptr && args.qs != nullptr && args.y == nullptr &&
         args.slots <= kDownSlots) {
         // A pair's quantized middle, its slices' scales and sums.
         constexpr std::size_t kPlanes =
             W + W / 32 * (sizeof(half2) + (transposed<Decoder<type>>::value ? sizeof(int) : 0));
-        constexpr std::size_t kStatic = 16384; // at least the kernel's own shared variables
-        const std::size_t middles     = args.slots * kPlanes;
-        const auto& facts             = device_facts();
-        // Turing's 64 KiB do not hold the middles of Qwen3.8-Flash-Next's widest calls.
-        if (middles + kStatic <= facts.shared_per_block_optin) {
-            const auto kernel = moe_decode_down_rows_kernel<type, T, W>;
+        const std::size_t middles = args.slots * kPlanes;
+        static SharedRoom room;
+        const auto kernel = moe_decode_down_rows_kernel<type, T, W>;
+        if (middles <= room.of(reinterpret_cast<const void*>(kernel))) {
             ninfer::raise_dynamic_shared_memory(reinterpret_cast<const void*>(kernel), int(middles));
-            ninfer::pdl::launch_arch(facts.sm_count, kDownWarps * 32, middles, stream, kernel, args);
+            ninfer::pdl::launch_arch(device_facts().sm_count, kDownWarps * 32, middles, stream,
+                                     kernel, args);
             check(cudaGetLastError(), "moe decode down launch");
             return;
         }
@@ -3245,9 +3668,15 @@ void vec_launch(const VecJobs& args, int columns, bool fused, cudaStream_t strea
             job.rows <= 0 || job.k != args.job[0].k || job.row_bytes != args.job[0].row_bytes) {
             throw std::invalid_argument("gguf vector product: unsupported geometry");
         }
+        if (job.row_map != nullptr && (fused || args.count != 1)) {
+            throw std::invalid_argument(
+                "gguf vector product: a row map takes one unfused product a launch");
+        }
     }
     const auto launch = [&]<bool Cooperative>() {
-        if (args.count > 1) {
+        if (args.job[0].row_map != nullptr) {
+            vec::launch_gathered<type, Cooperative>(args.job[0], columns, stream);
+        } else if (args.count > 1) {
             vec::jobs_columns<type, Cooperative>(args, columns, stream);
         } else if (fused) {
             vec::launch_columns<type, true, Cooperative>(args.job[0], columns, stream);
@@ -3257,6 +3686,11 @@ void vec_launch(const VecJobs& args, int columns, bool fused, cudaStream_t strea
     };
     if constexpr (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q6_K) {
         if (vec::cooperative_loads<type>(std::min(columns, 8))) {
+            return launch.template operator()<true>();
+        }
+    }
+    if constexpr (type == GGML_TYPE_Q5_K) {
+        if (!fused && vec::cooperative_loads<type>(std::min(columns, 8))) {
             return launch.template operator()<true>();
         }
     }

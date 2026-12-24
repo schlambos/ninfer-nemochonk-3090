@@ -27,9 +27,15 @@
 // the staging, each round's products running while the next round's copies cross the bus; of
 // host experts with few pairs, the CPU computes a share meanwhile, up to kCpuMissTokens tokens
 // (stage_wide). Every missing expert with more pairs reaches device memory.
+//
+// The slots a missing expert may enter at once are a per-layer expert cache's (ExpertCache) or,
+// for disk-resident experts, the expert stream's shared pool (ExpertStream), whose victim may be
+// another layer's expert: its entries in that layer's tables are patched to none with the
+// admission's.
 
 #include "core/device.h"
 #include "core/expert_disk.h"
+#include "core/expert_split.h"
 #include "core/qtype.h"
 #include "core/tensor.h"
 #include "core/weight.h"
@@ -49,6 +55,8 @@
 #include <vector>
 
 namespace ninfer::models::qwen4_exp {
+
+class ExpertStream;
 
 struct MissLayer {
     std::size_t rank   = 0;
@@ -137,6 +145,19 @@ struct MissOptions {
     // beside their wait for the service (the executor's weight read-ahead). Where nothing else
     // asks for the copy kernel, it then serves those calls only.
     bool read_ahead = false;
+    // Asynchronous CPU-miss nomination threshold for 1-token decode calls (0: disabled; 2: a miss
+    // computed on the CPU after 2 prior CPU computations stays on the CPU for the current call and
+    // nominates itself for a cost-aware asynchronous ExpertCache fill at route settlement).
+    std::uint8_t cpu_promote_misses = 0;
+};
+
+struct CpuMissBatch {
+    std::vector<CpuMissNomination> nominations;
+    std::uint64_t raw_nominations = 0;
+    std::uint64_t one_off_skips   = 0;
+    std::uint64_t duplicate_skips = 0;
+    ExpertSplit split{};
+    bool workers_busy = false;
 };
 
 struct MissStats {
@@ -153,10 +174,11 @@ struct MissStats {
 
 class ExpertMisses {
 public:
-    // `cache` (may be null) holds the slots of the layers that admit; its layer indices are the
-    // misses' own.
+    // `cache` or `stream` (at most one; both may be null) holds the slots of the layers that
+    // admit; its layer indices are the misses' own.
     ExpertMisses(DeviceContext& device, std::vector<MissLayer> layers,
-                 std::vector<std::filesystem::path> files, MissOptions options, ExpertCache* cache);
+                 std::vector<std::filesystem::path> files, MissOptions options, ExpertCache* cache,
+                 ExpertStream* stream = nullptr);
     ~ExpertMisses();
     ExpertMisses(const ExpertMisses&)            = delete;
     ExpertMisses& operator=(const ExpertMisses&) = delete;
@@ -204,6 +226,10 @@ public:
     // GPU with its missing experts left out, so a pass checks this once it has completed, before
     // anything it computed is used.
     void raise_failure();
+    // Beside a disk stream: counts in the stream's shares the routes of the calls the device ran
+    // since the last count. The service counts them before each request's admissions and while
+    // it waits for one.
+    void count_routes();
     // The layer's cached blocks changed (the cache grew); the device copy the kernels read follows.
     void set_resident(std::size_t layer, const ExpertCache::Ranges& resident);
     // The route bias `bias` toward layer `layer`'s experts in its cached blocks (the gate table's
@@ -218,6 +244,17 @@ public:
     // With a CPU share: its threads and vector backend, e.g. "15 pinned threads, avx2"; else
     // empty.
     [[nodiscard]] std::string cpu_description() const;
+    // Drains the race-free batch of repeat CPU-miss nominations and fitted split lines from the
+    // completed decode pass on `rank`.
+    [[nodiscard]] CpuMissBatch take_decode_nominations(std::size_t rank = 0);
+    // Resets the repeat CPU-miss count for `(layer, expert)` once an async fill is issued.
+    void note_bg_fill_issued(std::size_t layer, std::int32_t expert);
+    // Halves repeat CPU-miss counts across all layers (driven explicitly by decode token cadence).
+    void age_cpu_miss_history();
+    // Clears repeat CPU-miss counts and unconsumed nominations (prompt boundary / cancellation).
+    void reset_cpu_miss_history();
+    // Clears unconsumed nominations without wiping recurrence history.
+    void discard_pending_nominations();
 
 private:
     struct Impl;

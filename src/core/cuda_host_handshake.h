@@ -44,6 +44,11 @@ public:
     void retire(cudaStream_t stream);
 
     [[nodiscard]] std::optional<Request> pending(std::uint32_t last_sequence) const noexcept;
+    // The next request once its operands are ready (publish_inputs), which precedes
+    // pending() for a publisher that splits its publish; the same request pending()
+    // returns once the publisher finishes (final_ready).
+    [[nodiscard]] std::optional<Request> pending_inputs(std::uint32_t last_sequence) const noexcept;
+    [[nodiscard]] bool final_ready(std::uint32_t sequence) const noexcept;
     void prepared(std::uint32_t sequence) noexcept;
     void completed(std::uint32_t sequence) noexcept;
     [[nodiscard]] bool retired(std::uint32_t sequence) const noexcept;

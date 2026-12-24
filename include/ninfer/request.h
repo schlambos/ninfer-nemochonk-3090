@@ -229,6 +229,15 @@ struct ExecutionOptions {
     // (TokenLogprob::readout). At most kMaximumReadoutTokens ids, each within the model's public
     // token domain. A core without the readout leaves TokenLogprob::readout empty.
     std::vector<TokenId> readout_tokens;
+    // Teacher-forced prompt scoring: for every prompt token, its log probability given the tokens
+    // before it and the kMaximumTokenLogprobs most likely tokens at its position, under the
+    // softmax of the head's logits over the public token domain at temperature 1, with no
+    // penalties and no mask (GenerationResult::prompt_logprobs). The whole prompt runs, in steps
+    // that keep each token's logits: none of it comes from the context cache, and the request
+    // leaves nothing there. requested_output_tokens may be 0, and the request then generates
+    // nothing. Text prompts only, and no branched read. Needs an Engine started with
+    // EngineOptions::prompt_logprobs (Engine::scores_prompts()).
+    bool prompt_logprobs = false;
     // False keeps the Engine's speculative drafter (--spec) off this request: a one-token request
     // drafts nothing, and the drafter's work over the prompt then stops at the deepest cache entry
     // the request publishes (its last explicit cache boundary), so the entries up to there still
@@ -429,9 +438,6 @@ enum class PromptContinuationMode : std::uint8_t {
     ContinueFinalAssistant,
 };
 
-// The most LoRA adapters one Engine loads (EngineOptions::lora_adapters).
-inline constexpr std::size_t kMaximumLoraAdapters = 8;
-
 // One loaded LoRA adapter's scale for a request: `id` indexes EngineOptions::lora_adapters.
 struct LoraScale {
     std::uint32_t id = 0;
@@ -552,6 +558,11 @@ struct ContextCacheHints {
     // Advance the named session lineage when session_key is present. This does not require an
     // anonymous content-matched source to be retained.
     bool update_session_index = true;
+    // Keep the tokens the model sampled for this prompt's reply, and give earlier replies in the
+    // prompt theirs where the returned text is unchanged, so the prompt goes on matching the
+    // cache where the tokenizer would spell a reply in other tokens. The text is the same either
+    // way. Off: every token comes from the tokenizer.
+    bool keep_sampled_tokens = true;
 };
 
 struct PromptInput {
@@ -621,6 +632,9 @@ struct PromptPreparationStats {
     std::size_t media_singleflight_waits = 0;
     std::size_t built_patch_bytes        = 0;
     std::size_t reused_patch_bytes       = 0;
+    // Prompt tokens of earlier replies kept as the model sampled them, where the tokenizer
+    // spells their text in others (ContextCacheHints::keep_sampled_tokens).
+    std::size_t sampled_tokens           = 0;
 };
 
 enum class FinishReason : std::uint8_t {
@@ -738,6 +752,11 @@ struct GenerationResult {
     std::vector<TokenId> generated_token_ids;
     // One record per content token, in generation order, when the request enabled logprobs.
     std::vector<TokenLogprob> content_logprobs;
+    // One record per prompt token, in prompt order, when the request asked for prompt_logprobs.
+    // No position predicts the first token: its record holds its id and bytes, a NaN logprob and
+    // no alternatives (top ids -1). A token outside the public token domain, which the model
+    // cannot generate, has the logprob kLogprobSentinel.
+    std::vector<TokenLogprob> prompt_logprobs;
     std::string content;
     std::string reasoning;
     std::vector<GeneratedToolCall> tool_calls;

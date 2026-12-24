@@ -240,11 +240,14 @@ __global__ void __launch_bounds__(kFastWarps * 32)
     }
 }
 
-template <int Mode>
+// A row's storage, including the 3090 dense-bit forms.
+enum class Form { Words, Coded, Dense8, Dense6, Mxfp8 };
+
+template <Form F>
 struct Columns;
 
 template <>
-struct Columns<0> {
+struct Columns<Form::Words> {
     uint4 w[kWarpRows];
     __device__ __forceinline__ void load(const unsigned char* at, const unsigned short*, int r,
                                          int cols, int c, int lane) {
@@ -258,7 +261,7 @@ struct Columns<0> {
 };
 
 template <>
-struct Columns<1> {
+struct Columns<Form::Coded> {
     uint2 low[kWarpRows];
     unsigned codes[kWarpRows];
     uint4 tail[kWarpRows];
@@ -298,7 +301,7 @@ struct RowColumns {
 };
 
 template <>
-struct Columns<2> : RowColumns<8> {
+struct Columns<Form::Dense8> : RowColumns<8> {
     uint2 code[kWarpRows];
     __device__ __forceinline__ void load(const unsigned char* at, const unsigned short* scales,
                                          int r, int cols, int c, int lane) {
@@ -313,7 +316,7 @@ struct Columns<2> : RowColumns<8> {
 };
 
 template <>
-struct Columns<3> : RowColumns<6> {
+struct Columns<Form::Dense6> : RowColumns<6> {
     uint2 word[kWarpRows];
     __device__ __forceinline__ void load(const unsigned char* at, const unsigned short* scales,
                                          int r, int cols, int c, int lane) {
@@ -335,7 +338,7 @@ struct Columns<3> : RowColumns<6> {
 };
 
 template <>
-struct Columns<4> {
+struct Columns<Form::Mxfp8> {
     uint2 codes[kWarpRows];
     unsigned scale[kWarpRows];
 
@@ -360,22 +363,22 @@ struct Columns<4> {
     }
 };
 
-// Warp w of a block holds four rows, each as 32 partial FP32 sums; lane l multiplies columns
+// Warp w of a block holds kWarpRows rows, each as 32 partial FP32 sums; lane l multiplies columns
 // 8 l .. 8 l + 7 of every 256, the next 256 already on their way. With S the block first copies the
-// call's input rows to shared memory, where its eight warps read them: they no longer bring every
-// token's columns of the next two chunks through L1 into registers, as many bytes as the weights
-// they stream or more, and the registers this frees let two blocks share an SM (launch_projection).
-template <int N, int Mode, bool S>
+// call's input rows to shared memory, where its warps read them: they no longer bring every token's
+// columns of the next two chunks through L1 into registers, as many bytes as the weights they stream
+// or more, and the registers this frees let more blocks share an SM (launch_projection).
+template <int N, Form F, bool S>
 __device__ __forceinline__ void project_rows(const Projection& part, int first,
                                              const B* __restrict__ x, int cols, int n) {
     const int lane = threadIdx.x & 31, chunks = cols / kChunk;
-    const std::int64_t row_bytes = Mode == 1                ? chunks * ops::detail::kCodedBytes<kChunk>
-                                   : Mode == 2 || Mode == 4 ? std::int64_t(cols)
-                                   : Mode == 3              ? std::int64_t(cols / 32) * 24
+    const std::int64_t row_bytes = F == Form::Coded                ? chunks * ops::detail::kCodedBytes<kChunk>
+                                   : F == Form::Dense8 || F == Form::Mxfp8 ? std::int64_t(cols)
+                                   : F == Form::Dense6              ? std::int64_t(cols / 32) * 24
                                                             : std::int64_t(cols) * 2;
     const auto* w = static_cast<const unsigned char*>(part.weights.data) + first * row_bytes;
     const auto* scales = [&] {
-        if constexpr (Mode == 4) {
+        if constexpr (F == Form::Mxfp8) {
             return part.weights.scales
                        ? static_cast<const void*>(
                              static_cast<const unsigned char*>(part.weights.scales) +
@@ -392,7 +395,7 @@ __device__ __forceinline__ void project_rows(const Projection& part, int first,
 
     extern __shared__ uint4 staged[]; // S: the call's n input rows
     struct Chunk {
-        Columns<Mode> w;
+        Columns<F> w;
         uint4 x[S ? 1 : N]; // !S: each token's eight columns
     };
     const auto load = [&](Chunk& z, int c) {
@@ -504,33 +507,33 @@ __global__ void __launch_bounds__(32 * kWarps<S>)
     const Projection& part = parts.at[which];
     const int first        = tile * kRows + (threadIdx.x >> 5) * kWarpRows;
     if (part.weights.bits == 8) {
-        project_rows<N, 2, S>(part, first, x, cols, n);
+        project_rows<N, Form::Dense8, S>(part, first, x, cols, n);
     } else if (part.weights.bits == 6) {
-        project_rows<N, 3, S>(part, first, x, cols, n);
+        project_rows<N, Form::Dense6, S>(part, first, x, cols, n);
     } else if (part.weights.coded) {
-        project_rows<N, 1, S>(part, first, x, cols, n);
+        project_rows<N, Form::Coded, S>(part, first, x, cols, n);
     } else if (Mxfp8 && part.weights.scales) {
-        project_rows<N, 4, S>(part, first, x, cols, n);
+        project_rows<N, Form::Mxfp8, S>(part, first, x, cols, n);
     } else {
-        project_rows<N, 0, S>(part, first, x, cols, n);
+        project_rows<N, Form::Words, S>(part, first, x, cols, n);
     }
 }
 
 // One row per warp, with the same eight-column lane assignment and FMA order as
 // project_rows. Unpack once for all tokens, including the three chunks of Q6/768.
-template <int N, int Mode, int FixedCols = 0>
+template <int N, Form F, int FixedCols = 0>
 __device__ __forceinline__ void verify_row(const Projection& part, int row, int cols,
                                           const uint4* input) {
     if constexpr (FixedCols) { cols = FixedCols; }
     const int lane = threadIdx.x & 31;
     const auto* codes = static_cast<const unsigned char*>(part.weights.data) +
-                        std::int64_t(row) * (Mode == 3 ? cols / 4 * 3 : cols);
-    using Scale = std::conditional_t<Mode == 4, unsigned char, unsigned short>;
+                        std::int64_t(row) * (F == Form::Dense6 ? cols / 4 * 3 : cols);
+    using Scale = std::conditional_t<F == Form::Mxfp8, unsigned char, unsigned short>;
     const auto* scales = static_cast<const Scale*>(part.weights.scales) +
                          std::int64_t(row) * (cols / 32);
     float sum[N]{};
     for (int c = 0; c < cols / kChunk; ++c) {
-        Columns<Mode> w;
+        Columns<F> w;
         w.load(codes, scales, 0, cols, c, lane);
         float weights[8];
         w.values(0, lane, weights);
@@ -565,12 +568,12 @@ __global__ void __launch_bounds__(kFastWarps * 32)
     const int row = blockIdx.x * kFastWarps + (threadIdx.x >> 5);
     if (row >= part.rows) { return; }
     if (part.weights.bits == 6) {
-        if (cols == 768) { verify_row<N, 3, 768>(part, row, cols, staged); }
-        else { verify_row<N, 3>(part, row, cols, staged); }
+        if (cols == 768) { verify_row<N, Form::Dense6, 768>(part, row, cols, staged); }
+        else { verify_row<N, Form::Dense6>(part, row, cols, staged); }
     } else if (part.weights.bits == 8) {
-        verify_row<N, 2>(part, row, cols, staged);
+        verify_row<N, Form::Dense8>(part, row, cols, staged);
     } else {
-        verify_row<N, 4>(part, row, cols, staged);
+        verify_row<N, Form::Mxfp8>(part, row, cols, staged);
     }
 }
 
@@ -677,7 +680,7 @@ __global__ void __launch_bounds__(256)
     const auto i = std::int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i * 8 >= count) { return; }
     const int lane = int(i & 31);
-    Columns<Bits == 8 ? 2 : 3> w;
+    Columns<Bits == 8 ? Form::Dense8 : Form::Dense6> w;
     w.load(codes, scales, 0, cols, int(i / 32), lane);
     float v[8];
     w.values(0, lane, v);

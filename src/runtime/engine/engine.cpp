@@ -6,6 +6,8 @@
 #include "text/structured_output.h"
 
 #include "artifact/reader.h"
+#include "models/qwen3_5/config.h"
+#include "models/qwen3_5/load.h"
 #include "core/device.h"
 #include "core/device_buffer.h"
 #include "core/device_wait.h"
@@ -25,12 +27,14 @@
 #include "runtime/engine/deepseek_v41_core.h"
 #include "runtime/engine/flint_core.h"
 #include "runtime/engine/mistral5_core.h"
+#include "runtime/engine/muse_glimmer_core.h"
 #include "runtime/engine/hy4_flash_core.h"
 #include "runtime/engine/inkling2_core.h"
 #include "runtime/engine/gemma4_core.h"
 #include "runtime/engine/qwen4_exp_core.h"
 #include "runtime/engine/slot_spill_guard.h"
 #include "core/snapshot_file.h"
+#include "core/sealed_kv.h"
 
 #include <algorithm>
 #include <atomic>
@@ -52,11 +56,11 @@
 namespace ninfer {
 namespace {
 
-// Gemma 4, Flint, DeepSeek-V4.1, Hy4-Flash, Inkling 2 and Flash-Next: families with a core of their
-// own, not the Qwen3.5 load and Program.
+// Gemma 4, Flint, Mistral 5, Muse Glimmer, DeepSeek-V4.1, Hy4-Flash, Inkling 2 and Flash-Next:
+// families with a core of their own, not the Qwen3.5 load and Program.
 bool own_family_artifact(const std::filesystem::path& path) {
     return runtime::is_gemma4_artifact(path) || runtime::is_flint_artifact(path) ||
-           runtime::is_mistral5_artifact(path) ||
+           runtime::is_mistral5_artifact(path) || runtime::is_muse_glimmer_artifact(path) ||
            runtime::is_deepseek_v41_artifact(path) || runtime::is_hy4_flash_artifact(path) ||
            runtime::is_inkling2_artifact(path) || runtime::is_qwen4_exp_artifact(path);
 }
@@ -99,10 +103,10 @@ EngineOptions with_family_context_cache(EngineOptions options) {
     return options;
 }
 
-// The host token embedding is a load placement of Qwen3.5, of Flash-Next's family and of Mistral 5
-// Nano; the other families bind their own tables on the device, which `auto` selects for them and
-// for Flash-Next. Nano's 1.5 GiB table goes beside its host or disk experts, whose device cache takes
-// the memory.
+// The host token embedding is a load placement of Qwen3.5, of Flash-Next's family, of Mistral 5
+// Nano and of Muse Glimmer; the other families bind their own tables on the device, which `auto`
+// selects for them and for Flash-Next. Nano's 1.5 GiB table goes beside its host or disk experts,
+// whose device cache takes the memory, and Muse Glimmer's BF16 table of 2.5 GiB to the host.
 EngineOptions with_family_embedding(EngineOptions options) {
     if (options.embedding_residency == EmbeddingResidency::Device ||
         !own_family_artifact(options.artifact_path)) {
@@ -110,15 +114,16 @@ EngineOptions with_family_embedding(EngineOptions options) {
     }
     const bool flash_next = runtime::is_qwen4_exp_artifact(options.artifact_path);
     const bool mistral5   = runtime::is_mistral5_artifact(options.artifact_path);
+    const bool muse       = runtime::is_muse_glimmer_artifact(options.artifact_path);
     if (options.embedding_residency == EmbeddingResidency::Host) {
-        if (flash_next || mistral5) { return options; }
+        if (flash_next || mistral5 || muse) { return options; }
         throw std::invalid_argument(
             "--embedding-residency host applies to Qwen3_5ForCausalLM, Qwen3_5MoeForCausalLM, "
-            "Qwen3.8-Flash-Next's family and Mistral 5 Nano");
+            "Qwen3.8-Flash-Next's family, Mistral 5 Nano and Muse Glimmer");
     }
-    options.embedding_residency =
-        mistral5 && options.expert_residency != ExpertResidency::Device ? EmbeddingResidency::Host
-                                                                        : EmbeddingResidency::Device;
+    const bool host = (mistral5 && options.expert_residency != ExpertResidency::Device) ||
+                      (muse && runtime::muse_glimmer_host_embedding(options.artifact_path));
+    options.embedding_residency = host ? EmbeddingResidency::Host : EmbeddingResidency::Device;
     return options;
 }
 
@@ -134,7 +139,6 @@ EngineOptions with_family_vision(EngineOptions options) {
         return options;
     }
     const bool streams = options.enable_vision &&
-                         !runtime::is_mistral5_artifact(options.artifact_path) &&
                          options.expert_residency != ExpertResidency::Device &&
                          own_family_artifact(options.artifact_path);
     options.vision_residency = streams ? VisionResidency::Overlay : VisionResidency::Resident;
@@ -150,13 +154,21 @@ EngineOptions with_family_kv_host_tier(EngineOptions options) {
     return options;
 }
 
-// LoRA adapters and control vectors edit the Qwen3.5 text layers' residual.
+// Family loaders validate adapter geometry. Only Qwen3.5 accepts control vectors.
 EngineOptions with_family_steering(EngineOptions options) {
-    if ((!options.lora_adapters.empty() || !options.control_vectors.empty()) &&
-        own_family_artifact(options.artifact_path)) {
+    if (!options.control_vectors.empty() && own_family_artifact(options.artifact_path)) {
         throw std::invalid_argument(
-            "--lora and --control-vector apply to Qwen3_5ForCausalLM and Qwen3_5MoeForCausalLM "
-            "artifacts");
+            "--control-vector applies to Qwen3_5ForCausalLM and Qwen3_5MoeForCausalLM artifacts");
+    }
+    if (!options.lora_adapters.empty() && own_family_artifact(options.artifact_path) &&
+        !runtime::is_mistral5_artifact(options.artifact_path) &&
+        !runtime::is_qwen4_exp_artifact(options.artifact_path) &&
+        !runtime::is_deepseek_v41_artifact(options.artifact_path) &&
+        !runtime::is_inkling2_artifact(options.artifact_path) &&
+        !runtime::is_muse_glimmer_artifact(options.artifact_path)) {
+        throw std::invalid_argument("--lora applies to Qwen3_5ForCausalLM, "
+                                    "Qwen3_5MoeForCausalLM, Qwen4-35B-A3B, Inkling 2 Mini, "
+                                    "DeepSeek-V4.1-Flash, Mistral 5 and Muse Glimmer artifacts");
     }
     return options;
 }
@@ -183,6 +195,9 @@ EngineOptions with_expert_options(EngineOptions options) {
     if (hybrid.host_bytes && options.expert_residency != ExpertResidency::Host) {
         throw std::invalid_argument("--expert-host-mib requires --expert-residency host");
     }
+    if (hybrid.locked_bytes && options.expert_residency != ExpertResidency::Host) {
+        throw std::invalid_argument("--expert-locked-mib requires --expert-residency host");
+    }
     return options;
 }
 
@@ -204,7 +219,7 @@ EngineOptions with_family_attention(EngineOptions options) {
     if (options.kv_cache == KvCacheStorage::Float16 && !own_family_artifact(options.artifact_path)) {
         throw std::invalid_argument(
             "--kv-dtype fp16 applies to Qwen4ExpForCausalLM, Qwen4ForCausalLM, Gemma 4, Flint, "
-            "Inkling 2 and Mistral 5 Nano artifacts");
+            "Inkling 2, Mistral 5 Nano and Muse Glimmer artifacts");
     }
     // Inkling 2's release trained with an MXFP8 KV cache, so without --kv-dtype the family stores
     // MXFP8; Mistral 5 Nano's E4M3 rows hold the same values. Flint and DeepSeek-V4.1 keep one
@@ -230,13 +245,16 @@ EngineOptions with_family_attention(EngineOptions options) {
         }
     }
     if (options.kv_cache_automatic && (runtime::is_flint_artifact(options.artifact_path) ||
+                                       runtime::is_muse_glimmer_artifact(options.artifact_path) ||
                                        runtime::is_deepseek_v41_artifact(options.artifact_path) ||
                                        runtime::is_hy4_flash_artifact(options.artifact_path))) {
         options.kv_cache = KvCacheStorage::BFloat16;
     }
-    if (options.kv_cache == KvCacheStorage::Mxfp8 && !inkling2 && !mistral5) {
-        throw std::invalid_argument(
-            "--kv-dtype mxfp8 applies to Inkling2ForCausalLM and Mistral 5 Nano artifacts");
+    if (options.kv_cache == KvCacheStorage::Mxfp8 && !inkling2 && !mistral5 &&
+        !runtime::is_flint_artifact(options.artifact_path) &&
+        !runtime::is_muse_glimmer_artifact(options.artifact_path)) {
+        throw std::invalid_argument("--kv-dtype mxfp8 applies to Inkling 2, Mistral 5 Nano, Flint "
+                                    "and Muse Glimmer artifacts");
     }
     // Only Inkling 2 runs layers more than once a token.
     if (options.loop_kv != LoopKvCache::PerPass && !inkling2) {
@@ -258,6 +276,24 @@ EngineOptions with_family_attention(EngineOptions options) {
                                     "Qwen3_5ForCausalLM, Qwen4ExpForCausalLM and "
                                     "DeepseekV41ForCausalLM artifacts with a loop adapter, the "
                                     "LoopCD flags also to Inkling2ForCausalLM");
+    }
+    // Only DeepSeek-V4.1's adapters have a halting head.
+    if (options.loop_depth.halt_threshold &&
+        !runtime::is_deepseek_v41_artifact(options.artifact_path)) {
+        throw std::invalid_argument("--loop-halt-threshold applies to DeepseekV41ForCausalLM "
+                                    "artifacts with a loop adapter that has a halting head");
+    }
+    if (options.loop_depth.early_exit &&
+        !runtime::is_deepseek_v41_artifact(options.artifact_path)) {
+        throw std::invalid_argument("--loop-early-exit applies to DeepseekV41ForCausalLM "
+                                    "artifacts with a loop adapter that has a halting head");
+    }
+    if (options.loop_depth.scope != LoopScope::All &&
+        !runtime::is_deepseek_v41_artifact(options.artifact_path)) {
+        throw std::invalid_argument("--loop-scope thinking applies to DeepseekV41ForCausalLM "
+                                    "artifacts with a loop adapter: the other models' looped "
+                                    "layers keep state in every pass that a token of one pass "
+                                    "would leave undefined");
     }
     // LoopCD-Logits runs the coda and head a second time a token: Inkling 2 implements it; a
     // Qwen3.5-core loop adapter takes LoopCD-Hidden (docs/looped-qwen.md#loopcd-logits).
@@ -293,6 +329,21 @@ EngineOptions with_family_attention(EngineOptions options) {
             "Qwen3_5MoeForCausalLM, Qwen4ExpForCausalLM and Qwen4ForCausalLM artifacts");
     }
     return options;
+}
+
+// The device that runs the head and the drafts: the first of --devices, else --device.
+int head_device(const EngineOptions& options) {
+    return options.devices.empty() ? options.device : options.devices.front();
+}
+
+// The head device's compute capability, ten times the major version plus the minor one.
+int head_compute_capability(const EngineOptions& options) {
+    int major = 0, minor = 0;
+    CUDA_CHECK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor,
+                                      head_device(options)));
+    CUDA_CHECK(
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, head_device(options)));
+    return 10 * major + minor;
 }
 
 // Without --spec (SpeculativeOptions::automatic), a Flash-Next artifact with host experts, or a
@@ -332,9 +383,35 @@ EngineOptions with_family_attention(EngineOptions options) {
 // draft 1.06-1.12 times. Its expert parallelism drafts too: the drafter runs on rank 0 and a
 // verification of up to eight tokens crosses the devices once per MoE block as a decode step does,
 // so on two RTX 3090s without peer access the same rounds decoded 1.33 times as fast on greedy
-// prose, 1.70 on code and 1.18 on sampled prose as the split without drafts.
+// prose, 1.70 on code and 1.18 on sampled prose as the split without drafts. A Qwen3.5-core
+// artifact (Qwen3.8-27B, Qwen3.6-35B-A3B) and DeepSeek-V4.1 draft whenever they serve one
+// request: a decode step reads the whole model for one token, and a verification of a few
+// drafts costs little more. Their measurements stand beside their rules below. Where the drafts
+// leave the window, the requests' state or the weights too little device memory, construct()
+// loads the model again without them.
 EngineOptions with_family_speculation(EngineOptions options) {
     SpeculativeOptions& speculative = options.speculative;
+    if (speculative.draft_tree > 31) { throw std::invalid_argument("--draft-tree needs 1..31 nodes"); }
+    if (speculative.draft_tree) {
+        if (speculative.draft_min_p || speculative.draft_min_joint_p) {
+            throw std::invalid_argument("--draft-tree conflicts with a draft floor");
+        }
+        speculative.draft_probes = false;
+    }
+    if (const auto p = speculative.draft_min_joint_p;
+        p && (speculative.draft_min_p || !(*p >= 0.0F && *p <= 1.0F))) {
+        throw std::invalid_argument("--draft-min-joint-p requires a value in [0,1] and no --draft-min-p");
+    }
+    if ((!speculative.draft_probes || speculative.draft_min_joint_p || speculative.draft_gemv_order) &&
+        (options.purpose != EnginePurpose::Generation || options.max_concurrency != 1 ||
+         speculative.backend != SpeculativeBackend::DFlash2 ||
+         speculative.mtp_policy != MtpDraftPolicy::Fixed ||
+         !runtime::is_muse_glimmer_artifact(options.artifact_path))) {
+        throw std::invalid_argument(
+            "--draft-tree, --no-draft-probes, --draft-gemv-order and --draft-min-joint-p "
+            "each require Muse Glimmer generation "
+            "with --spec dflash2, one slot and no --adaptive-mtp");
+    }
     if (!speculative.automatic || speculative.backend != SpeculativeBackend::None ||
         options.purpose != EnginePurpose::Generation) {
         return options;
@@ -344,6 +421,47 @@ EngineOptions with_family_speculation(EngineOptions options) {
         // proposes only where the sequence repeats itself.
         if (options.max_concurrency == 1 && speculative.lookup_ngram == 0) {
             speculative.lookup_ngram = SpeculativeOptions::kAutomaticLookupNgram;
+        }
+        return options;
+    }
+    if (runtime::is_muse_glimmer_artifact(options.artifact_path)) {
+        // A single request already reserves seven lookup drafts. On Volta and newer,
+        // seven DFlash2 drafts plus the anchor fit the same eight-row verification tile.
+        // Two requests share their prompt passes with the drafter and keep four drafts each. A
+        // GGUF's text model costs more a verified row up to eight rows and little more past them, so
+        // on Ampere and newer a lone request's rounds adapt between one and fifteen drafts; older
+        // cards take three. The IQ3_XXS build decoded a 4,097-token document's
+        // summary at 309, 281 and 268 tok/s with three, four and seven drafts on an RTX 5090, 208,
+        // 216 and 216 on an RTX 4090, 135, 126 and 120 on an RTX 3090, 93, 92 and 80 on a Tesla
+        // V100, 14.8, 12.8 and 10.8 on a P40; a story at 217, 214 and 190, 148, 148 and 141, 99, 91
+        // and 77, 69, 62 and 54, 11.2, 9.7 and 8.0; code at 250, 259 and 241, 174, 190 and 192,
+        // 110, 109 and 93, 76, 73 and 63, 12.6, 11.6 and 9.1.
+        if (options.max_concurrency > 2) { return options; }
+        if (options.max_concurrency == 1 && speculative.lookup_ngram == 0) {
+            speculative.lookup_ngram = SpeculativeOptions::kAutomaticLookupNgram;
+        }
+        const artifact::Reader reader(options.artifact_path);
+        const auto& components = reader.directory().components;
+        if (const auto it = components.find("dflash2"); it != components.end()) {
+            auto width = SpeculativeOptions::kAutomaticDFlash2Tokens;
+            if (options.max_concurrency == 1 && options.devices.size() <= 1 &&
+                !options.tensor_parallel) {
+                const int capability = head_compute_capability(options);
+                if (models::muse_glimmer::has_gguf_text(reader)) {
+                    if (capability >= 80) {
+                        width = SpeculativeOptions::kAutomaticGgufAdaptiveDFlash2Tokens;
+                        speculative.mtp_policy = MtpDraftPolicy::Adaptive;
+                    } else {
+                        width = SpeculativeOptions::kAutomaticGgufDFlash2Tokens;
+                    }
+                } else if (capability >= 70) {
+                    width = SpeculativeOptions::kAutomaticMuseDFlash2Tokens;
+                }
+            }
+            // Leave malformed blocks to the model's config validation.
+            const auto block         = it->second.config.value("block_size", 0U);
+            speculative.backend      = SpeculativeBackend::DFlash2;
+            speculative.draft_tokens = block > 1 ? std::min(width, block - 1) : width;
         }
         return options;
     }
@@ -368,6 +486,8 @@ EngineOptions with_family_speculation(EngineOptions options) {
         // GPU. Experts off the device draft by context lookup alone (no MTP bank is loaded):
         // the sequence core's miss-cost gate runs those rounds only while their accepted
         // drafts save more than the extra expert misses they route cost, measured live.
+        // This preserves the schllm lookup-gate policy (012c017f3, 6eace79ee, 04cef590e)
+        // instead of upstream's newer automatic host/disk MTP policy.
         if (options.max_concurrency == 1 && options.expert_residency == ExpertResidency::Device &&
             artifact::Reader(options.artifact_path).directory().components.contains("mtp")) {
             speculative.backend      = SpeculativeBackend::Mtp;
@@ -378,6 +498,93 @@ EngineOptions with_family_speculation(EngineOptions options) {
         } else if (options.max_concurrency == 1 && speculative.lookup_ngram == 0) {
             speculative.lookup_ngram = SpeculativeOptions::kAutomaticLookupNgram;
         }
+        return options;
+    }
+    if (runtime::is_deepseek_v41_artifact(options.artifact_path)) {
+        // DeepSeek-V4.1 drafts with its DSpark drafter while it serves one request on a Volta or
+        // newer card, its experts on the device or in host memory with the CPU share. 512 tokens
+        // each of code, prose, arithmetic and a file edit, thinking off, the 1017 Coder GSQ-RCO
+        // IQ2_XXS with host experts on an RTX 3090 without its Engram table: five drafts a round
+        // kept through the first below the confidence 0.7 decoded 42.7, 37.3, 53.2 and 47.3 tok/s
+        // greedy against 36.2, 36.1, 44.6 and 35.9 without drafts, and 34.1, 35.4, 47.5 and 46.3
+        // at the release's sampling against 34.8, 37.1, 39.0 and 35.6; the drafter's own floor
+        // 0.5 decoded 42.3, 38.0, 51.8 and 47.9, then 32.2, 35.6, 43.4 and 43.7, and a context
+        // lookup of 8 tokens 35.6, 43.3, 52.8 and 41.8, then 34.7, 37.1, 40.0 and 41.5. With disk
+        // experts the drafter decoded 18.5, 16.7, 24.5 and 19.6 greedy and 15.1, 17.5, 19.6 and
+        // 18.4 sampled against 17.0, 19.8, 29.9 and 20.5, then 19.6, 22.1, 24.5 and 20.8, and
+        // copying every miss (--expert-dma-share 1) it decoded 25% slower than plain decoding on
+        // an RTX 4090 (docs/deepseek-execution.md#the-dspark-drafter): neither drafts. There an RTX
+        // PRO 6000, whose cache kept most host experts, decoded 1.55-1.6 times as fast with the
+        // floor 0.5 (0.7 not measured); device experts keep the drafter's floor.
+        if (options.max_concurrency == 1 && speculative.lookup_ngram == 0 &&
+            options.expert_residency != ExpertResidency::Disk &&
+            options.hybrid_experts.dma_share.value_or(0.0F) < 1.0F &&
+            head_compute_capability(options) >= 70 &&
+            artifact::Reader(options.artifact_path).directory().components.contains("dspark")) {
+            speculative.backend = SpeculativeBackend::DSpark;
+            if (options.expert_residency == ExpertResidency::Host) {
+                speculative.draft_confidence = SpeculativeOptions::kAutomaticDSparkHostConfidence;
+            }
+        }
+        return options;
+    }
+    if (!own_family_artifact(options.artifact_path)) {
+        // A Qwen3.5-core artifact drafts while it serves one request on one Volta or newer device,
+        // with the copy proposals --spec mtp and dflash2 give. 512 tokens each of code, prose,
+        // arithmetic and a file edit, thinking off, on an RTX 3090 at its stock 350 W: the 27B
+        // GSQ-RCO IQ3_S decoded 139.0, 134.8, 165.7 and 171.4 tok/s greedy with five DFlash2
+        // drafts against 59.8 each without drafts, 128.3, 103.0, 138.8 and 162.2 with three MTP
+        // drafts, 136.8, 104.4, 159.1 and 141.0 with four DFlash2 drafts and 122.4, 79.7, 161.7 and
+        // 125.6 with seven; at its sampling 137.8, 101.8, 158.9 and 128.9 with five DFlash2
+        // drafts against 60.0-60.2. A sampled text changes with the rounds, so sampled sums vary by
+        // text: four to seven drafts summed 528.8-548.1, three seeds 515.5-543.3 with five drafts
+        // and 541.9-569.2 with six adapting (--adaptive-mtp), whose greedy sum was 585.1 against
+        // 609.5; an adapting round's width follows its timing, so its sampled text also changes
+        // between runs. On a Tesla V100 a round of seven DFlash2 drafts takes 82 ms against 80 with
+        // four and 75 with three MTP drafts, and decoded 23% more than MTP in the geometric mean of
+        // six texts. A GGUF's verification costs more a row: the IQ3_S decoded short chats there at
+        // 77.0 tok/s with three MTP drafts and 65.3 with five DFlash2 drafts. On Turing the dense
+        // model drafts with its MTP block: the TITAN RTX decoded 41.6 tok/s with three MTP
+        // drafts, 32.5 with three DFlash2 drafts and 34.8 without drafts, and a Quadro RTX 6000 2%
+        // more in the geometric mean of four texts with three MTP drafts than with five DFlash2
+        // drafts, which won on code and reasoning (docs/performance-qwen.md). Qwen3.6-35B-A3B
+        // drafts with its MTP block: the groupwise artifact decoded 377.2, 363.3, 398.0 and 473.6
+        // greedy and 380.7, 378.8, 413.5 and 452.5 sampled with three drafts against 218.6-220.3
+        // without drafts and 327.4, 265.4, 443.4 and 439.3, then 342.2, 281.1, 404.5 and 439.7 with
+        // seven DFlash drafts; with host experts 265.4, 313.0, 345.5 and 418.1 greedy and 266.9,
+        // 327.2, 358.6 and 399.1 sampled against 191.6-192.7; with disk experts, the file in the
+        // page cache, 184.2, 294.1, 334.6 and 401.7, then 182.2, 305.2, 346.0 and 386.4 against
+        // 190.1-192.0.
+        const int capability = options.max_concurrency == 1 && options.devices.size() <= 1
+                                   ? head_compute_capability(options)
+                                   : 0;
+        if (capability < 70) { return options; }
+        const artifact::Reader reader(options.artifact_path);
+        const auto& components = reader.directory().components;
+        const auto text        = components.find("text");
+        if (text == components.end()) { return options; }
+        const auto& config = text->second.config;
+        // The dense model drafts with its DFlash2 drafter on Volta and on Ampere and newer, which
+        // predicts the official vocabulary's ids; with a condensed vocabulary, on Turing, a GGUF on
+        // Volta, and the MoE, with the MTP block.
+        const bool dense = config.value("num_experts", std::uint64_t{0}) == 0;
+        const bool official_vocabulary = config.value("vocab_size", std::uint64_t{0}) ==
+                                         models::qwen3_5::kOfficialVocabularyRows;
+        const bool volta =
+            capability < 75 && !models::qwen3_5::stored_as_gguf(reader, "text/layers/0/mlp/down");
+        if (dense && official_vocabulary && (volta || capability >= 80) &&
+            components.contains("dflash2")) {
+            speculative.backend      = SpeculativeBackend::DFlash2;
+            speculative.draft_tokens = volta ? SpeculativeOptions::kAutomaticVoltaDenseDFlash2Tokens
+                                             : SpeculativeOptions::kAutomaticDenseDFlash2Tokens;
+        } else if (components.contains("mtp")) {
+            speculative.backend      = SpeculativeBackend::Mtp;
+            speculative.draft_tokens = SpeculativeOptions::kAutomaticDraftTokens;
+        } else {
+            return options;
+        }
+        // The copy proposals that ride along with --spec mtp or dflash2.
+        speculative.ngram_draft_tokens = SpeculativeOptions::kDefaultNgramDraftTokens;
         return options;
     }
     const bool flash_next = runtime::is_qwen4_exp_artifact(options.artifact_path);
@@ -557,7 +764,9 @@ runtime::ResolvedRequestOptions resolve_request_options(const ModelSamplingDefau
         resolved.execution.post_thinking_sampling->gumbel = gumbel;
     }
     resolved.execution.requested_output_tokens = options.execution.requested_output_tokens;
-    resolved.execution.allow_prefix_reuse      = options.execution.allow_prefix_reuse;
+    // A scored prompt runs whole: none of it may come from the context cache.
+    resolved.execution.allow_prefix_reuse =
+        options.execution.allow_prefix_reuse && !options.execution.prompt_logprobs;
     resolved.execution.thinking                = options.execution.thinking;
     resolved.execution.structured_output       = std::move(options.execution.structured_output);
     resolved.execution.bad_words = text::normalize_bad_words(options.execution.bad_words);
@@ -565,6 +774,7 @@ runtime::ResolvedRequestOptions resolve_request_options(const ModelSamplingDefau
         text::normalize_banned_scripts(options.execution.banned_scripts);
     resolved.execution.logprobs                = options.execution.logprobs;
     resolved.execution.readout_tokens          = std::move(options.execution.readout_tokens);
+    resolved.execution.prompt_logprobs         = options.execution.prompt_logprobs;
     resolved.execution.speculative_drafting    = options.execution.speculative_drafting;
     resolved.stop                            = std::move(options.stop);
     resolved.output                            = options.output;
@@ -665,12 +875,22 @@ public:
 
     template <class Submission>
     Impl(std::shared_ptr<void> keep_alive, Submission submission,
-         ResolvedSamplingParameters sampling)
+         ResolvedSamplingParameters sampling,
+         models::qwen3_5::PreparedPrompt::ReplyKeeper keep_reply = {})
         : state_(std::make_unique<Model<Submission>>(std::move(keep_alive), std::move(submission))),
-          sampling_(sampling) {}
+          sampling_(sampling), keep_reply_(std::move(keep_reply)) {}
 
     GenerationResult wait(OutputSink* sink, const CancellationView& cancellation) {
-        return state_->wait(sink, cancellation);
+        GenerationResult result = state_->wait(sink, cancellation);
+        // Before the caller has the whole reply, so before a prompt can repeat it.
+        if (keep_reply_) {
+            try {
+                keep_reply_(result.generated_token_ids);
+            } catch (const std::bad_alloc&) {
+                // The next prompt takes the tokenizer's tokens for this reply.
+            }
+        }
+        return result;
     }
 
     [[nodiscard]] const ResolvedSamplingParameters& resolved_sampling() const noexcept {
@@ -684,6 +904,7 @@ public:
 private:
     std::unique_ptr<Concept> state_;
     ResolvedSamplingParameters sampling_;
+    models::qwen3_5::PreparedPrompt::ReplyKeeper keep_reply_;
 };
 
 GenerationHandle::GenerationHandle() noexcept                              = default;
@@ -752,6 +973,7 @@ public:
     // Flint: likewise.
     using FlintCore = runtime::FlintCore;
     using Mistral5Core = runtime::Mistral5Core;
+    using MuseGlimmerCore = runtime::MuseGlimmerCore;
     using DeepSeekV41Core = runtime::DeepSeekV41Core;
     using Hy4FlashCore    = runtime::Hy4FlashCore;
     using Inkling2Core    = runtime::Inkling2Core;
@@ -759,7 +981,8 @@ public:
                               std::unique_ptr<HybridGenerationCore>, std::unique_ptr<ScoringCore>,
                               std::unique_ptr<Qwen4ExpCore>, std::unique_ptr<Gemma4Core>,
                               std::unique_ptr<FlintCore>, std::unique_ptr<Mistral5Core>, std::unique_ptr<DeepSeekV41Core>,
-                              std::unique_ptr<Hy4FlashCore>, std::unique_ptr<Inkling2Core>>;
+                              std::unique_ptr<Hy4FlashCore>, std::unique_ptr<Inkling2Core>,
+                              std::unique_ptr<MuseGlimmerCore>>;
 
     explicit Impl(EngineOptions engine_options)
         : options(prepared_engine_options(engine_options)),
@@ -769,8 +992,15 @@ public:
             !runtime::is_qwen4_exp_artifact(options.artifact_path)) {
             throw std::invalid_argument("--spec dmtp requires Qwen4-35B-A3B");
         }
-        if (options.kv_page_budget_mib && !runtime::is_inkling2_artifact(options.artifact_path)) {
-            throw std::invalid_argument("--kv-page-budget requires Inkling 2");
+        if (options.kv_page_budget_mib && !own_family_artifact(options.artifact_path)) {
+            throw std::invalid_argument(
+                "--kv-page-budget pools the KV of the families with a core of their own; "
+                "Qwen3.5-family models size their paged KV with --kv-capacity");
+        }
+        if (options.kv_page_budget_mib && kv_storage_sealed(options.kv_cache) &&
+            !runtime::is_inkling2_artifact(options.artifact_path)) {
+            throw std::invalid_argument(
+                "--kv-page-budget: a sealed KV cache keeps pages of its own (--kv-dtype)");
         }
         if (options.qsa_indexer_dtype != QsaIndexerDtype::Fp32 &&
             !runtime::is_qwen4_exp_artifact(options.artifact_path)) {
@@ -786,25 +1016,29 @@ public:
         construct(std::move(engine_options));
     }
 
-    // The family's instance and core. Where the device refuses the requests' state, KV, workspace
-    // or graphs, the Engine frees the attempt and loads again without what it put there by itself:
+    // The family's instance and core. Where the device refuses the weights, the requests' state,
+    // KV, workspace or graphs, the Engine frees the attempt and loads again without what it put
+    // there by itself:
     // - The Vision tower (--vision-residency auto) of a family with a core of its own goes to
     //   pinned host memory.
     // - The drafter (no --spec, with_family_speculation) goes, with its rounds' buffers.
     //   Qwen4-35B-A3B at two requests of 524,288 positions with INT8 KV and Vision in overlay on
     //   an RTX 3090 (24 GB) started with 406 MiB free without its MTP block, whose 0.7 GiB then
-    //   left too little.
+    //   left too little. A Qwen3.5-core artifact's DFlash2 drafter gives way to its MTP block
+    //   first: on an RTX 3090 the 27B GSQ-RCO IQ3_S keeps 124,928 tokens of BF16 KV beside
+    //   DFlash2 (13.4 GiB of weights), 149,120 beside the block (11.6 GiB) and 178,368
+    //   without drafts (10.9 GiB), so a 131,072-token window drafts with the block.
     void construct(EngineOptions requested) {
+        const SpeculativeOptions asked = requested.speculative;
         for (;;) {
             const bool tower = options.enable_vision &&
-                               !runtime::is_mistral5_artifact(options.artifact_path) &&
                                requested.vision_residency == VisionResidency::Auto &&
                                options.vision_residency != VisionResidency::Overlay &&
                                own_family_artifact(options.artifact_path);
             const bool drafts = options.speculative.automatic &&
                                 options.speculative.backend != SpeculativeBackend::None;
             if (!tower && !drafts) {
-                construct_family();
+                attempt_family();
                 return;
             }
             // The attempt's failed phases end the startup only where the Engine does not load
@@ -830,7 +1064,7 @@ public:
                 }
             };
             try {
-                construct_family();
+                attempt_family();
                 options.startup_observer = observer;
                 return;
             } catch (const DeviceMemoryExhausted& error) {
@@ -840,21 +1074,43 @@ public:
                     replay();
                     throw;
                 }
-                release_family();
+                // CUDA keeps some errors for the rest of the process, so no other attempt can
+                // start: the first one's error is the report.
+                if (!release_family()) {
+                    replay();
+                    throw;
+                }
                 if (tower && resident) {
                     runtime::publish_diagnostic(
                         options.diagnostic_observer, DiagnosticLevel::Warning,
-                        "Vision: the tower does not fit the device beside the requests' state, KV "
-                        "and workspace (%s); loading again with it in pinned host memory",
+                        "Vision: the tower does not fit the device beside the other weights, the "
+                        "requests' state, KV and workspace (%s); loading again with it in pinned "
+                        "host memory",
                         error.what());
                     requested.vision_residency = VisionResidency::Overlay;
+                } else if (options.speculative.backend == SpeculativeBackend::DFlash2 &&
+                           !own_family_artifact(options.artifact_path) &&
+                           artifact::Reader(options.artifact_path)
+                               .directory()
+                               .components.contains("mtp")) {
+                    runtime::publish_diagnostic(
+                        options.diagnostic_observer, DiagnosticLevel::Warning,
+                        "speculation: the DFlash2 drafter chosen without --spec does not fit "
+                        "the device beside the weights, the requests' state, KV and workspace "
+                        "(%s); loading again with the MTP block",
+                        error.what());
+                    requested.speculative.backend      = SpeculativeBackend::Mtp;
+                    requested.speculative.draft_tokens = SpeculativeOptions::kAutomaticDraftTokens;
+                    requested.speculative.ngram_draft_tokens =
+                        SpeculativeOptions::kDefaultNgramDraftTokens;
                 } else {
                     runtime::publish_diagnostic(
                         options.diagnostic_observer, DiagnosticLevel::Warning,
                         "speculation: the drafts chosen without --spec do not fit the device "
-                        "beside the requests' state, KV and workspace (%s); loading again without "
-                        "drafts",
+                        "beside the weights, the requests' state, KV and workspace (%s); loading "
+                        "again without drafts",
                         error.what());
+                    requested.speculative           = asked;
                     requested.speculative.automatic = false;
                     // The floor applies only to drafts.
                     requested.speculative.draft_min_p.reset();
@@ -867,18 +1123,39 @@ public:
         }
     }
 
-    // Frees a construction attempt's core and instance, and with them their device memory.
-    void release_family() {
+    // construct_family(). When it throws on Windows or WSL2, the log gets what the process then held
+    // of every GPU's memory.
+    void attempt_family() {
+        try {
+            construct_family();
+        } catch (...) {
+            if (const std::string memory = video_memory_report(device); !memory.empty()) {
+                runtime::publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+                                            "WDDM memory when the start failed: %s",
+                                            memory.c_str());
+            }
+            throw;
+        }
+        if (const std::string memory = video_memory_report(device); !memory.empty()) {
+            runtime::publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Debug,
+                                        "WDDM memory: %s", memory.c_str());
+        }
+    }
+
+    // Frees a construction attempt's core and instance, and with them their device memory. False
+    // when a GPU then refuses to wait for its work.
+    [[nodiscard]] bool release_family() {
         core.emplace<std::monostate>();
         active.reset();
         flash.reset();
         gemma.reset();
         flint.reset();
         mistral5.reset();
+        muse.reset();
         deepseek.reset();
         hy4.reset();
         inkling.reset();
-        device.synchronize();
+        return device.try_synchronize() == cudaSuccess;
     }
 
     // The instance and core of the artifact's family under options.
@@ -934,6 +1211,23 @@ public:
             StartupPhaseScope finalize_phase(options.startup_observer,
                                              StartupPhase::EngineFinalize);
             core = std::make_unique<Mistral5Core>(*mistral5, device, options);
+            finalize_phase.complete();
+            return;
+        }
+        if (runtime::is_muse_glimmer_artifact(options.artifact_path)) {
+            require_own_core_concurrency(options, "Muse Glimmer", kMaximumConcurrency);
+            auto constructed    = runtime::construct_muse_glimmer(options, device);
+            muse                = std::move(constructed.instance);
+            load                = std::move(constructed.load);
+            load.cuda_sync_mode = device.sync_mode();
+            load.driver_model   = driver_model_description();
+            model_metadata      = std::move(constructed.model_metadata);
+            sampling_defaults   = muse->frontend.sampling_defaults();
+            options.cuda_graph_mode =
+                runtime::resolved_cuda_graph_mode(muse->executor->options().cuda_graphs);
+            StartupPhaseScope finalize_phase(options.startup_observer,
+                                             StartupPhase::EngineFinalize);
+            core = std::make_unique<MuseGlimmerCore>(*muse, device, options);
             finalize_phase.complete();
             return;
         }
@@ -1165,6 +1459,7 @@ public:
                               std::is_same_v<CoreState, std::unique_ptr<Gemma4Core>> ||
                               std::is_same_v<CoreState, std::unique_ptr<FlintCore>> ||
                               std::is_same_v<CoreState, std::unique_ptr<Mistral5Core>> ||
+                              std::is_same_v<CoreState, std::unique_ptr<MuseGlimmerCore>> ||
                               std::is_same_v<CoreState, std::unique_ptr<DeepSeekV41Core>> ||
                               std::is_same_v<CoreState, std::unique_ptr<Hy4FlashCore>> ||
                               std::is_same_v<CoreState, std::unique_ptr<Inkling2Core>>) {
@@ -1197,6 +1492,7 @@ public:
     [[nodiscard]] const models::qwen3_5::Frontend& frontend() const {
         return gemma      ? gemma->frontend
                : mistral5 ? mistral5->frontend
+               : muse     ? muse->frontend
                : flint    ? flint->frontend
                : deepseek ? deepseek->frontend
                : hy4      ? hy4->frontend
@@ -1208,6 +1504,7 @@ public:
     [[nodiscard]] std::uint32_t capacity() const {
         return gemma      ? gemma->capacity
                : mistral5 ? mistral5->capacity
+               : muse     ? muse->capacity
                : flint    ? flint->capacity
                : deepseek ? deepseek->capacity
                : hy4      ? hy4->capacity
@@ -1233,6 +1530,7 @@ public:
     std::unique_ptr<runtime::Gemma4Instance> gemma;
     std::unique_ptr<runtime::FlintInstance> flint;
     std::unique_ptr<runtime::Mistral5Instance> mistral5;
+    std::unique_ptr<runtime::MuseGlimmerInstance> muse;
     std::unique_ptr<runtime::DeepSeekV41Instance> deepseek;
     std::unique_ptr<runtime::Hy4FlashInstance> hy4;
     std::unique_ptr<runtime::Inkling2Instance> inkling;
@@ -1494,6 +1792,7 @@ std::vector<float> Engine::score_tokens(std::vector<TokenId> tokens, std::uint32
                           std::is_same_v<CoreState, std::unique_ptr<Impl::Gemma4Core>> ||
                           std::is_same_v<CoreState, std::unique_ptr<Impl::FlintCore>> ||
                           std::is_same_v<CoreState, std::unique_ptr<Impl::Mistral5Core>> ||
+                          std::is_same_v<CoreState, std::unique_ptr<Impl::MuseGlimmerCore>> ||
                           std::is_same_v<CoreState, std::unique_ptr<Impl::DeepSeekV41Core>> ||
                           std::is_same_v<CoreState, std::unique_ptr<Impl::Hy4FlashCore>> ||
                           std::is_same_v<CoreState, std::unique_ptr<Impl::Inkling2Core>>) {
@@ -1592,6 +1891,10 @@ std::vector<GenerationHandle> Engine::submit_group(std::vector<GenerationSubmiss
                 RequestErrorKind::ContextLengthExceeded,
                 context_capacity_error(entry.summary.prompt_tokens, impl_->options.max_context));
         }
+        if (entry.options.execution.prompt_logprobs && !scores_prompts()) {
+            throw std::invalid_argument(
+                "this Engine does not score prompts (prompt_logprobs needs --prompt-logprobs)");
+        }
         resolved.push_back(std::move(entry));
     }
 
@@ -1599,7 +1902,9 @@ std::vector<GenerationHandle> Engine::submit_group(std::vector<GenerationSubmiss
     std::vector<std::size_t> queued;
     for (std::size_t index = 0; index < submissions.size(); ++index) {
         Resolved& entry = resolved[index];
-        if (entry.options.execution.requested_output_tokens != 0) {
+        // A scored prompt runs whatever its output budget: its records are the answer.
+        if (entry.options.execution.requested_output_tokens != 0 ||
+            entry.options.execution.prompt_logprobs) {
             queued.push_back(index);
             continue;
         }
@@ -1639,9 +1944,12 @@ std::vector<GenerationHandle> Engine::submit_group(std::vector<GenerationSubmiss
                 }
                 using Core = typename CoreState::element_type;
                 std::vector<typename Core::GroupMember> group;
+                std::vector<models::qwen3_5::PreparedPrompt::ReplyKeeper> keepers;
                 group.reserve(queued.size());
+                keepers.reserve(queued.size());
                 for (const std::size_t index : queued) {
                     GenerationSubmission& submission = submissions[index];
+                    keepers.push_back(submission.prompt.impl_->value.take_reply_keeper());
                     group.push_back(typename Core::GroupMember{
                         .prompt           = std::move(submission.prompt.impl_->value),
                         .prompt_summary   = resolved[index].summary,
@@ -1655,7 +1963,7 @@ std::vector<GenerationHandle> Engine::submit_group(std::vector<GenerationSubmiss
                 for (std::size_t k = 0; k < queued.size(); ++k) {
                     handles[queued[k]] = GenerationHandle(std::make_unique<GenerationHandle::Impl>(
                         std::move(keep_alive[k]), std::move(members[k]),
-                        resolved[queued[k]].sampling));
+                        resolved[queued[k]].sampling, std::move(keepers[k])));
                 }
             }
         },
@@ -1678,9 +1986,9 @@ GenerationHandle Engine::submit_branches(std::vector<GenerationBranch> branches,
     if (!runs_branches()) { throw std::invalid_argument("this Engine runs no branched reads"); }
     if (options.execution.requested_output_tokens != 1 || !options.execution.logprobs ||
         options.execution.structured_output.kind != StructuredOutputKind::None ||
-        !options.execution.readout_tokens.empty()) {
+        !options.execution.readout_tokens.empty() || options.execution.prompt_logprobs) {
         throw std::invalid_argument("branched reads take one token with logprobs, no structured "
-                                    "output and no readout of their own");
+                                    "output, no readout of their own and no prompt scoring");
     }
     if (observation.live_timings) { observation.phase_timings = true; }
     if (consumer_mode != OutputConsumerMode::Streaming &&
@@ -1764,11 +2072,16 @@ GenerationHandle Engine::submit_branches(std::vector<GenerationBranch> branches,
         impl_->core);
 }
 
+bool Engine::scores_prompts() const {
+    if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    return impl_->options.purpose == EnginePurpose::Generation && impl_->options.prompt_logprobs;
+}
+
 bool Engine::runs_branches() const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
     if (impl_->options.purpose != EnginePurpose::Generation) { return false; }
-    if (impl_->flash || impl_->gemma || impl_->flint || impl_->mistral5 || impl_->deepseek || impl_->hy4 ||
-        impl_->inkling) {
+    if (impl_->flash || impl_->gemma || impl_->flint || impl_->mistral5 || impl_->muse ||
+        impl_->deepseek || impl_->hy4 || impl_->inkling) {
         return true;
     }
     return impl_->active->program->runs_branched_reads();
@@ -1777,7 +2090,8 @@ bool Engine::runs_branches() const {
 bool Engine::read_endpoints_need_drafting() const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
     if (impl_->options.purpose != EnginePurpose::Generation || impl_->flash || impl_->gemma ||
-        impl_->flint || impl_->mistral5 || impl_->deepseek || impl_->hy4 || impl_->inkling) {
+        impl_->flint || impl_->mistral5 || impl_->muse || impl_->deepseek || impl_->hy4 ||
+        impl_->inkling) {
         return false;
     }
     return impl_->options.speculative.backend != SpeculativeBackend::None;
@@ -1785,8 +2099,8 @@ bool Engine::read_endpoints_need_drafting() const {
 
 std::uint32_t Engine::branch_token_limit() const {
     if (!runs_branches()) { return 0; }
-    if (impl_->flash || impl_->gemma || impl_->flint || impl_->mistral5 || impl_->deepseek || impl_->hy4 ||
-        impl_->inkling) {
+    if (impl_->flash || impl_->gemma || impl_->flint || impl_->mistral5 || impl_->muse ||
+        impl_->deepseek || impl_->hy4 || impl_->inkling) {
         return std::numeric_limits<std::uint32_t>::max();
     }
     return impl_->active->program->prefill_batch_capacity();
@@ -1826,8 +2140,8 @@ std::uint32_t Engine::concurrent_output_budget(const PreparedPrompt& prompt) con
         throw std::logic_error("concurrent_output_budget requires a Generation Engine");
     }
     if (prompt.impl_ == nullptr) { throw std::invalid_argument("PreparedPrompt is empty"); }
-    if (impl_->flash || impl_->gemma || impl_->flint || impl_->mistral5 || impl_->deepseek || impl_->hy4 ||
-        impl_->inkling) {
+    if (impl_->flash || impl_->gemma || impl_->flint || impl_->mistral5 || impl_->muse ||
+        impl_->deepseek || impl_->hy4 || impl_->inkling) {
         // One sequence at a time: the whole window past the prompt.
         const std::uint32_t prompt_tokens = prompt.impl_->summary.prompt_tokens;
         return prompt_tokens >= impl_->capacity() ? 0U : impl_->capacity() - prompt_tokens + 1U;
@@ -1926,7 +2240,7 @@ void Engine::clear_context_cache() {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
     std::scoped_lock io(impl_->slot_io_mutex);
     if (impl_->with_own_core([](auto& core) { core.clear_context_cache(); })) {
-        impl_->frontend().clear_media_cache();
+        impl_->frontend().clear_caches();
         return;
     }
     std::visit(
@@ -1941,7 +2255,7 @@ void Engine::clear_context_cache() {
             }
         },
         impl_->core);
-    impl_->frontend().clear_media_cache();
+    impl_->frontend().clear_caches();
 }
 
 std::vector<SlotState> Engine::slot_states() const {

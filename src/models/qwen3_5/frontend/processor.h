@@ -169,9 +169,41 @@ struct ImageGridPlan {
                                                          const ImageGridPlan& plan,
                                                          const ImageGridOptions& options);
 
+// Muse Glimmer 1.5's media (processor_config.json of the artifact's vision component; video as
+// vLLM prepares it): patches of `patch` pixels in pairs of frames (an image's frame twice),
+// `merge` x `merge` patches a prompt position. An image is resized (bicubic, antialiased) to the
+// grid of at most image_tokens cells of merge * patch pixels nearest its aspect (a quarter of that
+// at low detail). A video samples `fps` frames a second, at most `frames`, in pairs; its frames are
+// resized (PIL Lanczos) to the grid of at most frame_tokens cells of merge * pool * patch pixels,
+// fewer when the clip would take more than three quarters of the context or of the live bytes, and
+// the tower averages pool x pool patches, so a pair takes one position a cell.
+struct MuseMediaOptions {
+    int patch                  = 14;
+    int merge                  = 2;
+    int pool                   = 2;
+    std::uint32_t image_tokens = 4096;
+    std::uint32_t frame_tokens = 256;
+    double fps                 = 2.0;
+    int frames                 = 600;
+};
+
+// The release's smart_resize: the pixel size of the grid of `cell`-pixel cells, at most
+// max_tokens of them, nearest the aspect of height x width (CPython's choice among equals).
+struct MuseSize {
+    int height = 0, width = 0;
+};
+[[nodiscard]] MuseSize muse_resize(int height, int width, int cell, std::uint64_t max_tokens);
+
+// PIL's Image.resize with Resampling.LANCZOS of RGB bytes [height][width][3], exactly.
+[[nodiscard]] std::vector<std::uint8_t> pil_lanczos_resize(std::span<const std::uint8_t> rgb,
+                                                           int width, int height, int out_width,
+                                                           int out_height);
+
 struct ProcessorOptions {
     // Present for Gemma 4, whose media take its own geometry and placeholders.
     std::optional<GemmaMediaOptions> gemma;
+    // Present for Muse Glimmer 1.5, likewise.
+    std::optional<MuseMediaOptions> muse;
     // Present for DeepSeek-V4.1, likewise.
     std::optional<DeepSeekMediaOptions> deepseek;
     // The image grid for Inkling 2 or Mistral 5.
@@ -219,6 +251,8 @@ struct ProcessedInput {
     std::vector<std::uint32_t> rewrite_execution_frontiers;
     std::vector<std::optional<std::uint32_t>> message_boundaries;
     std::vector<std::optional<std::uint32_t>> cache_boundaries;
+    std::optional<OpenRun> open_run;
+    std::size_t sampled_tokens = 0;
     PreprocessStats stats;
 
     [[nodiscard]] std::span<const std::int32_t> position_axis(int axis) const;
@@ -239,6 +273,9 @@ struct EncodedChat {
     std::vector<std::uint32_t> rewrite_execution_frontiers;
     std::vector<std::optional<std::uint32_t>> message_boundaries;
     std::vector<std::optional<std::uint32_t>> cache_boundaries;
+    // BoundaryEncodedText's, with `sampled` runs.
+    std::optional<OpenRun> open_run;
+    std::size_t sampled_tokens = 0;
 };
 
 // The placeholder token an image and a video soft token is written as.
@@ -253,11 +290,20 @@ inline constexpr MediaPads kDeepSeekMediaPads{"<｜deepseek_image｜>", "<｜dee
 // Inkling 2 takes no video; its template writes the image token after <|content_image|>.
 inline constexpr MediaPads kMistralMediaPads{"[IMG]", "[IMG]"};
 inline constexpr MediaPads kInklingMediaPads{"<|unused_200054|>", "<|unused_200054|>"};
+inline constexpr MediaPads kMuseMediaPads{"<|patch|>", "<|video|>"};
 
 EncodedChat
 encode_rendered_chat(const Tokenizer& tokenizer, const RenderedChat& rendered,
                      std::size_t maximum_tokens = std::numeric_limits<std::size_t>::max(),
-                     MediaPads pads             = kQwenMediaPads);
+                     MediaPads pads             = kQwenMediaPads,
+                     SampledRuns* sampled       = nullptr);
+
+// The tokens a prompt of at most `maximum_prompt_tokens` takes with `sampled` runs; a longer one
+// counts in the tokenizer's tokens.
+[[nodiscard]] std::size_t count_rendered_chat(const Tokenizer& tokenizer,
+                                              const RenderedChat& rendered,
+                                              std::size_t maximum_prompt_tokens, MediaPads pads,
+                                              SampledRuns* sampled);
 
 class Processor {
 public:
@@ -266,12 +312,16 @@ public:
 
     [[nodiscard]] std::size_t count_tokens(std::vector<ChatMessage> messages,
                                            ChatRenderOptions render_options  = {},
-                                           const PreparationControl& control = {}) const;
+                                           const PreparationControl& control = {},
+                                           std::size_t maximum_prompt_tokens =
+                                               std::numeric_limits<std::size_t>::max(),
+                                           SampledRuns* sampled = nullptr) const;
 
     ProcessedInput
     process(std::vector<ChatMessage> messages, ChatRenderOptions render_options = {},
             const PreparationControl& control = {},
-            std::size_t maximum_prompt_tokens = std::numeric_limits<std::size_t>::max()) const;
+            std::size_t maximum_prompt_tokens = std::numeric_limits<std::size_t>::max(),
+            SampledRuns* sampled              = nullptr) const;
 
 private:
     const Tokenizer& tokenizer_;

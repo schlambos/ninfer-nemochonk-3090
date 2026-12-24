@@ -26,7 +26,7 @@ namespace {
 using namespace ninfer;
 namespace m5 = ninfer::models::mistral5;
 
-constexpr std::uint32_t kBlocks   = (m5::width * m5::latent) / 32; // 98,304
+constexpr std::uint32_t kBlocks   = (m5::Nano::width * m5::Nano::latent) / 32; // 98,304
 constexpr std::uint32_t kRawBytes = kBlocks * kMxfp4Pal2BlockBytes; // 1,671,168
 
 int failures = 0;
@@ -351,8 +351,8 @@ void test_cpu_parity(const std::vector<std::uint8_t>& raw, const std::vector<std
         return v;
     };
     for (int up : {1, 0}) {
-        const int k = up ? m5::latent : m5::width;
-        const int n = up ? m5::width : m5::latent;
+        const int k = up ? m5::Nano::latent : m5::Nano::width;
+        const int n = up ? m5::Nano::width : m5::Nano::latent;
         const int begin = up ? 33 : 17;
         const int end   = up ? 97 : 81;
         std::vector<std::vector<float>> xs;
@@ -488,15 +488,15 @@ int test_gpu_parity(const std::vector<std::pair<std::vector<std::uint8_t>, std::
         for (int p = 0; p < pairs; ++p) {
             ids[std::size_t(p)] = (p % 3 == 0 && p > 0) ? ids[std::size_t(p - 1)] : int(rng.next() % kExperts);
         }
-        std::vector<__nv_bfloat16> h_in(static_cast<std::size_t>(n) * m5::latent);
+        std::vector<__nv_bfloat16> h_in(static_cast<std::size_t>(n) * m5::Nano::latent);
         for (auto& v : h_in) { v = __float2bfloat16_rn(float(int(rng.next() % 1001) - 500) / 250.0f); }
 
         DeviceBuffer d_ids(ids.size() * sizeof(int));
         DeviceBuffer d_in(h_in.size() * sizeof(__nv_bfloat16));
-        DeviceBuffer d_mid_r(std::size_t(pairs) * m5::width * sizeof(__nv_bfloat16));
-        DeviceBuffer d_mid_p(std::size_t(pairs) * m5::width * sizeof(__nv_bfloat16));
-        DeviceBuffer d_out_r(std::size_t(pairs) * m5::latent * sizeof(__nv_bfloat16));
-        DeviceBuffer d_out_p(std::size_t(pairs) * m5::latent * sizeof(__nv_bfloat16));
+        DeviceBuffer d_mid_r(std::size_t(pairs) * m5::Nano::width * sizeof(__nv_bfloat16));
+        DeviceBuffer d_mid_p(std::size_t(pairs) * m5::Nano::width * sizeof(__nv_bfloat16));
+        DeviceBuffer d_out_r(std::size_t(pairs) * m5::Nano::latent * sizeof(__nv_bfloat16));
+        DeviceBuffer d_out_p(std::size_t(pairs) * m5::Nano::latent * sizeof(__nv_bfloat16));
         DeviceBuffer d_ws(m5::kernels::expert_workspace_bytes(n) + 256);
         CUDA_CHECK(cudaMemcpy(d_ids.p, ids.data(), ids.size() * sizeof(int), cudaMemcpyHostToDevice));
         CUDA_CHECK(cudaMemcpy(d_in.p, h_in.data(), h_in.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));

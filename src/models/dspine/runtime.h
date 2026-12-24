@@ -32,7 +32,10 @@
 
 namespace ninfer::models::dspine {
 
+struct ProposalTree;
+
 struct RuntimeOptions {
+    bool tree = false;
     std::uint32_t sequences = 1;
     // Lanes per sequence beside its live one: the states the family keeps of it.
     std::uint32_t kept_states = 0;
@@ -121,10 +124,17 @@ public:
     // (1..draft_tokens) positions after the row's anchor, the token at its position, against the
     // context its lane holds before that position, and each draft's probability under the
     // drafter's refined law, k a row in `drafts` and `confidence`; returns once both are on the
-    // host.
+    // host. With `samplers` (one a row, runtime/contract/draft_sampling.h), a DFlash2, DFlash or
+    // DSpark drafter draws a Gumbel row's drafts instead: its own draws under the noise of the
+    // target's decode keys at the positions they fill (candidate_selector_path's `coupled`). A
+    // DSpine drafter's drafts stay greedy. For a single greedy DFlash2 tree, leave
+    // confidence empty. Pass k draft slots for a copy lookup on the greedy chain,
+    // or an empty span if only the tree is needed.
     void draft(std::span<const std::uint32_t> lanes, std::span<const std::int32_t> anchors,
                std::span<const std::uint32_t> positions, std::uint32_t k,
-               std::span<std::int32_t> drafts, std::span<float> confidence, cudaStream_t stream);
+               std::span<std::int32_t> drafts, std::span<float> confidence, cudaStream_t stream,
+               std::span<const ops::SamplingConfig> samplers = {}, ProposalTree* tree = nullptr);
+    void compact_features(std::span<const std::int32_t> path, cudaStream_t stream);
     // Copies one lane's whole ring into another.
     void copy_lane(std::uint32_t from, std::uint32_t to, cudaStream_t stream);
 
@@ -187,7 +197,7 @@ private:
     std::vector<CyclicKVCacheLayerView> views_;
     std::unique_ptr<WorkspaceArena> work_;
     // A proposal's inputs on their way to the device, then its drafts and confidences back.
-    std::unique_ptr<PinnedHostBuffer> staging_;
+    std::unique_ptr<PinnedHostBuffer> staging_, tree_staging_;
     // The drafter: DSpine's, DFlash2's or DFlash's.
     std::unique_ptr<Drafter> drafter_;
     std::unique_ptr<dflash2::Drafter> dflash2_;
@@ -197,6 +207,8 @@ private:
         bool warmed = false;
     };
     std::unordered_map<std::uint32_t, GraphSlot> draft_graphs_;
+    // The operands hold a coupled call's sampling configs rather than greedy ones.
+    bool sampled_configs_ = false;
     std::unordered_map<std::uint32_t, GraphSlot> commit_graphs_;
 };
 

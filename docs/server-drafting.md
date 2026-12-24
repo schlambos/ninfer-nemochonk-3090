@@ -72,14 +72,17 @@ single long request can land on text the drafter predicts better or worse. On th
 request at a time, a wide round kept 4.9 drafts against 4.4 at a fixed 15, and wide rounds right
 after narrow ones kept 5.7, so the narrow rounds leave the drafter's context intact.
 
-The Flash-Next, Gemma 4, Flint, DeepSeek-V4.1 and Inkling 2 Engines verify a round's rows packed at their
-own widths: a request verifies its anchor and the drafts it can take (its own extent after the
-draft floor, a lookup's length, and its output budget), not the widest request's. A round where a
-request gathers logprobs keeps every request at the round's width. With `--adaptive-mtp` these
-Engines also plan each request's extent (the Flash-Next Engine only a lone request's, see below):
+The Flash-Next, Gemma 4, Flint, Mistral 5, Muse Glimmer, DeepSeek-V4.1 and Inkling 2 Engines verify a round's
+rows packed at their own widths: a request verifies its anchor and the drafts it can take (its own
+extent after the draft floor, a lookup's length, and its output budget), not the widest request's.
+A round where a request gathers logprobs keeps every request at the round's width. With
+`--adaptive-mtp` the Gemma 4 and Flash-Next Engines also plan each request's extent (the Flash-Next
+Engine only a lone request's, see below):
 they price a round by the rows it verifies, from the round times measured at each total, and keep
 the extents that give the most expected committed tokens per second, so a request whose drafts stop
-surviving verifies fewer of them while one whose drafts survive verifies all. The Qwen3.5 Programs
+surviving verifies fewer of them while one whose drafts survive verifies all. A request still
+verifies its first draft in its first four rounds and once after eight rounds without it, so a plan
+that cut it to none learns when its drafts survive again. The Qwen3.5 Programs
 keep one width per round (their verification runs from CUDA Graphs per batch and width; attention
 and Gated DeltaNet already skip the columns past each request's extent). The Flash-Next Engine's
 controller picks the width of a lone request's round; a round of several requests drafts three
@@ -104,8 +107,8 @@ follow any plain step, and both modes commit the target's own tokens, so the tex
 A new request starts with drafts.
 
 Steps of several requests go through the same gate, one for each count of decoding requests up to
-eight, in the Qwen3.5 Programs' MTP rounds and in the Flash-Next, Gemma 4, Flint, Mistral 5,
-DeepSeek-V4.1, Hy4-Flash and Inkling 2 Engines: a step is timed when every decoding request takes
+eight, in the Qwen3.5 Programs' MTP rounds and in the Flash-Next, Gemma 4, Flint, Mistral 5, Muse
+Glimmer, DeepSeek-V4.1, Hy4-Flash and Inkling 2 Engines: a step is timed when every decoding request takes
 it and nothing else runs beside, and the count runs plain steps while those commit tokens faster
 than rounds. How a card's rounds grow with the rows they verify sets the count from which plain
 steps win (on an RTX 3090 Qwen4-35B-A3B's MTP rounds win for one and two requests and lose at four
@@ -185,9 +188,9 @@ where it goes to pinned host memory (`overlay`):
   holds more of them;
 - Qwen3.8-Flash-Next or Qwen4 with every expert on one GPU, where the weights do not leave room for
   the requests' whole context beside the tower;
-- Qwen3.8-Flash-Next, Qwen4, Gemma 4, DeepSeek-V4.1 or Inkling 2, where the GPU refuses the
-  requests' state, KV or CUDA Graphs at startup: the Engine frees the attempt, logs a warning and
-  loads again.
+- Qwen3.8-Flash-Next, Qwen4, Gemma 4, DeepSeek-V4.1, Inkling 2 or Mistral 5 Nano, where the GPU
+  refuses the requests' state, KV or CUDA Graphs at startup: the Engine frees the attempt, logs a
+  warning and loads again.
 
 The first table gives the decode speed, in tok/s, of the same five
 replies (two texts, a conversation of two 1,024 x 1,024 images and a follow-up turn) and the time to

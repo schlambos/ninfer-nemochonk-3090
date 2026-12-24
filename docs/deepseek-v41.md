@@ -11,13 +11,15 @@ model family next to Qwen3.5, Flash-Next, Gemma 4 and Flint: its own executor
 (`src/models/deepseek_v41`) and Engine core
 (`src/runtime/engine/deepseek_v41_core`), sharing the Qwen3.5 frontend for tokenization, chat
 templates, output parsing and the serving protocols in a DeepSeek dialect. `--loop-adapter`
-attaches Jason Titus's loop adapter, which runs blocks 24-35 a second time a token
+attaches a loop adapter, which runs blocks 24-35 two or three times a token
 ([Looped DeepSeek-V4.1](https://iamwavecut.github.io/ninfer-all/docs/looped-deepseek.html#looped-deepseek-v41)).
 
 | Reference | Use this page to |
 |---|---|
 | [DeepSeek results](https://iamwavecut.github.io/ninfer-all/docs/deepseek-results.html) | Compare throughput, placement and numerical checks. |
 | [DeepSeek execution](https://iamwavecut.github.io/ninfer-all/docs/deepseek-execution.html) | Inspect prompt processing and the DSpark drafter. |
+
+Use the [OpenUncensored GGUF](https://huggingface.co/WaveCut/DeepSeek-V4.1-Flash-1214-OpenUncensored-LoRA-NInfer-all) with an unedited DeepSeek-V4.1-Flash 1214 base for [per-request control](https://iamwavecut.github.io/ninfer-all/docs/adapters.html#openuncensored-direction-adapters).
 
 ## What runs
 
@@ -58,9 +60,8 @@ attaches Jason Titus's loop adapter, which runs blocks 24-35 a second time a tok
   prompt rows the output depends on ([below](https://iamwavecut.github.io/ninfer-all/docs/deepseek-execution.html#the-prefill-tail)), prefix reuse across turns and
   requests with
   host-memory images ([below](#prefix-reuse)), branched reads for
-  [typed decisions](https://iamwavecut.github.io/ninfer-all/docs/decisions.html#typed-decisions) (a choice of at most 26 options and a box grid of
-  at most 26 values: the tokenizer groups digits, so a label of several digits cannot be read a
-  digit at a time), structured output, streaming, log probabilities,
+  [typed decisions](https://iamwavecut.github.io/ninfer-all/docs/decisions.html#typed-decisions)
+  (wide choices use letter-digit codes when the tokenizer groups digits), structured output, streaming, log probabilities,
   causal scoring (`ninfer-perplexity`; a window that does not start with `<｜begin▁of▁sentence｜>`
   gets it in front), and the model's DSML tool calls returned as OpenAI tool calls, under the
   tool's JSON Schema when it is `strict` and beside a response format:
@@ -91,7 +92,9 @@ attaches Jason Titus's loop adapter, which runs blocks 24-35 a second time a tok
   GGUF, [below](https://iamwavecut.github.io/ninfer-all/docs/deepseek-execution.html#the-dspark-drafter)) drafts with `--spec dspark`: up to 5 tokens a round
   (`--draft-tokens`, 1 to 5), kept while the drafter's confidence is at least `--draft-confidence`
   (0.5 by default), verified by the target in one pass of decode rows. Its tokens and log
-  probabilities are plain decoding's.
+  probabilities are plain decoding's. Without `--spec` such an artifact drafts with it while one
+  request decodes, with device experts or host experts
+  ([measurements](https://iamwavecut.github.io/ninfer-all/docs/deepseek-execution.html#the-dspark-drafter)).
 - **Speculative decoding by context lookup.** Without `--spec`, `--lookup-ngram N` proposes what
   followed the last N tokens' earlier occurrence in the sequence (up to `--lookup-draft-tokens`, 3
   by default, at most 7): the occurrence the sequence was already copying while it still matches,
@@ -114,10 +117,9 @@ and n-gram copy drafts, DSpark drafts while several requests decode, rotation sc
 (`--rope-yarn`, `--rope-scaling-factor`: the compressed blocks carry the release's own YaRN), video
 and the CPU vision tower, pipeline stages, and of the context cache the shared paged KV pool.
 Several GPUs divide the routed experts instead (`--devices 0,1
---tensor-parallel` with host or disk experts: each device its own banks, cache and copies, no CPU
-share, prompts in [spans](https://iamwavecut.github.io/ninfer-all/docs/deepseek-execution.html#prompt-spans) as on one device; without `--tensor-split` the first
-device, which also holds the model, serves fewer experts, so that every device's misses take the
-same time over its bus; a device whose cache holds its whole share loads it at startup; with
+--tensor-parallel` with host or disk experts: each device its own banks, cache, copies and CPU
+share (each device's CPU pool on cores of its own; the pools share the threads one device's pool takes alone, the default or `--expert-cpu-threads`), prompts in [spans](https://iamwavecut.github.io/ninfer-all/docs/deepseek-execution.html#prompt-spans) as on one device; the [automatic split](https://iamwavecut.github.io/ninfer-all/docs/memory.html#memory-plan)
+uses cache room and measured bandwidth to balance transfer times across devices; a device whose cache holds its whole share loads it at startup; with
 `--tensor-split 0,1` the first device holds no routed experts; [expert
 parallelism](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-parallelism.html#expert-parallelism-of-the-other-moe-families)).
 
@@ -275,7 +277,8 @@ revision `ba936ab8c9ed1702ff31a9425c25d002c1fb5de1`): ISTA-DASLab's 1017 RCO all
 llama.cpp a mean KL divergence of 0.214 from the release and 85.2% top-1 agreement on text, 0.140 and
 90.3% on code. Its later revisions keep this build's six text shards byte for byte in the
 `IQ2_XXS-Engram-Q3_K` folder, beside a Q3_K table. Atomic Chat's Uncensored GSQ-RCO repository
-([revision `22535644`](https://huggingface.co/AtomicChat/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF/tree/22535644a6d95bb92375ec23bee81d73c23f25ee))
+([AtomicChat/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF](https://huggingface.co/AtomicChat/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF),
+revision `22535644`)
 holds the same files byte for byte, its IQ1_M and Q2_K-Fast folders too: the release's weights,
 without an uncensoring edit. The third shard of revision `ba936ab8` holds the
 IQ4_NL table, whose rows are byte for byte the 1214 table artifact's. The other components come
@@ -354,8 +357,9 @@ release's encoder.
 
 The built-in expert routing profile (`--expert-placement hot`, the device cache's first contents)
 and the drafter's expert ranking (`--draft-experts`) were counted on 1017; 1214 routes differently,
-so they rank 1214's experts less well until they are counted for it. Jason Titus's loop adapter was
-trained on 1017's weights and is not meant for 1214.
+so they rank 1214's experts less well until they are counted for it. The
+[loop adapters](https://iamwavecut.github.io/ninfer-all/docs/looped-deepseek.html#looped-deepseek-v41) trained on 1214 are not those of 1017: each
+belongs with the release it was trained on.
 
 ### Uncensored
 
@@ -441,7 +445,12 @@ On a 24 GB card with host experts the GPU holds the 6.0 GiB of dense weights, tw
 (7.1 GiB), a 1.3 GiB workspace, the latent caches (40 MiB at 32,768 tokens of context) and an
 expert cache that takes the rest (7.9 GiB on an RTX 4090, of which a prompt span borrows up to
 1.3 GiB while it runs); the host pins 106.7 GiB of experts. With disk experts the host pins 138 MiB
-of transfer buffers and the experts' pages sit in the OS page cache.
+of transfer buffers and the experts' pages sit in the OS page cache. `ninfer-serve --kv-page-budget N`
+keeps every sequence's compressed rows in one pool of N MiB instead of one `--max-context` cache
+each ([Shared KV page pool](https://iamwavecut.github.io/ninfer-all/docs/memory.html#shared-kv-page-pool)).
+Without it, sequences whose caches cannot all reach `--max-context` share the room there is: 32 or
+64 of 1,048,576 positions start on an RTX 4090 with host experts and the Engram table
+([Shared growing caches](https://iamwavecut.github.io/ninfer-all/docs/memory.html#shared-growing-caches)).
 
 ## Expert residency
 
@@ -522,7 +531,8 @@ Before each pass the executor reads the rows it addresses and copies them to the
   table in RAM (`--ngram-lock` pins it), and `ram-hot` holds the rows a hot-row profile ranks first,
   as many as `--ngram-ram-mib` holds (4,096 MiB by default), and reads the rest from the file
   ([the hot-row profile](#the-hot-row-profile)). The table is 103.0 GiB, so `ram` and host experts
-  together need about 210 GiB of RAM.
+  together need about 210 GiB of RAM. The [resident reader](https://iamwavecut.github.io/ninfer-all/docs/flash-tables.html#reads-from-ram)
+  prefetches cache lines for later rows in the batch.
 - **Repeated rows.** A pass that addresses one row several times, as a prompt that repeats its
   n-grams or an image's positions (which all hash the pad n-grams) do, reads it from the file once
   and copies it to the other places (`--ngram-dedupe off` reads every place).
@@ -587,7 +597,11 @@ positions) reads images with `--vision`:
 - **The tower.** 32 blocks of width 1,024 (16 heads of 64, a SwiGLU MLP of width 2,816, a 2D RoPE
   over the patch grid) attend over all of an image's patches; after the final norm the aligner
   projects each 3 × 3 cell of patches through a GELU into the text model's width of 5,120. The
-  matrices multiply BF16 inputs into FP32 sums.
+  matrices multiply BF16 inputs into FP32 sums; the attention runs in the dense flash kernel,
+  without a score matrix. On an RTX 3090 a 1,280x960 image (6,348 patches) took 0.27 s, against
+  0.88 s with cuBLAS products around a separate softmax.
+  The aligner writes its output rows into the patch buffer after the tower consumes the patches.
+  The device reserves space for the larger of the two arrays.
 - **The text model.** The span's rows take the place of the tokens' embeddings. The router adds the
   release's image routing bias at those positions, and the Engram neither adds rows there nor
   looks back past them: an n-gram that would reach into an image starts after it.

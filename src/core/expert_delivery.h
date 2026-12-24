@@ -24,6 +24,9 @@ class RouteTrace;
 struct ExpertExtent {
     std::size_t file = 0;
     std::uint64_t offset = 0, bytes = 0;
+    // The extent's bytes in ordinary host memory (MaterializedArtifact::locked_bytes): staged copies
+    // and the CPU take them from there instead of reading the file. Null: read from the file.
+    const std::byte* memory = nullptr;
 };
 struct ExpertBlob {
     const void* pinned = nullptr;
@@ -110,6 +113,23 @@ struct ExpertCpuOptions {
     double share = 0;          // the share of a call's missing experts the CPU computes
     bool balance = false;      // instead, the split whose copies and products end soonest
     std::uint32_t threads = 0; // the CPU pool, the service thread included; 0: pool_cpu_count()
+    std::uint32_t first_core = 0; // the pool's first physical core (another pool holds those before)
+    // A narrow call's CPU-served miss that the CPU already computed at least this many times
+    // (2: nominated on the 3rd CPU service) stays on the CPU for the current call and nominates
+    // itself for a cost-aware asynchronous background fill on the side stream during a proven
+    // end-of-token gap. Also orders equal-pair misses hottest-first by tier count without changing
+    // the measured CPU/GPU split count. Counts reset on landing, halve every 128 decode passes,
+    // and clear at a prompt's first wide call (not small wide control feeds). 0: off.
+    std::uint32_t promote_misses = 0;
+    // Maximum extra asynchronous CPU-miss background fills issued per decode token across all
+    // layers (0: real zero-issue path).
+    std::uint32_t bg_fills_per_token = 1;
+    // Maximum bytes copied by asynchronous CPU-miss background fills per decode token (0: off).
+    std::uint64_t bg_fill_max_bytes = 8ULL << 20;
+    // Post-worker round pacing: avoid inter-layer round copies behind demand-copy calls or while
+    // the side stream is busy, and drain ordinary tier rounds preferentially inside proven
+    // end-of-token slack without suppressing required work.
+    bool pace_rounds = false;
 };
 
 // Fixed-size per-blob pinned host swap slot pool for FXS exclusive VRAM<->Host-RAM exchange.
@@ -162,7 +182,17 @@ struct ExpertDeliveryOptions {
     // What else the owner placed on the device, for an error that finds it short: "12,288 MiB of
     // weights, 9,216 MiB of attention caches for 393,216 positions".
     std::string residents;
-    std::uint64_t staging_bytes = 128ULL << 20; // disk only, two pinned halves
+    // Disk only: the two pinned halves that reads of the artifact's files fill while the other's
+    // copies run. Mistral 5 Nano with disk experts, the file in the page cache and no drafts
+    // reached the first token of 4,096 and 64,000 tokens in 1.87-1.88 and 9.23-9.25 s with 16 MiB
+    // against 2.03-2.05 and 9.39-9.40 s with 128 MiB on an RTX 4090 (i9-13900KF), and in 0.97-1.03
+    // and 6.28-6.35 s against 1.33-1.77 and 6.66-6.70 s on an RTX 5090 (Ryzen 9 9950X3D); 8 and 32
+    // MiB were slower on the RTX 4090, 4 and 2 MiB on the RTX 5090, decode the same; an RTX 3090 (EPYC
+    // 7B12) took 2.46-2.49 and 18.94-18.97 s against 2.89-3.06 and 19.13-19.44 s (2.34-2.37 and
+    // 18.73-18.78 s with 8 MiB).
+    std::uint64_t staging_bytes = 16ULL << 20;
+    // Disk only: the two halves of the direct path's device window (core/expert_direct.h).
+    std::uint64_t direct_bytes = 128ULL << 20;
     // Disk only: a drive mirror and the direct path (core/expert_disk.h).
     ExpertDiskReads disk{};
     // Whole-layer device windows that hold the experts the cache does not. Two let the next layer
@@ -220,12 +250,24 @@ struct ExpertDeliveryStats {
     std::uint64_t fxs_bg_skip_duplicate = 0, fxs_bg_skip_unprofitable = 0;
     std::uint64_t fxs_bg_skip_busy_victim = 0, fxs_bg_skip_rounds_busy = 0;
     std::uint64_t fxs_bg_skip_no_slack = 0, fxs_bg_skip_budget = 0, fxs_bg_skip_no_host_slot = 0;
+    // Separated cache admissions and H2D bytes: demand misses, ordinary tier rounds, and
+    // asynchronous CPU-miss background fills.
+    std::uint64_t demand_admissions = 0, round_admissions = 0, round_issued = 0;
+    std::uint64_t demand_copied_bytes = 0, round_copied_bytes = 0, cpu_bg_copied_bytes = 0;
+    // Asynchronous CPU-miss background fill observability (nominations distinct from admissions).
+    std::uint64_t cpu_bg_nominations = 0, cpu_bg_candidates = 0;
+    std::uint64_t cpu_bg_issued = 0, cpu_bg_completed = 0, cpu_bg_cancelled = 0;
+    std::uint64_t cpu_bg_skip_one_off = 0, cpu_bg_skip_resident = 0, cpu_bg_skip_pending = 0;
+    std::uint64_t cpu_bg_skip_lent = 0, cpu_bg_skip_duplicate = 0, cpu_bg_skip_unprofitable = 0;
+    std::uint64_t cpu_bg_skip_busy_victim = 0, cpu_bg_skip_rounds_busy = 0;
+    std::uint64_t cpu_bg_skip_no_slack = 0, cpu_bg_skip_budget = 0;
+    std::uint64_t cpu_bg_useful_hits = 0, cpu_bg_useful_fills = 0, cpu_bg_unused_evictions = 0;
     // Misses found already present in a layer bank (a prefetched layer, a repeated wide call).
     std::uint64_t bank_reuses = 0, prefetched_layers = 0;
     // Misses that entered a slot of a lent bank, and experts that left one (for another miss, or
     // because a wide call took the bank back).
     std::uint64_t lent_admissions = 0, lent_evictions = 0;
-    // Host-to-device expert bytes (misses and prefetches); device copies from a bank into the cache.
+    // Host-to-device expert bytes (misses, rounds, bg fills, prefetches); device copies from bank.
     std::uint64_t read_bytes = 0, copied_bytes = 0, promoted_bytes = 0;
     // Wide bank fills: exits per call, batches per planned layer (landed at handoff).
     std::uint64_t ahead_asked = 0, ahead_same_layer = 0, ahead_completed = 0, ahead_empty = 0;
@@ -275,6 +317,30 @@ struct ExpertDeliveryStats {
     now.fxs_bg_skip_no_slack -= start.fxs_bg_skip_no_slack;
     now.fxs_bg_skip_budget -= start.fxs_bg_skip_budget;
     now.fxs_bg_skip_no_host_slot -= start.fxs_bg_skip_no_host_slot;
+    now.demand_admissions -= start.demand_admissions;
+    now.round_admissions -= start.round_admissions;
+    now.round_issued -= start.round_issued;
+    now.demand_copied_bytes -= start.demand_copied_bytes;
+    now.round_copied_bytes -= start.round_copied_bytes;
+    now.cpu_bg_copied_bytes -= start.cpu_bg_copied_bytes;
+    now.cpu_bg_nominations -= start.cpu_bg_nominations;
+    now.cpu_bg_candidates -= start.cpu_bg_candidates;
+    now.cpu_bg_issued -= start.cpu_bg_issued;
+    now.cpu_bg_completed -= start.cpu_bg_completed;
+    now.cpu_bg_cancelled -= start.cpu_bg_cancelled;
+    now.cpu_bg_skip_one_off -= start.cpu_bg_skip_one_off;
+    now.cpu_bg_skip_resident -= start.cpu_bg_skip_resident;
+    now.cpu_bg_skip_pending -= start.cpu_bg_skip_pending;
+    now.cpu_bg_skip_lent -= start.cpu_bg_skip_lent;
+    now.cpu_bg_skip_duplicate -= start.cpu_bg_skip_duplicate;
+    now.cpu_bg_skip_unprofitable -= start.cpu_bg_skip_unprofitable;
+    now.cpu_bg_skip_busy_victim -= start.cpu_bg_skip_busy_victim;
+    now.cpu_bg_skip_rounds_busy -= start.cpu_bg_skip_rounds_busy;
+    now.cpu_bg_skip_no_slack -= start.cpu_bg_skip_no_slack;
+    now.cpu_bg_skip_budget -= start.cpu_bg_skip_budget;
+    now.cpu_bg_useful_hits -= start.cpu_bg_useful_hits;
+    now.cpu_bg_useful_fills -= start.cpu_bg_useful_fills;
+    now.cpu_bg_unused_evictions -= start.cpu_bg_unused_evictions;
     now.bank_reuses -= start.bank_reuses;
     now.prefetched_layers -= start.prefetched_layers;
     now.lent_admissions -= start.lent_admissions;
@@ -333,6 +399,30 @@ struct ExpertDeliveryStats {
     a.fxs_bg_skip_no_slack += b.fxs_bg_skip_no_slack;
     a.fxs_bg_skip_budget += b.fxs_bg_skip_budget;
     a.fxs_bg_skip_no_host_slot += b.fxs_bg_skip_no_host_slot;
+    a.demand_admissions += b.demand_admissions;
+    a.round_admissions += b.round_admissions;
+    a.round_issued += b.round_issued;
+    a.demand_copied_bytes += b.demand_copied_bytes;
+    a.round_copied_bytes += b.round_copied_bytes;
+    a.cpu_bg_copied_bytes += b.cpu_bg_copied_bytes;
+    a.cpu_bg_nominations += b.cpu_bg_nominations;
+    a.cpu_bg_candidates += b.cpu_bg_candidates;
+    a.cpu_bg_issued += b.cpu_bg_issued;
+    a.cpu_bg_completed += b.cpu_bg_completed;
+    a.cpu_bg_cancelled += b.cpu_bg_cancelled;
+    a.cpu_bg_skip_one_off += b.cpu_bg_skip_one_off;
+    a.cpu_bg_skip_resident += b.cpu_bg_skip_resident;
+    a.cpu_bg_skip_pending += b.cpu_bg_skip_pending;
+    a.cpu_bg_skip_lent += b.cpu_bg_skip_lent;
+    a.cpu_bg_skip_duplicate += b.cpu_bg_skip_duplicate;
+    a.cpu_bg_skip_unprofitable += b.cpu_bg_skip_unprofitable;
+    a.cpu_bg_skip_busy_victim += b.cpu_bg_skip_busy_victim;
+    a.cpu_bg_skip_rounds_busy += b.cpu_bg_skip_rounds_busy;
+    a.cpu_bg_skip_no_slack += b.cpu_bg_skip_no_slack;
+    a.cpu_bg_skip_budget += b.cpu_bg_skip_budget;
+    a.cpu_bg_useful_hits += b.cpu_bg_useful_hits;
+    a.cpu_bg_useful_fills += b.cpu_bg_useful_fills;
+    a.cpu_bg_unused_evictions += b.cpu_bg_unused_evictions;
     a.bank_reuses += b.bank_reuses;
     a.prefetched_layers += b.prefetched_layers;
     a.lent_admissions += b.lent_admissions;
@@ -382,7 +472,9 @@ struct ExpertDeliveryMemory {
     std::uint64_t locked_bytes = 0;
     // lent_slots: the slots the lent banks hold now (ExpertDeliveryOptions::lend_banks).
     // fxs_bg_pending: reserved or in-flight asynchronous FXS background fills now.
-    std::uint32_t cache_slots = 0, banks = 0, lent_slots = 0, locked_slots = 0, fxs_bg_pending = 0;
+    // bg_pending: in-flight or reserved asynchronous CPU-miss background fills now.
+    std::uint32_t cache_slots = 0, banks = 0, lent_slots = 0, locked_slots = 0;
+    std::uint32_t fxs_bg_pending = 0, bg_pending = 0;
 };
 
 // One Program, rank and serial compute stream. Sources outlive this object. All device addresses

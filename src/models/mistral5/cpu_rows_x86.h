@@ -207,22 +207,17 @@ inline float tree(__m256 low, __m256 high) {
 template <int C, class Row>
 void rows(const CpuRowsCall& call, Row&& row) {
     const std::int64_t stride = std::int64_t(call.k / 32) * kMxfp4Block;
-    const auto finish         = [&](int r, float* sums) {
-        if (call.activate) {
-            alignas(32) float v[8] = {};
-            for (int c = 0; c < C; ++c) { v[c] = sums[c]; }
-            _mm256_store_ps(v, expert_relu2(_mm256_load_ps(v)));
-            for (int c = 0; c < C; ++c) { sums[c] = v[c]; }
-        }
-        alignas(32) float v[8] = {};
-        for (int c = 0; c < C; ++c) { v[c] = sums[c]; }
-        _mm256_store_ps(v, to_bf16(_mm256_load_ps(v)));
-        for (int c = 0; c < C; ++c) { call.out[c][r] = v[c]; }
-    };
     for (int r = call.begin; r < call.end; ++r) {
         float sums[C];
         row(call.weights + std::int64_t(r) * stride, sums);
-        finish(r, sums);
+        for (int c = 0; c < C; ++c) { call.out[c][r] = sums[c]; }
+    }
+    for (int c = 0; c < C; ++c) {
+        for (int r = call.begin; r < call.end; r += 8) {
+            __m256 x = _mm256_loadu_ps(call.out[c] + r);
+            if (call.activate) { x = expert_relu2(x); }
+            _mm256_storeu_ps(call.out[c] + r, to_bf16(x));
+        }
     }
 }
 

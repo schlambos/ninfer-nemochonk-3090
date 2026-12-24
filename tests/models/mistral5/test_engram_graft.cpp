@@ -31,6 +31,8 @@ using namespace ninfer;
 using namespace ninfer::models::mistral5;
 namespace fi = ninfer::models::qwen3_5::frontend;
 
+constexpr int hidden = Nano::hidden;
+
 [[noreturn]] void fail(const std::string& what) { throw std::runtime_error(what); }
 
 void expect(bool ok, const std::string& what) {

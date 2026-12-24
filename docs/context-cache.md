@@ -27,8 +27,8 @@ each [DSpine](https://iamwavecut.github.io/ninfer-all/docs/maintainer/dspine.htm
 stride and YaRN setting its own files, so one model or profile never restores another's KV. `--disk-kv-gib` (default 64) is the total budget, split
 65/25/10 across Main KV, Backend KV and StateImages (85/15 without a backend); the least recently
 used page goes first. The files are sparse until written, and a torn page fails its CRC and reads as
-a miss. Gemma 4, Flint, Mistral 5 Nano, DeepSeek-V4.1, Hy4-Flash, Inkling 2 and Qwen3.8-Flash-Next keep a disk tier
-of their own ([below](#context-cache-of-the-other-families)).
+a miss. Gemma 4, Flint, Mistral 5 Nano, Muse Glimmer, DeepSeek-V4.1, Hy4-Flash, Inkling 2 and
+Qwen3.8-Flash-Next keep a disk tier of their own ([below](#context-cache-of-the-other-families)).
 
 With `--disk-kv-restore`, a request with no resident prefix looks for the longest frontier `E` on
 disk whose StateImage and KV chain match its own prompt, is admitted as reusing `E`, and has `[0, E)`
@@ -47,10 +47,52 @@ from the mapped files. Each page is still checked against its CRC, and a batch t
 not complete within 10 seconds falls back to the mapped reads. This path has been checked to compile
 against Windows headers but has not been run.
 
+## The tokens of earlier replies
+
+The cache holds a reply as the tokens the model sampled. The next prompt brings that reply back as
+text, and a model can spell a text in other tokens than the tokenizer does: one such place would end
+the match there. In every family the server therefore keeps the sampled tokens of recent replies
+and gives them back to the prompt where the returned text is the same:
+
+- A reply counts as returned when the rendered conversation is the same from its start to the
+  end of a run of ordinary text (the reasoning, the answer or a call's arguments between two of the
+  model's marker tokens). An edit keeps the runs before it.
+- The prompt's text never changes. Everything else takes the tokenizer's tokens: edited or trimmed
+  text, a tool call whose JSON the client wrote again in another form, a reply another server
+  wrote.
+- Only the runs that differ from the tokenizer's are kept, in up to 16 MiB of host memory, the least
+  recently used going first. A restart or `POST /v1/cache/clear` empties it, so the first turn
+  after one can still read a reply again.
+- A prompt that fits the context only in the tokenizer's tokens takes those.
+- A reply with bytes that are not UTF-8 reaches the client with replacement characters, so its text
+  cannot match.
+- With `--no-prefix-reuse` a prompt takes the tokenizer's tokens only. So do the prompts of
+  `/completion` and `/v1/completions`.
+
+`sampled_tokens` in the [request log](https://iamwavecut.github.io/ninfer-all/docs/request-logs.html#structured-request-log) counts the prompt tokens taken this way.
+
+Eight two-turn chats a model on an RTX 5090 (575 W, Linux, CUDA 13.4), one request at a time:
+temperature 1, a fixed seed a chat, replies of up to 4,000 tokens, `preserve_thinking` on, and a
+second turn that returns the reply unchanged and asks for a summary. The columns compare release
+2026-12-22.4 with these tokens kept; both wrote the same first replies.
+
+| Artifact | Replies read again | Prompt tokens read in the second turns | Longest second prompt, ms |
+| --- | ---: | ---: | ---: |
+| Mistral 5 Nano MXFP4, host experts | 3 → 0 of 8 | 12,088 → 93 | 1,397 → 64 |
+| Inkling 2 Mini UD-IQ1_M | 4 → 0 of 8 | 13,349 → 106 | 508 → 49 |
+| Ternary Bonsai 2 27B | 5 → 1 of 8 | 16,830 → 4,232 | 515 → 513 |
+| Qwen4-35B-A3B UD-IQ1_S | 8 → 4 of 8 | 32,000 → 16,137 | 288 → 289 |
+| Gemma 4 26B-A4B QAT Q4_0 | 8 → 8 of 8 | 11,001 → 11,001 | 91 → 91 |
+
+Bonsai's remaining reply was cut at the token limit after a line break and spaces, which its
+template trims. Qwen4's four held bytes that are not UTF-8. Gemma's template leaves the thought
+block out of an earlier turn, so the prompt itself differs there; with thinking on all eight were
+read again as well (11,792 tokens before and after).
+
 ## Context cache of the other families
 
-Gemma 4, Flint, Mistral 5 Nano, DeepSeek-V4.1, Hy4-Flash, Inkling 2 and Qwen3.8-Flash-Next (with
-[dense Qwen4](https://iamwavecut.github.io/ninfer-all/docs/qwen4-dense.html)) keep a context cache of their own: images of a sequence's whole state
+Gemma 4, Flint, Mistral 5 Nano, Muse Glimmer, DeepSeek-V4.1, Hy4-Flash, Inkling 2 and
+Qwen3.8-Flash-Next (with [dense Qwen4](https://iamwavecut.github.io/ninfer-all/docs/qwen4-dense.html)) keep a context cache of their own: images of a sequence's whole state
 in pinned host memory, within
 `--host-kv-mib` (or `--host-cache-mib`, 8 GiB by default). A sequence's state goes to an image
 before another request takes the sequence, and so does the state where the frontend marks a prefix
@@ -80,8 +122,8 @@ prompt takes 3.1 GiB on Gemma 4 31B. Where a chat request's
 last message ends, a sequence keeps a snapshot on the device instead of an image, which a repeat of
 the prompt resumes from, and so does the next turn when the template renders what followed
 differently; it goes to an image when another request takes the sequence. A next turn that keeps
-what the template put after that message resumes past it: Gemma 4, Flint and Inkling 2 take the
-sequence back to where the new prompt departs from what it read, when their sliding-window rings
+what the template put after that message resumes past it: Gemma 4, Flint, Inkling 2 and Muse Glimmer take
+the sequence back to where the new prompt departs from what it read, when their sliding-window rings
 still hold that position's window; DeepSeek-V4.1, whose images take about 1 KB a position, keeps an
 image where the last message ends and its snapshot where the prompt ends. Beyond that:
 

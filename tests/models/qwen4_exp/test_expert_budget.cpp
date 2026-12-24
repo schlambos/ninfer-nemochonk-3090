@@ -36,6 +36,20 @@ int main() {
           "return both the overage and the margin");
     check(ExpertBudget{0}.remaining() == 0 && ExpertBudget{1, 1}.remaining(2) == 0,
           "a full cache cannot wrap around");
+    // Elastic growth beside the margin ignores the static limit and the fixed slots:
+    // the elastic slots are the ones a longer context takes back, so they may hold
+    // the memory it has not reached. The OS room and the margin still bound them.
+    ExpertBudget elastic{1536 * mib};
+    elastic.fixed = 1445 * mib;
+    check(elastic.growth(initial, 384 * mib, 588 * mib) == 0, "the limit binds fixed growth");
+    check(elastic.elastic_growth(initial, 384 * mib) == 5896 * mib,
+          "elastic growth takes the free room beside the margin");
+    check(elastic.elastic_growth(warm, 384 * mib) == 3216 * mib,
+          "elastic growth keeps the OS room");
+    check(elastic.elastic_growth({300 * mib, {}}, 384 * mib) == 0,
+          "elastic growth leaves the margin free");
+    check(ExpertBudget{0}.elastic_growth(initial, 384 * mib) == 5896 * mib,
+          "elastic growth does not read the limit");
     std::cout << "PASS expert cache budget\n";
     return 0;
 }

@@ -4,6 +4,18 @@ Interpret startup memory, request timing and errors.
 
 [Return to HTTP serving](https://iamwavecut.github.io/ninfer-all/docs/serving.html)
 
+## Locate an asynchronous CUDA failure
+
+For one diagnostic run, set `NINFER_CUDA_STAGE_SYNC=1` before you start the process.
+Repeat the failing request. Save the last `[cuda-stage]` lines and the first CUDA error.
+Each line gives the worker's current GPU, the stage, the CUDA status and the source location.
+For example, `verify.target` ends target verification and `verify.sample` covers the work
+through sampling. A successful wait rules out unfinished work on that device up to that point.
+An error can come from any stream on that device. A stage can include a graph or several kernels.
+
+Use a fresh process after a device fault. Unset the variable before timing inference.
+The additional waits serialize work and can change the timing of a race.
+
 ## Structured request log
 
 `--request-log-jsonl FILE` enables the machine-readable measurement log. The server opens `FILE`
@@ -17,7 +29,8 @@ the log at that path.
 Every line is one `ninfer_serve_request_log` schema-v30 JSON object. All events carry
 `timestamp_unix_ms` and a process-unique `server_instance_id`; request IDs are monotonic only within
 that server instance. Successful request-start records include request-scoped acquisition,
-media-preprocessing wall/work, tokenizer, cache hit/miss/single-flight, and payload-size fields;
+media-preprocessing wall/work, tokenizer (with `sampled_tokens`, the prompt tokens taken from
+[earlier replies as sampled](https://iamwavecut.github.io/ninfer-all/docs/context-cache.html#the-tokens-of-earlier-replies)), cache hit/miss/single-flight, and payload-size fields;
 they do not infer request behavior from process-global counter deltas.
 
 | Event | Contents |
@@ -31,6 +44,27 @@ they do not infer request behavior from process-global counter deltas.
 
 `requested_reasoning_effort` and `preserve_thinking` record the explicit options, or `null` when
 unspecified. `enable_thinking` records whether the response starts in thinking mode.
+
+To diagnose a slow continuation, start a separate server with `NINFER_PREFIX_DEBUG=1`.
+Send two ordinary chat requests in sequence to the same loaded model. From the second completion
+on, stderr shows a `[prefix-debug]` line. The structured log stays unchanged. The comparison
+uses the previous prepared prompt followed by the generated IDs and the current prepared prompt.
+It excludes startup warmup and grouped decision reads. Concurrent requests compare in completion
+order, so isolate the conversation.
+
+- `previous_prompt`, `previous_generated` and `prompt` are token counts. `common` counts identical
+  leading IDs. `cached` counts tokens the Engine actually reused. `sampled` counts the prompt's
+  tokens taken from [earlier replies as sampled](https://iamwavecut.github.io/ninfer-all/docs/context-cache.html#the-tokens-of-earlier-replies).
+- `mismatch=prompt` or `mismatch=generated` gives the first differing pair (`previous_id`,
+  `replay_id`) and its zero-based `offset` within that part of the previous turn.
+- `match=full` means the new prompt starts with the entire previous sequence.
+  `match=shorter_prompt` means the new prompt ended before any difference.
+  The live state can exclude the last sampled token. Matching IDs alone do not establish that
+  media, adapter scales or a checkpoint match.
+
+The trace retains the previous turn's IDs in host memory and copies the prompt of each active
+request. Token IDs can reveal private text. Remove the two IDs before sharing a trace and unset
+the variable after diagnosis.
 
 `request_done.materialization` is the context-cache decision committed for that request: predicted
 immediate, future-loss and total nanoseconds (`predicted_now_ns`, `predicted_future_loss_ns`,

@@ -235,6 +235,8 @@ docker run --rm --gpus all -p 8080:8080 --ulimit memlock=-1 -w / \
 
 ## Qwen4-35B-A3B
 
+Use the [OpenUncensored GGUF](https://huggingface.co/WaveCut/Qwen4-35B-A3B-OpenUncensored-LoRA-NInfer-all) with an unedited Qwen4-35B-A3B base for [per-request control](https://iamwavecut.github.io/ninfer-all/docs/adapters.html#openuncensored-direction-adapters).
+
 The [IQ3_XXS Uncensored](https://iamwavecut.github.io/ninfer-all/docs/qwen4-validation.html#gsq-rco-iq3_xxs-uncensored) artifact uses
 ISTA-DASLab’s GSQ-RCO quantization. The memory estimate below applies only to this build.
 For UkisAI’s fine-tune, see [Swift](#swift-qwen4-35b-a3b).
@@ -283,7 +285,7 @@ For the Q8_0 model on a 24 GB GPU, keep the experts in RAM.
   `--config configs/qwen4-35b-a3b.ini`. The path overrides the file’s UD-IQ4_XS model.
   The same configuration works for UD-IQ1_S, QUASAR IQ2_S, GSQ-RCO IQ2_S, IQ3_S,
   IQ3_XXS Uncensored, Q3_K and Q4_K_S, and for NVFP4 and NVFP4 Abliterated on a 32 GB RTX 50 series card.
-  Use `configs/qwen4-35b-a3b-host.ini` for UD-Q4_K_M or Q8_0.
+  Use `configs/qwen4-35b-a3b-host.ini` for UD-Q4_K_M, Uncensored DealignAI Q4_K_M or Q8_0.
 - **Memory.** Host experts pin 34 GB of RAM for Q8_0. The GPU expert cache takes what is free after
   startup, or `--expert-cache-mib`.
 - **The n-gram table.** Use [BF16](https://iamwavecut.github.io/ninfer-all/docs/qwen4-validation.html#n-gram-table-quality).
@@ -395,6 +397,8 @@ ninfer-serve --config configs/gemma4-31b.ini
 
 ## Mistral 5 Nano
 
+Use the [OpenUncensored GGUF](https://huggingface.co/WaveCut/NemoChonk-Nano-95B-A7B-OpenUncensored-LoRA-NInfer-all) with an unedited Mistral 5 Nano base for [per-request control](https://iamwavecut.github.io/ninfer-all/docs/adapters.html#openuncensored-direction-adapters).
+
 Download [NemoChonk Nano Preview](https://huggingface.co/WaveCut/NemoChonk-Nano-95B-A7B-Preview-MXFP4-NInfer-all) and start the server with the text experts in host RAM.
 
 ```bash
@@ -403,6 +407,41 @@ ninfer-serve --config configs/nemochonk-nano-host.ini
 ```
 
 With less RAM, append `--expert-residency disk`. See [image input, MTP and memory use](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html).
+For [OpenUncensored's edit](https://huggingface.co/WaveCut/NemoChonk-Nano-95B-A7B-Uncensored-MXFP4-NInfer-all), download `NemoChonk-Nano-95B-A7B-Uncensored-MXFP4-ninferall-v4.ninfer` from it and use `configs/nemochonk-nano-uncensored-host.ini`.
+
+## Muse Glimmer 1.5
+
+Meta's NVFP4 weights with the vision tower and the DFlash2 drafter as one artifact
+([Muse Glimmer 1.5](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html)); its 17.8 GiB of weights with the tower and the drafter need a 24 GB card.
+
+```bash
+hf download WaveCut/Muse-Glimmer-1.5-30B-NVFP4-NInfer-all Muse-Glimmer-1.5-30B-NVFP4-ninferall-v4.ninfer \
+  --local-dir models
+
+# One request over a 128K-token context with images and DFlash2 drafts: 1.98 GiB of an
+# RTX 4090 stay free.
+ninfer-serve --config configs/muse-glimmer.ini
+```
+
+To apply the [OpenUncensored adapter](https://huggingface.co/WaveCut/Muse-Glimmer-1.5-30B-OpenUncensored-LoRA-NInfer-all) by default, keep the base model above and run
+the following commands. Send `"lora": []` to skip the edit for one request.
+
+```bash
+hf download WaveCut/Muse-Glimmer-1.5-30B-OpenUncensored-LoRA-NInfer-all Muse-Glimmer-1.5-30B-OpenUncensored.gguf muse-glimmer-openuncensored.ini --local-dir models
+ninfer-serve --config models/muse-glimmer-openuncensored.ini
+```
+
+For the model with [OpenUncensored's runtime ablation](https://huggingface.co/WaveCut/Muse-Glimmer-1.5-30B-Uncensored-NVFP4-NInfer-all), download `Muse-Glimmer-1.5-30B-Uncensored-NVFP4-ninferall-v4.ninfer` from it and use `configs/muse-glimmer-uncensored.ini`.
+
+ISTA-DASLab's 3-bit [GSQ-RCO IQ3_XXS](https://huggingface.co/WaveCut/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS-NInfer-all)
+build fits a 16 GB card with the same tower, drafter and context
+([memory and speed](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#gsq-rco-iq3_xxs)):
+
+```bash
+hf download WaveCut/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS-NInfer-all Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS-ninferall-v4.ninfer \
+  --local-dir models
+ninfer-serve --config configs/muse-glimmer-iq3_xxs.ini
+```
 
 ## Flint
 
@@ -432,6 +471,8 @@ ninfer-serve --config configs/dexter-1.ini
 ```
 
 ## DeepSeek-V4.1-Flash
+
+Use the [OpenUncensored GGUF](https://huggingface.co/WaveCut/DeepSeek-V4.1-Flash-1214-OpenUncensored-LoRA-NInfer-all) with an unedited DeepSeek-V4.1-Flash 1214 base for [per-request control](https://iamwavecut.github.io/ninfer-all/docs/adapters.html#openuncensored-direction-adapters).
 
 The model and its Engram table, published in the one row format the engine reads (IQ4_NL), are two
 artifacts; the routed experts (106.7 GiB) never fit one card, so they live in pinned host memory or
@@ -486,6 +527,8 @@ ninfer-serve --config configs/deepseek-v4.1-flash-1214-uncensored-disk.ini
 ```
 
 ## Inkling 2 Mini
+
+Use the [OpenUncensored GGUF](https://huggingface.co/WaveCut/Inkling-2-Mini-OpenUncensored-LoRA-NInfer-all) with an unedited Inkling 2 Mini base for [per-request control](https://iamwavecut.github.io/ninfer-all/docs/adapters.html#openuncensored-direction-adapters).
 
 Unsloth's UD-IQ4_XS GGUF with the release's vision tower, its DSpark drafter and incoai's DFlash2
 drafter as one artifact ([Inkling 2 Mini](https://iamwavecut.github.io/ninfer-all/docs/inkling2.html)); 15.0 GiB of weights with DSpark, which

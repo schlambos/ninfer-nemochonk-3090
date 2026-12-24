@@ -373,7 +373,8 @@ HttpServer::HttpServer(ServeOptions options, std::shared_ptr<spdlog::logger> log
       operational_log_(logger),
       request_jsonl_(options_.request_log_jsonl, options_.artifact_path, std::move(logger),
                      static_cast<std::uint64_t>(options_.request_log_max_mib) << 20U,
-                     options_.request_log_keep) {
+                     options_.request_log_keep),
+      decision_budget_(options_.decision_max_cot_share, options_.decision_cot_window) {
     if (options_.log_stats_panel && panel != nullptr && panel->enabled()) {
         console_stats_ = std::make_unique<ConsoleStatsPanel>(std::move(panel));
     }
@@ -606,7 +607,8 @@ void HttpServer::register_routes() {
     if (options_.enable_cors) {
         server_.set_default_headers(
             {{"Access-Control-Allow-Origin", "*"},
-             {"Access-Control-Expose-Headers", "x-request-id, request-id, Retry-After"},
+             {"Access-Control-Expose-Headers",
+              "x-request-id, request-id, Retry-After, X-NInfer-LoRA"},
              {"Access-Control-Allow-Headers", std::string(kCorsAllowedHeaders)},
              {"Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS"}});
         // CORS preflight: browsers send OPTIONS with no credentials before the real
@@ -687,6 +689,10 @@ void HttpServer::register_routes() {
     server_.Get("/stats", [this](const httplib::Request& req, httplib::Response& res) {
         handle_stats(req, res);
     });
+    server_.Get(api_route_pattern("/stats"),
+                [this](const httplib::Request&, httplib::Response& res) {
+                    handle_decide_stats(res);
+                });
     server_.Get("/slots", [this](const httplib::Request& req, httplib::Response& res) {
         handle_slots(req, res);
     });
@@ -797,6 +803,17 @@ void HttpServer::register_routes() {
                   [this](const httplib::Request& req, httplib::Response& res) {
                       handle_decisions(req, res, DecisionDialect::OpenAI);
                   });
+    const httplib::Server::Handler decide = [this](const auto& req, auto& res) {
+        handle_decide(req, res);
+    };
+    server_.Post(api_route_pattern("/decide"),
+                 [this, decide](const httplib::Request& req, httplib::Response& res,
+                                const httplib::ContentReader& reader) {
+                     if (!read_coded_systemone_request(req, res, reader, options_.max_request_bytes,
+                                                       decide)) {
+                         buffer_request_body(req, res, reader, decide);
+                     }
+                 });
     register_post(api_route_pattern("/responses"),
                   [this](const httplib::Request& req, httplib::Response& res) {
                       handle_responses(req, res);
@@ -1096,9 +1113,9 @@ void HttpServer::handle_stats(const httplib::Request& req, httplib::Response& re
     try {
         const ModelRegistry::Lease lease = lease_query_model(req);
         res.set_header("Cache-Control", "no-store");
-        res.set_content(
-            make_stats_report(model_facts(lease).capacity, load_sample(lease.service())),
-            "application/json");
+        auto sample        = load_sample(lease.service());
+        sample.speculative = metrics_.draft_totals();
+        res.set_content(make_stats_report(model_facts(lease).capacity, sample), "application/json");
     } catch (const ApiException& exception) { write_openai_error(res, exception.error()); }
 }
 
@@ -1209,7 +1226,7 @@ void HttpServer::handle_lora_adapters(const httplib::Request& req, httplib::Resp
         const ninfer::LoraAdapterSource& adapter = steering.lora_adapters[id];
         adapters.push_back({{"id", id},
                             {"path", adapter.path.string()},
-                            {"scale", steering.lora_init_without_apply ? 0.0F : adapter.scale}});
+                            {"scale", steering.startup_lora_scale(id)}});
     }
     res.set_content(adapters.dump(), "application/json");
 }

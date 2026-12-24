@@ -112,7 +112,15 @@ The publisher keeps all published releases, tags and assets. A retry can repair 
 draft for the same commit. It never replaces a published asset. The initial local checksum pass
 records the sizes and digests for comparison with the uploaded files. After publication the
 publisher verifies the latest release ID, tag, revision, publication state and complete asset
-inventory against the verified draft. An older published release stays available on its own tag.
+inventory against the verified draft.
+
+If a push returns `master` to an already published commit, a rebuild can produce different bytes
+or a different number of archive parts. The publisher checks the rebuilt files locally. It checks
+the existing release separately by ID, tag, revision and publication state. It downloads only
+the six published checksum manifests, checks their sizes and SHA-256 digests, and compares their
+part lists and checksums with the asset inventory and digests reported by GitHub. A missing,
+extra or mismatched asset fails the check. The retry leaves the assets and the latest tag intact.
+An older published release stays available on its own tag.
 Legacy `native-<commit12>` releases remain valid retry targets; new releases use `YYYY-MM-DD.N`.
 Archive filenames still identify their full source through `<commit12>` and `BUILD-INFO.json`.
 
@@ -172,13 +180,19 @@ The workflow supplies the existing bucket credential. Keep compiler versions and
 to preserve cache compatibility. Remove the runner registrations and rentals after verifying the
 archives and HF snapshots.
 
-Native release's `linux_runner` input defaults to `configured`, which follows the repository
-variable `NINFER_LINUX_RUNNER`. While it is `ninfer-native-debian13`, every Native release builds
-Linux in one job per Toolkit on the temporary runner, and CI's CUDA jobs run there too, except for
-pull requests from forks. Without the variable both use GitHub-hosted runners in Debian 13
-containers. One machine takes these jobs one after another at the hosted path, with up to 32
-compilers each; the 12.9.2 Toolkit stays installed and patched between jobs. Delete the variable
-before removing the runner, or the jobs that name its label wait for a runner that no longer exists.
+Native release's `linux_runner` input defaults to `configured`: Native release and CI's CUDA jobs
+build Linux on the temporary runner while one with label `ninfer-native-debian13` is online, in one
+job per Toolkit, and on GitHub-hosted runners in Debian 13 containers otherwise. Pull requests from
+forks always use hosted runners. The workflows read the runner list with the secret
+`NINFER_RUNNER_TOKEN`, a fine-grained token with read-only Administration access to this
+repository (`.github/scripts/choose-linux-runner.py`). The repository variable
+`NINFER_LINUX_RUNNER` is `auto` when unset and `github-hosted` keeps the hosted runners. Without the
+secret only `ninfer-native-debian13` in the variable selects the temporary runner, and the jobs that
+name its label then wait while no such runner is online: delete the variable before removing the
+runner. One machine takes these jobs one after another at the hosted path, with up to 32
+compilers each; the 12.9.2 Toolkit stays installed and patched between jobs. A second runner on the
+same machine fails its jobs on the package manager's lock and the hosted path, so each runner needs
+a machine of its own.
 
 The bootstrap writes the aggregate `native-linux-cuda-<toolkit>-shared-v1` family, as the final
 Linux job of Native release does. The next hosted shards start from it. The bootstrap keeps the
@@ -213,8 +227,15 @@ files use separate prefixes and are not changed. The client is pinned to `huggin
 Every bucket call of these scripts (`hf_client.py`) retries a transport error or an HTTP 408, 425,
 429 or 5xx answer five times, after 5, 10, 20, 40 and 60 seconds; each call has its own budget,
 so a success restores five retries for the next one. A missing file or another 4xx answer fails at
-once. On 13 November 2026 one `RemoteProtocolError` during a Windows shard's restore failed the
-master release of #340. The noninteractive Hub client disables progress bars before it loads
+once. Retry messages include the HTTP status when available and omit the response text and URLs.
+
+On Windows and Linux, object shards use `--warm-start` for the aggregate and their own snapshot.
+If the service still returns a retryable status or the connection fails after the last retry, the
+shard keeps verified entries and compiles missing objects locally. A cold build can take longer.
+The shard records its baseline even when empty. Invalid credentials, a public bucket and corrupt
+snapshots still fail the native restore. Uploads and required package restores remain mandatory.
+
+The noninteractive Hub client disables progress bars before it loads
 the SDK. Each successful cache save, restore or verified Linux backup prints one summary.
 `quiet-upload-progress.cjs` removes per-chunk updates from GitHub artifact and cache transfers.
 It combines the artifact size, ID, SHA-256 and download link into one line. Transfer retries

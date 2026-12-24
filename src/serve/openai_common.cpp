@@ -1,4 +1,6 @@
 #include "serve/openai_common.h"
+
+#include "serve/json_dump.h"
 #include "serve/request_validation.h"
 
 #include <nlohmann/json.hpp>
@@ -80,6 +82,8 @@ std::string responses_identifier(std::string_view prefix) {
 } // namespace
 
 using Json = nlohmann::json;
+
+std::string openai_token_text(std::string_view bytes) { return lossy_utf8(bytes); }
 
 Json openai_token_logprobs_json(std::span<const ninfer::TokenLogprob> records, int top_logprobs,
                                 bool bytes) {
@@ -367,6 +371,8 @@ Json make_api_index(const std::string& model_id) {
               endpoint("POST", "/v1/rerank", "documents ranked by relevance to a query"),
               endpoint("POST", "/v1/systemone", "typed decisions about a state (System One)"),
               endpoint("POST", "/v1/decisions", "typed decisions about an input (OpenAI)"),
+              endpoint("POST", "/v1/decide", "AnyJev single and batch typed decisions"),
+              endpoint("GET", "/v1/stats", "AnyJev decision escalation counters"),
               endpoint("GET", "/models", "llama.cpp router: every configured model and its state"),
               endpoint("POST", "/models/load|unload|sleep", "llama.cpp router model lifecycle"),
               endpoint("GET", "/models/sse", "llama.cpp router model state events"),
@@ -392,7 +398,7 @@ std::string make_error_body(const ApiError& error) {
     Json rendered     = {{"message", error.message}, {"type", error.type}};
     rendered["param"] = error.param.empty() ? Json(nullptr) : Json(error.param);
     rendered["code"]  = error.code.empty() ? Json(nullptr) : Json(error.code);
-    return Json{{"error", std::move(rendered)}}.dump();
+    return dump_response(Json{{"error", std::move(rendered)}});
 }
 
 std::int64_t unix_time_now() {

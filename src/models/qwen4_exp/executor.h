@@ -1,4 +1,5 @@
 #pragma once
+#include "models/direction.h"
 
 // The forward pass of Qwen3.8-Flash-Next over a loaded Model: the four-stream residual stack in
 // FP32, Gated DeltaNet and sparse-attention mixers, the PLE n-gram injection and the 512-expert
@@ -53,6 +54,7 @@ namespace ninfer::models::qwen4_exp {
 inline constexpr std::uint32_t kMaxLookupDrafts = 63;
 
 struct ExecutorOptions {
+    std::shared_ptr<const DirectionPlan> directions;
     std::uint32_t max_context = 32768;
     // Tokens per forward call: a prompt is fed in calls of at most this many.
     std::uint32_t prefill_chunk = 2048;
@@ -177,7 +179,9 @@ struct ExecutorOptions {
 struct MediaItem {
     std::span<const std::uint16_t> patches;
     const qwen3_5::VisionItemControl* control = nullptr;
-    runtime::VisionEmbeddingKey key;
+    runtime::VisionEmbeddingKey key{};
+    // Optional request-owned BF16 result of a completed Vision wave.
+    std::span<const std::uint16_t> encoded{};
 };
 
 // One media round covers both encoded and cached items. Only an encoder miss
@@ -185,6 +189,7 @@ struct MediaItem {
 struct MediaRound {
     std::size_t encoded = 0;
     std::size_t cached = 0;
+    std::size_t wave = 0;
     std::uint32_t ready = 0;
     std::uint64_t streamed_bytes = 0;
     double streamed_seconds = 0.0;
@@ -305,12 +310,18 @@ struct SequenceImage {
     bool loop_cd_off = false;
     // Process-local hints only. Records on disk always stand on their own.
     mutable KvPrefix prefix{};
+    std::array<std::uint64_t, 2> lora{};
 };
 
 class Executor {
 public:
     Executor(const Model& model, DeviceContext& device, ExecutorOptions options);
     ~Executor();
+    void set_lora(unsigned slot, std::span<const float> scales, std::array<std::uint64_t, 2> key);
+
+    [[nodiscard]] std::array<std::uint64_t, 2> lora_key(unsigned slot) const {
+        return lora_keys_.at(slot);
+    }
     Executor(const Executor&)            = delete;
     Executor& operator=(const Executor&) = delete;
 
@@ -520,6 +531,10 @@ public:
     MediaRound set_media(std::uint32_t sequence, std::span<const MediaItem> items,
                          std::vector<std::int32_t> rope_positions, std::int32_t rope_delta,
                          runtime::VisionEmbeddingCache* cache = nullptr);
+    // Bounded lookahead into existing rank arenas; zero means serial fallback.
+    [[nodiscard]] std::size_t media_wave_workers() const noexcept;
+    std::uint64_t encode_media_wave(std::span<const MediaItem> items,
+                                    std::span<std::uint16_t> outputs);
     [[nodiscard]] bool vision() const noexcept;
 
     // Speculative decoding with the MTP block or the DFlash2 drafter; every call needs an
@@ -552,7 +567,8 @@ public:
     // the MTP block draws draft i of sequence j from its distribution under configs[j] with the key
     // (configs[j].seed, lengths[j] + i + 1, kSamplePurposeDecode), the key of the verification
     // column that draws the target's token at its place; a row at temperature 0 takes the argmax.
-    // The DFlash2 drafter ignores `configs` and proposes greedily.
+    // The DFlash2 drafter proposes greedily, except that under --gumbel-sampling a row whose
+    // config draws by Gumbel at a positive temperature takes its selector's draws under that key.
     std::uint32_t draft(std::span<const std::uint32_t> sequences,
                         std::span<const std::int32_t> anchors, std::span<std::int32_t> out,
                         std::span<std::uint32_t> extents = {}, std::uint32_t steps = 0,
@@ -626,6 +642,7 @@ public:
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
+    std::array<std::array<std::uint64_t, 2>, kMaximumConcurrency> lora_keys_{};
 };
 
 } // namespace ninfer::models::qwen4_exp

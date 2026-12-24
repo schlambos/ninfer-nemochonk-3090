@@ -141,6 +141,12 @@ outputs on a Qwen4-35B-A3B GGUF conversion with GPU experts on device 0.
 It compares two overlapping requests across the sliding window with plain greedy decoding.
 `NINFER_FLASH_NEXT_CACHE_ONLY=1` runs the image spill/restore/isolation regression alone.
 `NINFER_FLASH_NEXT_GDN_FP16=1` runs any of these checks with `--gdn-state-fp16`.
+
+`NINFER_FLASH_NEXT_VIDEO=/path/to/clip.mp4` runs a tensor-parallel video request with the
+streamed Vision tower and prefix reuse off. It cancels during prefill and injects a numerical
+fault after prefill. The next request after each must reproduce the original token IDs and
+log probabilities, and the first one the serial encoder's ([parallel items](#parallel-video-items)).
+
 `NINFER_FLASH_NEXT_MEDIA_ONLY=1` runs the media prompt cache regression alone (needs an artifact
 with Vision): a follow-up turn resumes past its image without encoding it again, a new image is
 encoded alone after the reused prefix, a changed image is not reused, a restarted Engine restores
@@ -213,6 +219,14 @@ On Linux, `ninfer_qwen4_exp_peer_copy_order_test` repeats that workload while de
 copies of the first prompt chunk's MTP embeddings from GPU 0 to GPU 1. It checks that the next
 chunk cannot overwrite the source before the peer copy consumes it. The delay fixture assumes
 this prompt's seven MTP cells and device order `0,1`; use that order for this test.
+
+### Parallel video items
+
+Run `ninfer_tests ninfer_qwen4_exp_engine_real` with `NINFER_FLASH_NEXT_ARTIFACT`,
+`NINFER_FLASH_NEXT_DEVICES=0,1` and `NINFER_FLASH_NEXT_VIDEO` set to an MP4 path. Use a clip with at least two full 1,024-token windows
+of equal geometry and set the matching table path or `NINFER_FLASH_NEXT_NO_NGRAM_TABLE=1`.
+The test enables adaptive video and compares tokens and log probabilities with the serial encoder,
+which runs when embeddings are reused. It checks recovery after cancellation and a numerical failure.
 
 ## Checkpoint slices and conversion
 

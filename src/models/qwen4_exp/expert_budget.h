@@ -14,11 +14,7 @@ struct ExpertMemoryRoom {
     std::uint64_t cuda_free;
     std::optional<LocalVideoMemory> local;
 
-    [[nodiscard]] std::uint64_t available() const {
-        if (!local) { return cuda_free; }
-        return std::min(cuda_free,
-                        local->budget_bytes - std::min(local->usage_bytes, local->budget_bytes));
-    }
+    [[nodiscard]] std::uint64_t available() const { return budgeted_free_bytes(cuda_free, local); }
 
     [[nodiscard]] std::uint64_t deficit(std::uint64_t keep) const {
         const auto debt = local && local->usage_bytes > local->budget_bytes
@@ -49,6 +45,21 @@ struct ExpertBudget {
                                        std::uint64_t elastic = 0) const {
         const auto free = room.available();
         return std::min(remaining(elastic), free - std::min(free, keep));
+    }
+
+    // Growth of elastic slots alone: what the device has free beside `keep`, without the
+    // static limit. The limit still bounds the own and lent slots that stay (`fixed`);
+    // elastic slots are the ones a longer context takes back before it maps its planes
+    // (the executor's make_room ahead of every backing), so they may also hold the
+    // memory the full context will need while no sequence has reached it. This is the
+    // workspace-tail loan's rule (AW1 068094033: the cache grows into the tail beside a
+    // reserve and shrinks ahead of the call that needs it) stated for the elastic
+    // region, and Basalt's slots_beside(free, keep) sizing for borrowed copies beside
+    // the homes a full context keeps.
+    [[nodiscard]] std::uint64_t elastic_growth(ExpertMemoryRoom room,
+                                               std::uint64_t keep) const {
+        const auto free = room.available();
+        return free - std::min(free, keep);
     }
 };
 

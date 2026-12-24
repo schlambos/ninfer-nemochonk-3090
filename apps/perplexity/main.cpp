@@ -121,6 +121,8 @@ struct Options {
     // one the CLI exposes. Without it scoring silently runs the A16 route, which is a different
     // numerical path and cannot answer a route-quality question.
     bool nvfp4_w4a8_int                 = false;
+    // NVFP4 weights on the dequantising A16 routes of a native-FP4 card, as the CLI's flag.
+    bool nvfp4_w4a16                    = false;
     // FP8 A8 on sm_89 cards where the shape is registered; the same flag the CLI exposes. Without
     // it an sm_89 load demotes every stored A8 permission to its A16 route.
     bool ada_fp8                        = false;
@@ -151,7 +153,8 @@ std::string usage_text() {
            "       [--loop-kv per-pass|last-full|last-all]   (Inkling 2; lossy past per-pass)\n"
            "       [--loop-adapter PATH] [--loop-passes N] [--loop-cd-omega X|auto]\n"
            "       [--loop-cd-ref prev|first] [--loop-cd-mode hidden|logits|adaptive]\n"
-           "                                    (LoopCD scores every token)\n"
+           "       [--loop-halt-threshold X|auto]   (LoopCD and the halting head score every token;\n"
+           "       --loop-early-exit and --loop-scope change decode steps only and do not apply)\n"
            "       [--kv-dtype bf16|fp16|int8|fp8|rk8v4|rk4v4|rk4v4-e8|rk2v4-e8|nvfp4|k8v4|bf16p|"
            "sk4v4|sk4v2|sk2v2|mxfp8]\n"
            "       [--qsa-indexer-dtype fp32|bf16|int8|fp8_e4m3] [--output <directory>]\n"
@@ -172,6 +175,8 @@ std::string usage_text() {
            "        the prompt phase, so this is how their perplexity cost is measured)\n"
            "       [--nvfp4-w4a8-int]   (NVFP4 weights on the int8 tensor cores; --linear-routes\n"
            "        is the NINFER_LINEAR_ROUTES env, legacy=own MMQ, unified=grouped mainloop)\n"
+           "       [--nvfp4-w4a16]     (NVFP4 weights on the A16 routes of a native-FP4 card\n"
+           "        instead of W4A4; wins over --nvfp4-w4a8-int)\n"
            "       [--ada-fp8]         (FP8 A8 routes on sm_89 cards where the shape is\n"
            "        registered; a build without the sm_89 A8 unit refuses the flag)\n"
            "       (--prefill-cublas scores through the cuBLAS prefill route, which is how its\n"
@@ -242,6 +247,8 @@ Options parse_arguments(const std::vector<std::string>& arguments,
                                                    [&](bool on) { out.fast_prefill_kernel = on; })) {
         } else if (ninfer::product::switch_option(option, "nvfp4-w4a8-int",
                                                    [&](bool on) { out.nvfp4_w4a8_int = on; })) {
+        } else if (ninfer::product::switch_option(option, "nvfp4-w4a16",
+                                                   [&](bool on) { out.nvfp4_w4a16 = on; })) {
         } else if (ninfer::product::switch_option(option, "ada-fp8",
                                                    [&](bool on) { out.ada_fp8 = on; })) {
         } else if (option == "--kv-dtype") {
@@ -278,10 +285,11 @@ Options parse_arguments(const std::vector<std::string>& arguments,
             } else if (dtype == "mxfp8") {
                 out.kv = ninfer::KvCacheStorage::Mxfp8;
             } else {
-                usage_error("--kv-dtype must be bf16, fp16 (Flash-Next, Gemma 4, Flint), int8, "
+                usage_error("--kv-dtype must be bf16, fp16 (Flash-Next, Gemma 4, Flint, Muse Glimmer), "
+                            "int8, "
                             "fp8, rk8v4, rk4v4, "
                             "rk4v4-e8, rk2v4-e8, nvfp4, k8v4, bf16p, sk4v4, sk4v2, sk2v2 or mxfp8 "
-                            "(Inkling 2)");
+                            "(Inkling 2, Flint, Muse Glimmer, Mistral 5 Nano)");
             }
         } else if (option == "--qsa-indexer-dtype") {
             const auto dtype =
@@ -608,6 +616,7 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
     engine_options.prefill_cublas_projections = options.prefill_cublas_projections;
     engine_options.fast_prefill_kernel        = options.fast_prefill_kernel;
     engine_options.nvfp4_w4a8_int             = options.nvfp4_w4a8_int;
+    engine_options.nvfp4_w4a16                = options.nvfp4_w4a16;
     engine_options.ada_fp8                    = options.ada_fp8;
     engine_options.startup_observer = startup_log.observer();
     engine_options.diagnostic_observer        = ninfer::product::engine_diagnostic_observer(logger);
@@ -807,7 +816,10 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
           {"loop_cd_omega", options.loop_depth.cd_omega ? nlohmann::json(*options.loop_depth.cd_omega)
                                                          : nlohmann::json("auto")},
           {"loop_cd_ref", ninfer::product::loop_cd_reference_name(options.loop_depth.cd_reference)},
-          {"loop_cd_mode", ninfer::product::loop_cd_mode_name(options.loop_depth.cd_mode)}}},
+          {"loop_cd_mode", ninfer::product::loop_cd_mode_name(options.loop_depth.cd_mode)},
+          {"loop_halt_threshold", options.loop_depth.halt_threshold
+                                      ? nlohmann::json(*options.loop_depth.halt_threshold)
+                                      : nlohmann::json("auto")}}},
         {"timing",
          {{"load_seconds", load.load_seconds},
           {"read_and_tokenize_seconds", preflight_seconds},

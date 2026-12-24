@@ -44,6 +44,11 @@ counts. An older engine still needs to support the model and its numeric formats
 - Record counts with `--expert-profile-out counts.json` on the source artifact. Add
   `--profile counts.json` to the repack command. Each profile must identify its source.
   To change the embedded counts, write a new package. The runtime never edits the file.
+- Use `--resource ROLE=PATH` to replace a resource with a file's bytes, for example
+  `--resource chat_template.jinja=tools/chat_templates/mistral5.jinja`. A bare role names the
+  `text` component; write `COMPONENT/ROLE` for another one. Every other object, including
+  embedded expert counts, is copied as stored. The output gets a new artifact ID, so the engine
+  refuses an `--expert-profile` file recorded on the old one.
 - To test physical order, use a trace with one JSON object per line. Each record supplies
   `artifact_id`, `layer` (for example `text/layers/0/moe`), `phase` (`prefill`, `decode` or
   `verify`), and the list `experts` or `misses`. Aggregate profile counts alone cannot
@@ -108,7 +113,9 @@ directory when present. `--resource ngram.hot=PATH` selects a different profile 
 as `ngram.resources.hot_profile`; standalone table artifacts need no frontend resources.
 The profile changes residency selection, not table bytes or the table digest.
 `--proposal` adds the indexed proposal head used by speculative decoding; it uses the repository's
-token ranking and defaults to 131,072 rows. The ordinary full-vocabulary output head is retained.
+token ranking and defaults to 131,072 rows. The ordinary full-vocabulary output head is retained;
+a proposal head in that head's own GGUF blocks is read from it at run time and its copy stays in the
+file.
 
 The built-in recipes are ordinary Python functions in
 [`official_recipes.py`](../tools/convert/official_recipes.py):

@@ -1,4 +1,5 @@
 #pragma once
+#include "models/direction.h"
 
 // The forward pass of DeepSeek-V4.1-Flash over a loaded Model. Each sequence owns, per block, a
 // ring of its last window of attention latents (and a round's drafts), and per kv source block
@@ -70,6 +71,7 @@ struct InsufficientMemory : DeviceMemoryExhausted {
 };
 
 struct ExecutorOptions {
+    std::shared_ptr<const DirectionPlan> directions;
     // Sequence images start with their whole blocks of positions (core/image_blocks.h), so later
     // images of a state can share them (--host-cache-sharing).
     bool image_blocks = false;
@@ -97,6 +99,13 @@ struct ExecutorOptions {
     // Drafts of a context lookup a verification may carry per sequence (--lookup-draft-tokens, 0:
     // no lookup). A verification takes the wider of the two.
     std::uint32_t lookup_tokens = 0;
+    // Device bytes of the shared KV page pool (models/kv_page_pool.h) that holds every sequence's
+    // compressed rows (0: none; --kv-page-budget).
+    std::uint64_t kv_page_budget_bytes = 0;
+    // Beside an elastic expert cache, where the sequences' compressed caches cannot all reach
+    // max_context, they share the room the device has (Executor::shared_bytes) when it holds one
+    // whole context; otherwise such a run does not start.
+    bool share_context = false;
     // One checkpoint of every sequence's rings and tails (snapshot/restore) and one held state
     // (hold/restore_hold), allocated with the caches.
     bool checkpoints = true;
@@ -121,6 +130,12 @@ struct ExecutorOptions {
     // --gumbel-sampling: the DSpark draft() may take a sampler, whose Markov chain then draws its
     // drafts (runtime/contract/draft_sampling.h).
     bool sampled_drafts = false;
+    // A loop adapter's halting head: a decode or verification step whose every row has halted skips
+    // the passes left (LoopDepthOptions::early_exit). Not beside a drafter whose taps read a core
+    // block's last pass.
+    bool loop_early_exit = false;
+    // Rows of decode() and verify() may take one pass of a looped core (LoopScope::Thinking).
+    bool loop_single_rows = false;
     // The Engram table's rows and how they are read; none runs the model without its Engram (a
     // non-standard mode that degrades the output).
     std::optional<qwen4_exp::NgramTableLayout> engram_table;
@@ -170,6 +185,11 @@ struct ExecutorMemory {
     // backed now, of kv_bytes at most.
     std::uint64_t kv_backed_bytes = 0;
     bool kv_grows                 = false;
+    // The shared KV page pool (0 pages: none): its pages, their size, and the positions one
+    // sequence holds with the whole pool.
+    std::uint32_t kv_pages          = 0;
+    std::uint64_t kv_page_bytes     = 0;
+    std::uint32_t kv_page_positions = 0;
     std::uint64_t workspace_bytes = 0;
     // The most a prompt span borrows from an elastic expert cache while it runs (0: none).
     std::uint64_t span_borrow_bytes = 0;
@@ -207,6 +227,7 @@ struct SequenceImage {
     EngramHasher::History history;
     // As SequenceSnapshot::loop_cd_off; load_image() sets the sequence so.
     bool loop_cd_off = false;
+    std::array<std::uint64_t, 2> lora{};
 };
 
 class Executor {
@@ -216,19 +237,53 @@ public:
 
     Executor(const Model& model, DeviceContext& device, ExecutorOptions options);
     ~Executor();
+    void set_lora(unsigned slot, std::span<const float> scales, std::array<std::uint64_t, 2> key);
+
+    [[nodiscard]] std::array<std::uint64_t, 2> lora_key(unsigned slot) const {
+        return lora_keys_.at(slot);
+    }
     Executor(const Executor&)            = delete;
     Executor& operator=(const Executor&) = delete;
 
     [[nodiscard]] const ExecutorOptions& options() const noexcept;
     [[nodiscard]] ExecutorMemory memory() const noexcept;
-    // Position 0; growing caches give the sequence's rows back (ExecutorMemory::kv_grows).
-    void reset(std::uint32_t sequence);
+    // Position 0; growing caches give the sequence's rows back (ExecutorMemory::kv_grows), and
+    // the shared KV page pool takes the sequence's pages back unless `keep_pages`.
+    void reset(std::uint32_t sequence, bool keep_pages = false);
+    // The shared KV page pool (ExecutorOptions::kv_page_budget_bytes, runtime/engine/kv_page_pool.h).
+    // Admission runs on the engine thread and grants a request its positions before any work on its
+    // sequence; reserve_pages() is false when the pool lacks the pages.
+    [[nodiscard]] bool paged_kv() const noexcept;
+    [[nodiscard]] std::uint32_t kv_pool_pages() const noexcept;
+    [[nodiscard]] std::uint32_t pages_for(std::uint32_t sequence, std::uint32_t tokens) const;
+    [[nodiscard]] std::uint32_t held_pages(std::uint32_t sequence) const;
+    [[nodiscard]] bool reserve_pages(std::uint32_t sequence, std::uint32_t tokens);
+    void trim_pages(std::uint32_t sequence, std::uint32_t tokens);
+    // The device bytes the sequences' compressed caches share (ExecutorOptions::share_context): a
+    // request holds context_bytes() of its prompt and output in them while it runs
+    // (runtime/engine/shared_context.h). 0 where every sequence has room for max_context.
+    [[nodiscard]] std::uint64_t shared_bytes() const noexcept;
+    // The positions the shared bytes hold, as one sequence's rows; 0 where not shared.
+    [[nodiscard]] std::uint32_t shared_positions() const noexcept;
+    // The device bytes a sequence's compressed caches take backed to `positions`.
+    [[nodiscard]] std::uint64_t context_bytes(std::uint32_t positions) const;
+    // The positions sequence `sequence`'s compressed caches are backed to.
+    [[nodiscard]] std::uint32_t backed_positions(std::uint32_t sequence) const;
     // Whether the loop adapter's LoopCD-Hidden corrects the sequence's tokens from its next pass on
     // (off for a request with thinking off, docs/looped-qwen.md); on at startup. A state computed
     // one way serves only prompts that run the same way: snapshots and images record it
     // (loop_cd_off) and restoring them sets it. No effect without LoopCD-Hidden.
     void set_loop_cd(std::uint32_t sequence, bool on);
     [[nodiscard]] bool loop_cd_off(std::uint32_t sequence) const;
+    // With loop_early_exit: the decode and verification steps since warm_up(), and those of them
+    // that skipped passes.
+    [[nodiscard]] std::pair<std::uint64_t, std::uint64_t> loop_exits() const noexcept;
+    // With loop_single_rows: the steps since warm_up() whose every row took one pass.
+    [[nodiscard]] std::uint64_t loop_single_steps() const noexcept;
+    // The packed window latents of `position` that block `layer` keeps for pass `pass`.
+    [[nodiscard]] std::vector<std::uint8_t> window_row(std::uint32_t sequence, std::uint32_t layer,
+                                                       std::uint32_t pass,
+                                                       std::uint32_t position) const;
     [[nodiscard]] std::uint32_t position(std::uint32_t sequence) const;
     // Loads the kernels every route reaches, and captures the decode graphs.
     void warm_up();
@@ -272,9 +327,6 @@ public:
     // arithmetic follows the call's width, as in a decode step of several sequences. Leaves one
     // logit column per piece that wants it, in piece order.
     void forward_pieces(std::span<const PromptPiece> pieces);
-    // Whether forward_pieces() runs: not with a DSpine drafter, whose taps keep one sequence's
-    // rows.
-    [[nodiscard]] bool shares_prompt_passes() const noexcept;
     // Whether a prompt call of `tokens` at the sequence's next positions (with its last row's
     // logits, before the kept state at `state_at`, as in PromptPiece) runs every row through the
     // decoder blocks: always without a prefill tail, and under one where the tail's rows reach the
@@ -308,7 +360,13 @@ public:
                                  std::span<const std::int32_t> tokens,
                                  std::span<const std::uint32_t> lengths);
     // One token of each of `sequences` (distinct) at its next position; logits one column each.
-    void decode(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> tokens);
+    // With loop_single_rows, `single` flags the rows (one flag each; empty: none) that take one
+    // pass of a looped core as the base model runs it: no LoopCD-Hidden, no low-rank update and no
+    // halting head. The later passes' windows keep the first pass's rows of those tokens. A step
+    // whose every row is flagged runs each block once; in any other the result of a row does not
+    // depend on the rows beside it.
+    void decode(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> tokens,
+                std::span<const std::uint8_t> single = {});
     // BF16 [vocab, rows], ready on head_stream().
     [[nodiscard]] Tensor logits(std::uint32_t rows) const;
 
@@ -332,9 +390,12 @@ public:
                std::uint32_t k, std::span<std::int32_t> drafts, std::span<float> confidence);
     // widths[j] tokens of sequence j (its anchor, then its drafts; without widths, tokens.size() /
     // sequences.size() each) at its next positions, as decode rows: logits one column each,
-    // sequence by sequence. The positions advance only with commit().
+    // sequence by sequence. The positions advance only with commit(). `single` flags tokens as
+    // decode() has them; a sequence's row of every pass may not follow one of its flagged rows in
+    // the same call, whose later passes' window rows it would read before they are kept.
     void verify(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> tokens,
-                std::span<const std::uint32_t> widths = {});
+                std::span<const std::uint32_t> widths = {},
+                std::span<const std::uint8_t> single  = {});
     // Keeps the first kept[j] (1..its width) of sequence j's verified tokens.
     // `hold_after[j]` (0: none; at most kept[j]): `holds[j]` also receives the state after that
     // many of sequence j's tokens, as hold() keeps it and restore_hold() returns to. Returns the
@@ -377,6 +438,7 @@ public:
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
+    std::array<std::array<std::uint64_t, 2>, kMaximumConcurrency> lora_keys_{};
 };
 
 } // namespace ninfer::models::deepseek_v41

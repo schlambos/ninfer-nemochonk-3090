@@ -16,6 +16,11 @@ struct Mailbox {
     alignas(64) std::uint32_t completed = 0;
     alignas(64) std::uint32_t retired = 0;
     alignas(64) std::uint32_t released = 0;
+    // The request sequence whose worker operands (the mask and the mapped copies) are
+    // fenced and readable, published before the publisher finishes its device-side
+    // bookkeeping and stores `requested`: a worker may start on the operands then, but
+    // must not overwrite the publisher's output buffers or tables until `requested`.
+    alignas(64) std::uint32_t inputs_ready = 0;
 };
 
 // Naturally aligned 32-bit loads/stores to mapped host memory are system-atomic even on PCIe
@@ -40,6 +45,24 @@ __device__ inline void publish(DeviceMailbox mailbox, std::uint32_t tag, std::ui
     mailbox.box->width  = width;
     mailbox.box->flags  = flags;
     Atomic(mailbox.box->requested).store(sequence, cuda::memory_order_release);
+}
+
+// The two halves of publish() for a kernel whose worker operands are ready before its
+// device-side outputs are: publish_inputs once the operands are fenced at system scope
+// and the block has synchronized, publish_final once every output is written. One
+// thread calls both; the sequence advances in publish_inputs only.
+__device__ inline void publish_inputs(DeviceMailbox mailbox, std::uint32_t tag,
+                                      std::uint32_t width, std::uint32_t flags) {
+    const auto sequence = *mailbox.sequence + 1;
+    *mailbox.sequence   = sequence;
+    mailbox.box->tag    = tag;
+    mailbox.box->width  = width;
+    mailbox.box->flags  = flags;
+    Atomic(mailbox.box->inputs_ready).store(sequence, cuda::memory_order_release);
+}
+
+__device__ inline void publish_final(DeviceMailbox mailbox) {
+    Atomic(mailbox.box->requested).store(*mailbox.sequence, cuda::memory_order_release);
 }
 
 } // namespace ninfer::handshake

@@ -85,19 +85,33 @@ bool bf16_cublas_gemm(const Tensor& x, const Weight& weight, Tensor& out, cudaSt
 template <int T, class Out>
 void launch_gemv(const Tensor& x, const Weight& weight, Tensor& out, cudaStream_t stream) {
     const std::int32_t N = weight.n;
-    bf16_general_gemv_kernel<T, Out>
-        <<<static_cast<unsigned>((N + kGemvWarps - 1) / kGemvWarps), kGemvWarps * 32, 0, stream>>>(
-            static_cast<const __nv_bfloat16*>(x.data),
-            static_cast<const __nv_bfloat16*>(weight.qdata), static_cast<Out*>(out.data), N,
-            weight.k);
+    if (N <= 128) {
+        bf16_general_gemv_kernel<T, Out, 1>
+            <<<static_cast<unsigned>(N), 32, 0, stream>>>(
+                static_cast<const __nv_bfloat16*>(x.data),
+                static_cast<const __nv_bfloat16*>(weight.qdata), static_cast<Out*>(out.data), N,
+                weight.k);
+    } else if (N <= 256) {
+        bf16_general_gemv_kernel<T, Out, 2>
+            <<<static_cast<unsigned>((N + 1) / 2), 64, 0, stream>>>(
+                static_cast<const __nv_bfloat16*>(x.data),
+                static_cast<const __nv_bfloat16*>(weight.qdata), static_cast<Out*>(out.data), N,
+                weight.k);
+    } else {
+        bf16_general_gemv_kernel<T, Out, kGemvWarps>
+            <<<static_cast<unsigned>((N + kGemvWarps - 1) / kGemvWarps), kGemvWarps * 32, 0, stream>>>(
+                static_cast<const __nv_bfloat16*>(x.data),
+                static_cast<const __nv_bfloat16*>(weight.qdata), static_cast<Out*>(out.data), N,
+                weight.k);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 
-template <int T>
+template <int T, int Warps>
 void launch_gemv_together(const Tensor& x, const GemvProducts& products,
                           std::int32_t blocks, cudaStream_t stream) {
-    bf16_general_gemv_together_kernel<T>
-        <<<static_cast<unsigned>(blocks), kGemvWarps * 32, 0, stream>>>(
+    bf16_general_gemv_together_kernel<T, Warps>
+        <<<static_cast<unsigned>(blocks), Warps * 32, 0, stream>>>(
             static_cast<const __nv_bfloat16*>(x.data), products, x.ne[0]);
     CUDA_CHECK(cudaGetLastError());
 }
@@ -112,16 +126,16 @@ void launch_gemv_width(std::int32_t tokens, const Tensor& x, const Weight& weigh
     launch_gemv<T, Out>(x, weight, out, stream);
 }
 
-template <int T = 1>
+template <int Warps, int T = 1>
 void launch_gemv_together_width(std::int32_t tokens, const Tensor& x,
                                 const GemvProducts& products, std::int32_t blocks,
                                 cudaStream_t stream) {
     if constexpr (T < kGemvMaxTokens) {
         if (tokens != T) {
-            return launch_gemv_together_width<T + 1>(tokens, x, products, blocks, stream);
+            return launch_gemv_together_width<Warps, T + 1>(tokens, x, products, blocks, stream);
         }
     }
-    launch_gemv_together<T>(x, products, blocks, stream);
+    launch_gemv_together<T, Warps>(x, products, blocks, stream);
 }
 
 bool aligned16(const void* pointer) { return reinterpret_cast<std::uintptr_t>(pointer) % 16 == 0; }
@@ -177,6 +191,11 @@ void bf16_general_vector_together(const Tensor& x, std::span<const Bf16VectorPro
         }
     }
     for (std::size_t first = 0; first < products.size(); first += kGemvTogether) {
+        std::int32_t total_n = 0;
+        for (std::size_t i = first; i < products.size() && i < first + kGemvTogether; ++i) {
+            total_n += products[i].weight->n;
+        }
+        const std::int32_t warps = total_n <= 128 ? 1 : (total_n <= 256 ? 2 : kGemvWarps);
         GemvProducts launch{};
         std::int32_t blocks = 0;
         for (std::size_t i = first; i < products.size() && launch.count < kGemvTogether; ++i) {
@@ -188,10 +207,16 @@ void bf16_general_vector_together(const Tensor& x, std::span<const Bf16VectorPro
             launch.n[launch.count]      = product.weight->n;
             launch.out_stride[launch.count]  = product.out->ne[0];
             launch.first_block[launch.count] = blocks;
-            blocks += (product.weight->n + kGemvWarps - 1) / kGemvWarps;
+            blocks += (product.weight->n + warps - 1) / warps;
             ++launch.count;
         }
-        launch_gemv_together_width(x.ne[1], x, launch, blocks, stream);
+        if (warps == 1) {
+            launch_gemv_together_width<1>(x.ne[1], x, launch, blocks, stream);
+        } else if (warps == 2) {
+            launch_gemv_together_width<2>(x.ne[1], x, launch, blocks, stream);
+        } else {
+            launch_gemv_together_width<kGemvWarps>(x.ne[1], x, launch, blocks, stream);
+        }
     }
 }
 

@@ -303,6 +303,8 @@ const Directory& Reader::directory() const noexcept { return *impl_->directory; 
 
 const ArtifactId& Reader::artifact_id() const noexcept { return impl_->id; }
 
+const ArtifactId& Reader::base_artifact_id() const noexcept { return impl_->entry_id; }
+
 std::uint64_t Reader::file_bytes() const noexcept { return impl_->file_bytes; }
 
 WeightValues Reader::weights() const noexcept { return impl_->weights; }
@@ -439,6 +441,11 @@ std::vector<std::byte> Reader::read_object(ObjectHandle handle) const {
     validate_object(handle);
     const auto& object = directory().object(handle);
     return read_range(object_offset(object), object_bytes(object));
+}
+
+std::size_t Reader::read_upload(std::size_t file_index, std::uint64_t file_offset,
+                                std::span<std::byte> destination) const {
+    return impl_->file(file_index).read_upload(file_offset, destination);
 }
 
 std::size_t Reader::read_direct(std::size_t file_index, std::uint64_t file_offset,

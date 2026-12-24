@@ -70,8 +70,10 @@ struct Simulation {
 // round at a width, `seconds` its cost.
 template <typename Accept, typename Seconds>
 Simulation simulate(std::uint32_t maximum, Accept accept, Seconds seconds,
-                    std::uint32_t floor = 3) {
+                    std::uint32_t floor = 3, std::uint32_t avoid_first = 1,
+                    std::uint32_t avoid_last = 0) {
     MtpAdaptiveBatchController controller;
+    controller.avoid(avoid_first, avoid_last);
     controller.reset(maximum, floor);
     MtpAdaptiveSignal signal;
     Simulation out;
@@ -81,6 +83,7 @@ Simulation simulate(std::uint32_t maximum, Accept accept, Seconds seconds,
     for (int round = 0; round < 300; ++round) {
         const std::uint32_t window = controller.select(signals, available, room, 7);
         require(window >= 1 && window <= maximum, "the selected width is outside the range");
+        require(window < avoid_first || window > avoid_last, "the controller chose an avoided width");
         controller.observe_execution(1, window, seconds(window));
         signal.observe(window, accept(window));
         out.widest       = std::max(out.widest, window);
@@ -112,6 +115,17 @@ void the_controller_widens_and_narrows() {
         7, [](std::uint32_t window) { return window < 2 ? window : 2U; }, stepped, 1);
     require(partial.final_window >= 2 && partial.final_window <= 3,
             "two surviving drafts did not settle at two or three");
+    // Five to seven drafts cost more a round than eight (a GGUF text model's vector kernels before
+    // Ada): the controller steps over them where drafts survive and stays below where they do not.
+    const auto ridge = [](std::uint32_t window) {
+        return window >= 8 ? 0.038 : 0.014 + 0.0045 * window;
+    };
+    const Simulation over = simulate(
+        15, [](std::uint32_t window) { return window; }, ridge, 1, 5, 7);
+    require(over.final_window >= 12, "full acceptance did not cross the costly widths");
+    const Simulation below = simulate(
+        15, [](std::uint32_t window) { return std::min(window, 1U); }, ridge, 1, 5, 7);
+    require(below.final_window <= 2, "one surviving draft did not settle below the costly widths");
 }
 
 // Rounds of `rows` rows under the masked drafters' controller (widths 15 and 7). `draw` gives the
@@ -193,6 +207,15 @@ void the_masked_width_follows_survival_and_cost() {
             "eight rows of full survival left the wide round");
 }
 
+// A planner whose rounds of 1..most rows each measured as long as that many whole rounds.
+MtpPackedPlanner dear_rows(std::uint32_t most) {
+    MtpPackedPlanner dear;
+    for (int sample = 0; sample < 4; ++sample) {
+        for (std::uint32_t rows = 1; rows <= most; ++rows) { dear.observe(rows, 0.01 * rows); }
+    }
+    return dear;
+}
+
 void the_packed_plan_spends_rows_on_survival() {
     MtpAdaptiveSignal accepting;
     MtpAdaptiveSignal rejecting;
@@ -247,6 +270,40 @@ void the_packed_plan_spends_rows_on_survival() {
     for (int round = 0; round < 70; ++round) { aged.observe(1, 0.010); }
     aged.plan(lone, six, extent);
     require(extent[0] == 6, "a cost measured cold kept the plan off its total");
+}
+
+// A lone row cut to no drafts verifies none, so its first draft's survival would never move again:
+// a new request and one whose first draft went unverified for eight rounds verify one draft.
+void a_cut_row_probes_its_first_draft() {
+    MtpPackedPlanner dear = dear_rows(4);
+    const std::array<std::uint32_t, 1> limits{3};
+    std::array<std::uint32_t, 1> extents{};
+
+    MtpAdaptiveSignal fresh;
+    dear.plan(std::array<const MtpAdaptiveSignal*, 1>{&fresh}, limits, extents);
+    require(extents[0] == 1, "a new request's first draft went unverified");
+    for (int round = 0; round < 3; ++round) { fresh.observe(1, 0); }
+    dear.plan(std::array<const MtpAdaptiveSignal*, 1>{&fresh}, limits, extents);
+    require(extents[0] == 1, "a request stopped probing before four observations");
+
+    MtpAdaptiveSignal cut;
+    for (int round = 0; round < 40; ++round) { cut.observe(3, 0); }
+    for (int round = 0; round < 8; ++round) {
+        dear.plan(std::array<const MtpAdaptiveSignal*, 1>{&cut}, limits, extents);
+        require(extents[0] == 0, "a rejecting row verified drafts before its probe was due");
+        cut.observe(extents[0], 0);
+    }
+    dear.plan(std::array<const MtpAdaptiveSignal*, 1>{&cut}, limits, extents);
+    require(extents[0] == 1, "a row cut for eight rounds did not probe its first draft");
+    cut.observe(1, 0);
+    dear.plan(std::array<const MtpAdaptiveSignal*, 1>{&cut}, limits, extents);
+    require(extents[0] == 0, "a probe that failed kept the row verifying");
+
+    // Survival the probe finds again wins the row back on cheap rows.
+    MtpPackedPlanner cheap;
+    for (int round = 0; round < 12; ++round) { cut.observe(1, 1); }
+    cheap.plan(std::array<const MtpAdaptiveSignal*, 1>{&cut}, limits, extents);
+    require(extents[0] >= 1, "a first draft that survives again stayed cut");
 }
 
 // Steps of a lone request under the gate: a round commits `round_tokens` in `round_seconds`, a plain
@@ -488,6 +545,7 @@ int main() {
         the_controller_widens_and_narrows();
         the_masked_width_follows_survival_and_cost();
         the_packed_plan_spends_rows_on_survival();
+        a_cut_row_probes_its_first_draft();
         the_gate_runs_the_faster_mode();
         fresh_rounds_answer_a_plain_probe();
         the_batch_gate_keeps_a_mode_per_request_count();

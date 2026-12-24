@@ -71,6 +71,14 @@ public:
         return expected;
     }
 
+    // Whether a round should verify this request's first draft even where its rows look dear: a
+    // request with fewer than kProbeObservations observations of its first draft, or one whose
+    // first draft went unverified for kProbeInterval rounds. A survival never verified is never
+    // corrected, so a plan that cut it would hold the request at none for the rest of its reply.
+    [[nodiscard]] bool needs_probe() const noexcept {
+        return observations_[0] < kProbeObservations || stale_rounds_[0] >= kProbeInterval;
+    }
+
     [[nodiscard]] bool confident_tail(std::uint32_t window) const noexcept {
         return window != 0 && window <= kAdaptiveMtpMaximumDrafts &&
                success_streak_[window - 1U] >= kWideningSuccessStreak;
@@ -91,6 +99,8 @@ private:
     static constexpr float kFastAlpha                    = 0.375F;
     static constexpr float kSlowAlpha                    = 0.125F;
     static constexpr std::uint8_t kWideningSuccessStreak = 6;
+    static constexpr std::uint16_t kProbeObservations    = 4;
+    static constexpr std::uint8_t kProbeInterval         = 8;
     static constexpr std::array<float, kAdaptiveMtpMaximumDrafts> kPriorSurvival{
         0.54F,      0.16F,       0.08F,        0.04F,         0.02F,
         0.01F,      0.005F,      0.0025F,      0.00125F,      0.000625F,
@@ -172,6 +182,13 @@ public:
         last_transition_to_         = selected_window_;
     }
 
+    // Widths first..last are never chosen: a range whose rounds cost more than the width after it
+    // takes. The controller steps over the range as over one width. Kept across reset().
+    void avoid(std::uint32_t first, std::uint32_t last) noexcept {
+        avoid_first_ = first;
+        avoid_last_  = last;
+    }
+
     void observe_execution(std::uint32_t batch_size, std::uint32_t window,
                            double seconds) noexcept {
         if (batch_size == 0 || batch_size > kAdaptiveMtpMaximumBatch || window == 0 ||
@@ -221,9 +238,9 @@ public:
         std::uint32_t best_window = selected_window_;
         float best_score          = score(selected_window_, signals, available, room);
         const std::uint32_t upward_limit =
-            selected_window_ == 1 && maximum_window_ >= 3 ? 3U : selected_window_ + 1U;
+            selected_window_ == 1 && maximum_window_ >= 3 ? 3U : wider(selected_window_);
         for (std::uint32_t window = minimum_window; window <= maximum_window_; ++window) {
-            if (window > upward_limit) { continue; }
+            if (window > upward_limit || avoided(window)) { continue; }
             const float candidate = score(window, signals, available, room);
             if (candidate > best_score) {
                 best_score  = candidate;
@@ -236,8 +253,8 @@ public:
             for (const MtpAdaptiveSignal* signal : signals) {
                 all_prefixes_strong = all_prefixes_strong && signal->strong_wide_prefix();
             }
-            const std::uint32_t floor_window =
-                widest_admissible_width(6, best_window, signals.size());
+            const std::uint32_t floor_window = widest_admissible_width(
+                avoided(6) ? std::min(wider(6), maximum_window_) : 6, best_window, signals.size());
             if (all_prefixes_strong && floor_window != 0) {
                 best_window = floor_window;
                 best_score  = score(best_window, signals, available, room);
@@ -258,7 +275,9 @@ public:
                 all_tails_confident =
                     all_tails_confident && signals[row]->confident_tail(selected_window_);
             }
-            const std::uint32_t preferred_probe = std::min(selected_window_ + 2U, maximum_window_);
+            const std::uint32_t next            = wider(selected_window_);
+            const std::uint32_t preferred_probe = std::min(
+                next > selected_window_ + 1U ? next : wider(next), maximum_window_);
             const std::uint32_t probe_window =
                 widest_admissible_width(preferred_probe, selected_window_, signals.size());
             if (probe_window != 0) {
@@ -318,6 +337,15 @@ public:
     }
 
 private:
+    [[nodiscard]] bool avoided(std::uint32_t window) const noexcept {
+        return window >= avoid_first_ && window <= avoid_last_;
+    }
+
+    // The next width above `window` that may be chosen.
+    [[nodiscard]] std::uint32_t wider(std::uint32_t window) const noexcept {
+        return avoided(window + 1U) ? avoid_last_ + 1U : window + 1U;
+    }
+
     [[nodiscard]] std::uint32_t default_startup_window() const noexcept {
         return std::min(3U, maximum_window_);
     }
@@ -391,7 +419,7 @@ private:
                                                         std::uint32_t lower_exclusive,
                                                         std::size_t batch_size) const noexcept {
         for (std::uint32_t window = preferred; window > lower_exclusive; --window) {
-            if (!physically_dominated(window, batch_size)) { return window; }
+            if (!avoided(window) && !physically_dominated(window, batch_size)) { return window; }
         }
         return 0;
     }
@@ -401,6 +429,8 @@ private:
     std::uint32_t floor_window_     = 3;
     std::uint32_t selected_window_  = 1;
     std::uint32_t candidate_window_ = 1;
+    std::uint32_t avoid_first_      = 1; // an empty range
+    std::uint32_t avoid_last_       = 0;
     std::uint8_t rounds_at_window_  = 0;
     std::uint8_t candidate_rounds_  = 0;
     std::array<std::array<std::uint16_t, kAdaptiveMtpMaximumDrafts>, kAdaptiveMtpMaximumBatch>
@@ -667,7 +697,8 @@ public:
         return shape(rows);
     }
 
-    // extents[j] in [0, limits[j]]; a row without a signal keeps its limit (a lookup's proposal).
+    // extents[j] in [0, limits[j]]; a row without a signal keeps its limit (a lookup's proposal),
+    // and a row whose signal needs a probe verifies at least one draft.
     void plan(std::span<const MtpAdaptiveSignal* const> signals,
               std::span<const std::uint32_t> limits, std::span<std::uint32_t> extents) const noexcept {
         const std::size_t b = signals.size();
@@ -684,7 +715,9 @@ public:
         std::uint32_t total = 0;
         for (std::size_t j = 0; j < b; ++j) {
             const std::uint32_t limit = std::min(limits[j], kAdaptiveMtpMaximumDrafts);
-            const std::uint32_t first = signals[j] == nullptr ? limit : 0U;
+            const std::uint32_t first = signals[j] == nullptr ? limit
+                                        : limit != 0 && signals[j]->needs_probe() ? 1U
+                                                                                  : 0U;
             for (std::uint32_t d = 0; d <= total; ++d) {
                 if (best[j][d] == kNone) { continue; }
                 for (std::uint32_t e = first; e <= limit; ++e) {

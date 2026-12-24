@@ -76,7 +76,17 @@ LoopWeights bind_loop(Bindings& b, const TextConfig& c) {
         const std::string p = "entry/" + std::to_string(slot) + "/";
         out.entries.push_back({fp32(p + "state_gate", {width}), fp32(p + "mix_gate", {width}),
                                fp32(p + "down", {loop.entry_rank, 2 * h}),
-                               fp32(p + "up", {h, loop.entry_rank})});
+                               fp32(p + "up", {h, loop.entry_rank}), std::nullopt, std::nullopt});
+        if (loop.horizon) {
+            const std::uint64_t rows = loop.horizon_rows(slot);
+            out.entries.back().state_gate_remaining =
+                fp32(p + "state_gate_remaining", {rows, width});
+            out.entries.back().mix_gate_remaining = fp32(p + "mix_gate_remaining", {rows, width});
+        }
+    }
+    if (loop.halting) {
+        out.halt = LoopHaltWeights{fp32("halt/weight", {h}), fp32("halt/streams", {c.hc_mult}),
+                                   fp32("halt/bias", {1})};
     }
     // An update the artifact stores: down [rank, inputs], up [outputs, rank].
     const auto lora = [&](const std::string& name, std::uint64_t inputs,
@@ -325,7 +335,10 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         }
         drafter.tap_norm         = b.direct("dspark/tap_norm", {h}, QType::FP32);
         drafter.final_norm       = b.direct("dspark/final_norm", {h}, QType::FP32);
-        drafter.markov_embed     = b.direct("dspark/markov_embed", {config.vocab_size, rank});
+        // A step reads one row of the Markov embedding (the predecessor's) and the whole head:
+        // the embedding stays in mapped host memory, the head on the device.
+        drafter.markov_embed     = b.direct("dspark/markov_embed", {config.vocab_size, rank},
+                                            QType::BF16, artifact::Residency::Mapped);
         drafter.markov_head      = b.direct("dspark/markov_head", {config.vocab_size, rank});
         drafter.confidence       = b.direct("dspark/confidence", {h + rank}, QType::FP32);
         const std::uint64_t de   = dspark_config->experts;
@@ -428,6 +441,7 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     info.metadata_json   = reader.directory().metadata.dump();
     info.provenance_json = reader.directory().provenance.dump();
     info.artifact_id     = reader.artifact_id();
+    info.base_artifact_id = reader.base_artifact_id();
     info.expert_counts   = reader.directory().expert_counts;
     auto pending         = std::move(b.weights);
     auto materialization = std::move(binder).finish();
@@ -441,6 +455,8 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     auto backing         = artifact::materialize(
         reader, std::move(materialization), device, observer, nullptr,
         {.files_after_bytes    = options.expert_host_bytes,
+         .later_pins_bytes     = options.expert_pinning.later_pins_bytes,
+         .locked_after_bytes   = options.expert_locked_bytes,
          .device_shortage_hint = qwen3_5::loading::device_experts_hint(options.experts, true)});
     auto bound   = qwen3_5::loading::resolve_weights(std::move(pending), backing);
     auto model = std::unique_ptr<Model>(new Model(std::move(config), std::move(weights),
