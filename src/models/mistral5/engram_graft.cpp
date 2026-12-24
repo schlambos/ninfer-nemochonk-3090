@@ -14,6 +14,7 @@
 #include <cstring>
 #include <fstream>
 #include <stdexcept>
+#include <string_view>
 
 namespace ninfer::models::mistral5 {
 namespace {
@@ -574,6 +575,10 @@ void EngramGraft::observe(std::uint32_t sequence, std::span<const std::int32_t> 
     history.insert(history.end(), tokens.begin(), tokens.end());
 }
 
+void EngramGraft::reset(std::uint32_t sequence) noexcept {
+    if (sequence < history_.size()) { history_[sequence].clear(); }
+}
+
 void EngramGraft::begin_call(std::span<const std::int32_t> tokens, std::span<const EngramSeg> segs) {
     call_tokens_ = tokens;
     call_segs_.assign(segs.begin(), segs.end());
@@ -658,10 +663,14 @@ void EngramGraft::apply(int slot, float* residual, int rows, float rms_eps, cuda
                     if (r >= s.row0 && r < s.row0 + s.rows) { seg = &s; break; }
                 }
                 if (!seg) { continue; }
-                const std::int64_t position = seg->pos0 + (seg->tok_offset + (r - seg->row0));
+                const int in_segment = r - seg->row0;
+                const std::int64_t position = seg->pos0 + in_segment;
                 row_positions[static_cast<std::size_t>(local)] = position;
                 row_sequences[static_cast<std::size_t>(local)] = seg->sequence;
-                const bool dead = !bridge(seg->sequence, position, call_tokens_, seg->pos0, donor_ids);
+                const auto segment_tokens = call_tokens_.subspan(
+                    static_cast<std::size_t>(seg->tok_offset), static_cast<std::size_t>(seg->rows));
+                const bool dead =
+                    !bridge(seg->sequence, position, segment_tokens, seg->pos0, donor_ids);
                 if (dead) {
                     ++dead_rows_;
                     continue;

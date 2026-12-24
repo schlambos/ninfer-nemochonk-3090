@@ -82,13 +82,14 @@ struct EngramGraftMeta {
     [[nodiscard]] int row_dim() const { return n_cols() * head_dim; }
 };
 
-// One sequence's share of a call's rows.
+// One sequence's share of a call's rows. Positions and token lookup stay inside this share;
+// row0 only places its output rows in the flat batch.
 struct EngramSeg {
     std::uint32_t sequence = 0;
-    int row0               = 0; // first output row of this share
+    int row0               = 0; // first output row of this share in the flat batch
     int rows               = 0;
-    int tok_offset         = 0; // index in the call's tokens of this share's first row
-    std::int64_t pos0      = 0; // sequence position of the call's first token
+    int tok_offset         = 0; // index in the call's tokens of this share's first token
+    std::int64_t pos0      = 0; // sequence position of this share's first token
 };
 
 // Deterministic SplitMix64 within-bucket row scrambler: the SHUFFLED_HASH negative control.
@@ -123,6 +124,8 @@ public:
 
     // Records a call's tokens at `position`, dropping anything the sequence has rolled back.
     void observe(std::uint32_t sequence, std::span<const std::int32_t> tokens, std::uint32_t position);
+    // Clears one sequence's recipient-token history (a reset sequence must not see its old bridge).
+    void reset(std::uint32_t sequence) noexcept;
     // The call whose rows `apply` serves: `tokens` are the call's host tokens.
     void begin_call(std::span<const std::int32_t> tokens, std::span<const EngramSeg> segs);
     void end_call() noexcept;

@@ -2386,6 +2386,7 @@ void Executor::reset(std::uint32_t slot) {
     s.next_image = 0;
     s.held_at.reset();
     s.hold_wanted.reset();
+    if (impl_->graft) { impl_->graft->reset(slot); }
     CUDA_CHECK(cudaMemsetAsync(s.recurrence.p, 0, s.recurrence.bytes, head_stream()));
 }
 
