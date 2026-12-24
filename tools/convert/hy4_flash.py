@@ -418,7 +418,8 @@ def _resolve_table_file(gguf: Hy4GGUFShards | None, engram: GGUFFile | None) -> 
 
 def table_info(table: GGUFFile, total_rows: int, head_dim: int) -> tuple[str, int]:
     info = table.info(TABLE_TENSOR)
-    if info.shape != (total_rows, head_dim) or info.type_name not in SUPPORTED_TABLE_TYPES:
+    stored = (int(np.prod(info.shape[:-1])), info.shape[-1]) if len(info.shape) >= 2 else info.shape
+    if stored != (total_rows, head_dim) or info.type_name not in SUPPORTED_TABLE_TYPES:
         raise ValueError(f"{table.path}: {TABLE_TENSOR} is {info.type_name} {info.shape}; "
                          f"expected one of {sorted(SUPPORTED_TABLE_TYPES)} ({total_rows}, {head_dim})")
     return SUPPORTED_TABLE_TYPES[info.type_name], info.nbytes
@@ -456,7 +457,8 @@ def build_model(base, gguf: Hy4GGUFShards | None, *, components=("text", "engram
 
     if has_engram:
         table_file = _resolve_table_file(gguf, engram)
-        total_rows = constants["total_rows"] if constants else int(table_file.info(TABLE_TENSOR).shape[0])
+        total_rows = (constants["total_rows"] if constants
+                      else int(np.prod(table_file.info(TABLE_TENSOR).shape[:-1])))
         head_dim = config["engram_head_dim"]
         table_fmt, _ = table_info(table_file, total_rows, head_dim)
         engram_cfg = {
