@@ -6,7 +6,7 @@
 >
 > [Download, verify and run](#download-unbound-for-ninfer) with the RTX 3090 launch settings below.
 
-This fork of [iamwavecut/ninfer-all](https://github.com/iamwavecut/ninfer-all) speeds up interactive generation and long prompts without dropping selected experts. On the reference RTX 3090, **NemoChonk Preview** reached **91.17 tok/s** on `bench_quick` and **70.08 s** to first token on a 215K-token prompt. The [launch example](#recommended-3090--32-gb-launch-config) uses **Unbound**, a separate fine-tune tested for loading and text generation, not for these benchmarks.
+This fork of [iamwavecut/ninfer-all](https://github.com/iamwavecut/ninfer-all) speeds up interactive generation and long prompts without dropping selected experts. On the reference RTX 3090, **NemoChonk Preview** reached **93.40 tok/s** live on `bench_quick` (build `d9cc72060`), with a validated **98.81 tok/s** candidate pending promotion (build `04cef590e`), and **70.08 s** to first token on a 215K-token prompt (build `df6139ffd`). The [launch example](#recommended-3090--32-gb-launch-config) uses **Unbound**, a separate fine-tune tested for loading and text generation, not for these benchmarks.
 
 > **Target hardware:** Any NVIDIA RTX 3090 (`24 GB` VRAM, Ampere `sm_86`) · `32 GB` system RAM target (`~30.7 GiB` usable on Linux; scales up cleanly to `64 GB+` hosts) · NVMe SSD  
 > **Target model:** `mistralai/NemoChonk-Nano-95B-A7B-Preview` (`MXFP4`, `95.2B` total / ~`7B` active, `28` routed MoE layers × `512` experts, top-10, `262,144` max context)
@@ -104,6 +104,9 @@ Measured at **256K (`262,144`) context** on RTX 3090 (`366 W`) + Ryzen 5 5500 (`
 | `exp/fxs-wide-prefill-pal1-3090` (`a7f8633be`, FXS + PAL1 + wide spans) | MXFP8 | 256K | `86.71 tok/s` | `85.05 tok/s` | `6.0 s` / `11.81 s` *(215K: `78.80 s`; ~260K: `96.60 s`)* | `5,884` live, 0 SSD-only @ startup | `4.996087` / `4.998757` | Mainlined (`96fb5e50d`) |
 | `a42759964` (rehydration overlap + unified grouped GEMM) | MXFP8 | 256K | `87.15 tok/s` | *(not rerun)* | `7.29 s` / `10.89 s` (215K: `71.40 s`) | `5,884`, 0 SSD-only at startup | `4.996087` / `4.998757` | Mainlined (`2f874c236`) |
 | **`df6139ffd` (CPU-miss promotion + FP8 indexer + attention)** | Preview MXFP8 | 256K | **`91.17 tok/s`** | *(not rerun)* | `7.20 s` / `10.75 s` (215K: `70.08 s`) | `5,884`, 0 SSD-only at startup | `4.996087` / `4.998757` | Mainlined (`65244c2dc`) |
+| `d9cc72060` (control-span narrow delivery + AW1 service-thread ports + lookup-gate fix) | Preview MXFP8 | 256K | `93.40 tok/s` | *(not rerun)* | `bench_quick` all five categories improved | `5,884`, 0 SSD-only at startup | `4.996087` / `4.998757` | **Live `.best`** (merged here) |
+| `04cef590e` (100 tok/s sprint: async EOT FXS promotion, narrow `n1` kernel, LookupGate tightening) | Preview MXFP8 | 256K | **`98.81 tok/s`** | *(not rerun)* | `bench_quick` 98.81 (code 93.30 / thinking 96.55) | `5,884` | `4.996087` / `4.998757` | Validated candidate, promotion pending owner |
+| `d0d20224e` (Engram graft CUDA path: graph-safe, GPU hash/gather, row cache) | Preview MXFP8 | 256K | flag off = `04cef590e` | — | graft overhead −1.8/−3.2% clean bench (was −16.5% eager) | `5,884` | flag-off exact | Merged; `--engram-graft` dormant |
 
 *(†`71648837c`'s `borrow_span()` double-charged already-shrunk `kv_backed` + fixed state against `cache_bytes`, collapsing `10,240`-token spans to `2,048`-token chunks on `32K+` prompts (`172.8 GiB` / `160.4 s` at `~215K`). **`88dbb98c6`** fixes the borrow gate and allows streams-tail-only borrows — cutting `~215K` `160.4 → 83.0 s` (`172.8 → 73.2 GiB` disk, `miss_read_bytes` `140.0 → 16.2 GiB`, `bank_wait` `85.8 → 6.6 s`), `32K`-on-`64K` `27.5 → 12.7 s` (`29.5 → 11.7 GiB`), and `64K` `28.4 → 23.5 s` (`32.3 → 20.6 GiB`). Wave 1 adds BF16 embedding rANS (`1,536 → 1,021 MiB`, `514 MiB` reclaimed), Landlord/GDSF cost-aware `ExpertTier`, idle lock swapping (`64` swaps), `--route-trace`, and the `NMR1` census (`28,672/28,672` `memcmp == 0`, `R = 0.910849`). Wave 2 adds opt-in `NMR1` codec/GPU decoder (`38–44 GB/s` wide, kept **off** pending high-segment `NMR2` due to `~1.7 ms` narrow latency) + lookup-only `lookup_gate.h`. Sync 5 ports 16 lossless PRs (`#1057`, `#1058` DMA-FQ huge pages `22 GB AnonHugePages`, `#1061`, `#1088` `4 MiB` round cap, `#1090`, `#1092`, `#1095`, `#1103`, `#1105`, `#1120`, `#1122` Hermes prior-turn reasoning strip, `#1130`, `#1135` F16C AVX2, `#1137`, `#1138`, `#1146`) plus `8e79b7cfd` (`512 MiB` headroom on both paths + parallel embedding gather).)*
 
@@ -115,6 +118,14 @@ Measured at **256K (`262,144`) context** on RTX 3090 (`366 W`) + Ryzen 5 5500 (`
 > - **`--lm-head-q8` (`66.38 / 66.12` screen):** Slower and higher wide PPL (`5.014366`) than `--lm-head-q6` (`5.011191`).  
 > - **Blended custom routing profile (`69.42` main / `66.75` held-out):** Helped code but hurt thinking vs WaveCut's embedded profile.  
 > - **`SPAN_CHUNKS=2` + `SCORE_MIB=64`:** Collapsed 64K prefill `2.76k → 1.92k tok/s`. **`16,384 / 4,096` chunk:** `20.54 s` `64K` TTFT, but cost `168` slots (`5,518`).
+
+---
+
+## Engram graft (opt-in, off by default)
+
+`--engram-graft <manifest>` ports cross-tokenizer Conditional Memory grafting (DeepSeek-V4.1-Flash Layer-1 Engram table onto frozen Mistral 5 Nano) into the engine: CPU token-bridge into the donor vocabulary, GPU XOR-multiply-prime hash, VRAM row cache (163.6 MiB) over the mmap'd 94.6 GiB FP8 Layer-1 shard, projection/gate and injection at the Layer-1 mHC trunk point under captured CUDA graphs. Faithful to the donor semantics (pending residual flush, stream mask `{0,0,1}`, bridge 169/169 hash agreement) and bit-identical to the eager reference; flag-off is bit-identical to the base build (wide PPL `4.996086701670027`, narrow `4.998756913202109`).
+
+Measured quality on a 65-item factual eval: base / graft / shuffled all statistically tied (graft does not beat the shuffled control). With the flag on, graft overhead is −1.8 to −3.2% decode on a clean bench (was −16.5% before the CUDA-graph rework). The flag stays dormant until an adapter calibrated for a measurable effect is available; nothing in the default path changes.
 
 ---
 
@@ -199,7 +210,7 @@ export NINFER_NO_FUSED_NARROW=1   # required: fused narrow path stays off (see n
 ## Repository branches
 
 - `nemochonk-3090` — default branch for builds. Includes the engine, tests and converter from `df6139ffd` via merge `65244c2dc`.
-- `exp/fxs-wide-prefill-pal1-3090` — development branch for FXS, wide prefill and PAL1. No separate checkout is needed for the optimizations above.
+- `exp/fxs-wide-prefill-pal1-3090` — development branch for FXS, wide prefill and PAL1 (now merged into `nemochonk-3090` through `d0d20224e`: control-span delivery, 100 tok/s sprint, Engram graft port/correction/CUDA).
 - `opt/prefill-reuse-3090` — stable fallback (`d04bb9e66`: raw/PAL grouped-kernel split, span hold, conversation-checkpoint supersession fixes)
 - `fix/long-prefill-workspace-3090` — fixed-VA workspace loans for late prompt spans (`6cd90e40b`)
 - `opt/narrow-fusion-3090` — narrow fusion stack, live only via `NINFER_NO_FUSED_NARROW=1` fallback (flag-wait fusion rejected as unsound) (`57cf829c1`)
