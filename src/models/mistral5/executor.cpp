@@ -1,4 +1,5 @@
 #include "models/mistral5/executor.h"
+#include "models/mistral5/engram_graft.h"
 
 #include "core/decode_graph.h"
 #include "models/weight_read_ahead.h"
@@ -22,6 +23,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <string_view>
@@ -218,6 +220,9 @@ struct Executor::Impl {
     bool fp16; // wide calls on FP16 tensor cores (Volta, Turing)
     Memory memory;
     Blas blas;
+    // --engram-graft: the donor table, both tokenizers and the adapter weights. Null without
+    // the flag, and every grafted path below is skipped when it is null.
+    std::unique_ptr<EngramGraft> graft;
     // Beside an automatic cache of host or disk experts the attention caches grow with their
     // sequences, and the expert cache is elastic (ExpertDeliveryOptions::elastic): it gives memory
     // back when a sequence needs more rows and takes it again when one is reset.
@@ -308,6 +313,16 @@ struct Executor::Impl {
         ~Mark() { (void)cudaEventDestroy(event); }
     } forked, joined, rows_copied;
     std::unique_ptr<PinnedHostBuffer> row_stage;
+    // Pinned 4-slot int ring for truly async position H2D on device-chained decode steps, plus
+    // atomic CUPTI-free inter-step host timing counters (read from /stats without locking).
+    std::unique_ptr<PinnedHostBuffer> host_pos_ring;
+    std::uint32_t host_pos_cursor = 0;
+    std::uint32_t chained_backup_pos = 0;
+    std::atomic<std::uint64_t> stat_graph_launch_ns{0};
+    std::atomic<std::uint64_t> stat_graph_launch_calls{0};
+    std::atomic<std::uint64_t> stat_eager_launch_ns{0};
+    std::atomic<std::uint64_t> stat_eager_launch_calls{0};
+    std::atomic<std::uint64_t> stat_embed_gather_ns{0};
 
     // The first scratch rows are dead until after embed. The graph consumes the
     // last group here at the same VA as eager execution. Earlier groups expand
@@ -437,6 +452,14 @@ struct Executor::Impl {
         reserve(handle_workspace, 8U << 20);
         check_blas(cublasSetStream(blas.handle, stream));
         check_blas(cublasSetWorkspace(blas.handle, handle_workspace.p, handle_workspace.bytes));
+        if (!options.engram_graft.empty()) {
+            graft = std::make_unique<EngramGraft>(options.engram_graft, model, options.sequences,
+                                                  blas.handle);
+            std::fprintf(stderr,
+                         "Mistral 5: Engram graft, %.1f MiB VRAM, %.1f MiB host, %d slot(s)\n",
+                         double(graft->device_bytes()) / 1048576.0,
+                         double(graft->host_bytes()) / 1048576.0, graft->meta().n_slots);
+        }
         if (!tensor_cores) { reserve(products32, kernels::product_space * sizeof(float)); }
         if (options.fast_prefill && integer_dense()) {
             std::int64_t most = 0;
@@ -518,6 +541,7 @@ struct Executor::Impl {
         reserve(routing, kernels::expert_workspace_bytes(int(n)));
         reserve(fused_flags, 2 * kernels::fused_max_pairs * sizeof(int));
         fused_flags.fill();
+        host_pos_ring = std::make_unique<PinnedHostBuffer>(4 * sizeof(int));
         if (m.vision) {
             const std::size_t cells = options.image_cells;
             // Patches, residual and projected activations share storage over disjoint lifetimes.
@@ -1834,7 +1858,17 @@ struct Executor::Impl {
         };
         keeps_decoded  = model.coded && n > chunk;
         integer_layers = options.fast_prefill && prompting && q8_weights.p != nullptr;
-        for (const Layer& l : model.layers) {
+        for (std::size_t index = 0; index < model.layers.size(); ++index) {
+            const Layer& l = model.layers[index];
+            if (graft) {
+                const int slot = graft->slot_for_layer(int(index));
+                if (slot >= 0) {
+                    // Basalt flushes the previous layer's pending residual write before the graft.
+                    // Without this the gate reads s2 before the preceding MLP result lands.
+                    if (pending.connection) { connect(residual, {}, n); }
+                    graft->apply(slot, residual, n, 1e-5F, stream);
+                }
+            }
             decoded.clear();
             decoded_end = 0;
             rounded.clear();
@@ -1969,24 +2003,81 @@ struct Executor::Impl {
                 }
             }
         } span_guard{this, borrowed};
-        CUDA_CHECK(cudaMemcpyAsync(tokens.p, input.data(), input.size_bytes(),
-                                   cudaMemcpyHostToDevice, stream));
-        const std::uint32_t step_chunks = std::max<std::uint32_t>(
-            kSpanChunks, (std::uint32_t(n) + options.prefill_chunk - 1u) / options.prefill_chunk);
-        std::array<int, prompt_span_max_chunks_cap> at{};
-        for (std::uint32_t i = 0; i < step_chunks; ++i) {
-            at[i] = int(seq.position + i * options.prefill_chunk);
+        using SteadyClock = std::chrono::steady_clock;
+        const bool time_decode = !prompting;
+        const auto t_embed0 = time_decode ? SteadyClock::now() : SteadyClock::time_point{};
+        if (n == 1 && host_pos_ring) {
+            if (!model.rows || model.mtp.has_value()) {
+                CUDA_CHECK(cudaMemcpyAsync(tokens.p, input.data(), sizeof(int),
+                                           cudaMemcpyHostToDevice, stream));
+            }
+            auto* pos_slot = static_cast<int*>(host_pos_ring->data()) + (host_pos_cursor++ & 3u);
+            *pos_slot      = int(seq.position);
+            CUDA_CHECK(cudaMemcpyAsync(position.p, pos_slot, sizeof(int), cudaMemcpyHostToDevice,
+                                       stream));
+        } else {
+            CUDA_CHECK(cudaMemcpyAsync(tokens.p, input.data(), input.size_bytes(),
+                                       cudaMemcpyHostToDevice, stream));
+            const std::uint32_t step_chunks = std::max<std::uint32_t>(
+                kSpanChunks, (std::uint32_t(n) + options.prefill_chunk - 1u) / options.prefill_chunk);
+            std::array<int, prompt_span_max_chunks_cap> at{};
+            for (std::uint32_t i = 0; i < step_chunks; ++i) {
+                at[i] = int(seq.position + i * options.prefill_chunk);
+            }
+            CUDA_CHECK(cudaMemcpyAsync(position.p, at.data(), step_chunks * sizeof(int),
+                                       cudaMemcpyHostToDevice, stream));
         }
-        CUDA_CHECK(cudaMemcpyAsync(position.p, at.data(), step_chunks * sizeof(int),
-                                   cudaMemcpyHostToDevice, stream));
+        if (graft) {
+            graft->observe(slot, input, seq.position);
+            const std::array<EngramSeg, 1> segs{
+                EngramSeg{slot, 0, n, 0, std::int64_t(seq.position)}};
+            graft->begin_call(input, segs);
+        }
         const int staged = stage_rows(input);
-        if (slot == 0 && !staged && !first && rows == input.size() && input.size() <= graphs.size() &&
-            (n == 1 || (verifies && !seq.trail_offset)) && seq.next_image == seq.items.size()) {
+        const auto t_launch0 = time_decode ? SteadyClock::now() : SteadyClock::time_point{};
+        if (time_decode) {
+            stat_embed_gather_ns.fetch_add(
+                static_cast<std::uint64_t>(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(t_launch0 - t_embed0)
+                        .count()),
+                std::memory_order_relaxed);
+        }
+        // Grafted decode/verify runs under the same captured graphs: prepare_graph stages the
+        // call's rows into the fixed buffers on the graft side stream (prep service thread,
+        // overlapped with this stream's in-flight work) and makes this stream wait only on an
+        // event - no host synchronisation - before the replay. Widths beyond the captured set
+        // (and packed calls) stay on the eager tile path in run()/apply.
+        const bool graph_call = slot == 0 && !staged && !first && rows == input.size() &&
+                                input.size() <= graphs.size() &&
+                                (n == 1 || (verifies && !seq.trail_offset)) &&
+                                seq.next_image == seq.items.size();
+        const bool graft_ready = graft && graph_call && graft->prepare_graph(stream);
+        if (graph_call && (!graft || graft_ready)) {
             graphs[n - 1].launch(stream);
+            if (graft) { graft->note_launch(stream); }
+            if (time_decode) {
+                const auto t_launch1 = SteadyClock::now();
+                stat_graph_launch_ns.fetch_add(
+                    static_cast<std::uint64_t>(
+                        std::chrono::duration_cast<std::chrono::nanoseconds>(t_launch1 - t_launch0)
+                            .count()),
+                    std::memory_order_relaxed);
+                stat_graph_launch_calls.fetch_add(1, std::memory_order_relaxed);
+            }
         } else {
             run(std::array{Part{&seq, 0, n, verifies ? trail(slot) : kernels::Trail{}}}, n,
                 int(seq.position) + n, int(rows), int(first), staged);
+            if (time_decode) {
+                const auto t_launch1 = SteadyClock::now();
+                stat_eager_launch_ns.fetch_add(
+                    static_cast<std::uint64_t>(
+                        std::chrono::duration_cast<std::chrono::nanoseconds>(t_launch1 - t_launch0)
+                            .count()),
+                    std::memory_order_relaxed);
+                stat_eager_launch_calls.fetch_add(1, std::memory_order_relaxed);
+            }
         }
+        if (graft) { graft->end_call(); }
         if (borrowed) {
             const bool keep_span_after =
                 prompt_active && !verifies && rows == 0 && trail_idle_for_span(verifies);
@@ -2036,7 +2127,23 @@ struct Executor::Impl {
                                        cudaMemcpyHostToDevice, stream));
             CUDA_CHECK(cudaMemcpyAsync(position.p, at.data(), count * sizeof(int),
                                        cudaMemcpyHostToDevice, stream));
+            if (graft) {
+                std::vector<EngramSeg> segs;
+                segs.reserve(static_cast<std::size_t>(count));
+                for (int j = 0; j < count; ++j) {
+                    const std::uint32_t slot = slots[first + static_cast<std::size_t>(j)];
+                    const Part& part         = parts[j];
+                    graft->observe(slot,
+                                   ids.subspan(static_cast<std::size_t>(part.first),
+                                               static_cast<std::size_t>(part.n)),
+                                   static_cast<std::uint32_t>(at[j]));
+                    segs.push_back(
+                        EngramSeg{slot, part.first, part.n, part.first, std::int64_t(at[j])});
+                }
+                graft->begin_call(ids, segs);
+            }
             run(Parts(parts).first(count), n, limit, n, int(row), stage_rows(ids));
+            if (graft) { graft->end_call(); }
             for (int j = 0; j < count; ++j) {
                 parts[j].sequence->position += std::uint32_t(parts[j].n);
             }
@@ -2099,6 +2206,14 @@ Executor::~Executor() = default;
 const Options& Executor::options() const { return impl_->options; }
 
 std::uint32_t Executor::prompt_step() const { return impl_->span_tokens; }
+
+std::uint32_t Executor::narrow_feed_width() const {
+    // Only with host delivery and its CPU share does a short feed gain from narrow calls:
+    // the CPU product buffers already hold this many tokens (the Impl's `most`).
+    return impl_->delivery && impl_->cpu_experts
+               ? std::uint32_t((kernels::grouped_pairs - 1) / selected)
+               : 0;
+}
 
 Memory Executor::rank_memory(std::size_t rank) const {
     auto& p = *impl_;
@@ -2191,7 +2306,15 @@ std::string Executor::expert_cpu_description() const {
 void Executor::warm_up() {
     auto& p = *impl_;
     p.load_prompt_kernels();
+    // Preload clamp_token_kernel while no graph is active so its first launch during
+    // overlapped device-chained decode never takes the driver lock behind a live handshake wait.
+    CUDA_CHECK(cudaMemsetAsync(p.tokens.p, 0, sizeof(int), p.stream));
+    kernels::clamp_token(static_cast<const int*>(p.tokens.p), static_cast<int*>(p.tokens.p), vocab,
+                         p.stream);
+    CUDA_CHECK(ninfer::wait_for_stream(p.stream));
     for (std::uint32_t i = 0; i < options().sequences; ++i) { reset(i); }
+    // With the graft the captured body includes its projection+injection over the fixed
+    // staging buffers (EngramGraft::apply detects capture); prepare_graph fills them per replay.
     if (options().cuda_graphs) {
         CUDA_CHECK(ninfer::wait_for_stream(p.stream));
         const auto record = [&](auto&& body) {
@@ -2274,6 +2397,7 @@ void Executor::reset(std::uint32_t slot) {
     s.next_image = 0;
     s.held_at.reset();
     s.hold_wanted.reset();
+    if (impl_->graft) { impl_->graft->reset(slot); }
     CUDA_CHECK(cudaMemsetAsync(s.recurrence.p, 0, s.recurrence.bytes, head_stream()));
 }
 
@@ -2340,6 +2464,81 @@ void Executor::forward_pieces(std::span<const Piece> pieces) {
 void Executor::decode(Indices slots, Tokens input) {
     impl_->release_held_span();
     impl_->together(slots, input, std::vector<std::uint32_t>(slots.size(), 1), false);
+}
+
+bool Executor::can_decode_chained(std::uint32_t slot) const noexcept {
+    const auto& p = *impl_;
+    if (p.graft) {
+        // Graft + device-chained decode do not compose: the bridge retokenises the sampled
+        // token on host, but a chained step never surfaces that token to the host. Grafted
+        // sequences take the host-token decode/verify paths instead (graphs included).
+        return false;
+    }
+    if (slot != 0 || slot >= p.sequences.size() || p.model.rows != nullptr ||
+        p.model.mtp.has_value() || p.graphs.empty() || p.verification_trail.p == nullptr ||
+        p.verification_trail.lent_bytes != 0 || p.span_held) {
+        return false;
+    }
+    const auto& seq = p.sequences[slot];
+    if (seq.next_image != seq.items.size() || seq.position + 1 > p.options.max_context ||
+        seq.proposed != 0) {
+        return false;
+    }
+    if (p.growing && seq.position + 1 > seq.kv.backed) { return false; }
+    return true;
+}
+
+void Executor::decode_chained(std::uint32_t slot, const std::int32_t* device_token) {
+    auto& p   = *impl_;
+    auto& seq = p.sequences.at(slot);
+    if (!can_decode_chained(slot)) {
+        throw std::logic_error("Mistral 5: decode_chained called on ineligible sequence");
+    }
+    using SteadyClock = std::chrono::steady_clock;
+    const auto t0     = SteadyClock::now();
+    // Back up live recurrent state into idle verification_trail slot 0 (zero extra VRAM) so
+    // rollback_chained() restores exact bit-identical state on unexpected EOS/stop/control.
+    CUDA_CHECK(cudaMemcpyAsync(p.verification_trail.p, seq.recurrence.p, seq.recurrence.bytes,
+                               cudaMemcpyDeviceToDevice, p.stream));
+    p.chained_backup_pos = seq.position;
+    kernels::clamp_token(device_token, static_cast<int*>(p.tokens.p), vocab, p.stream);
+    auto* pos_slot = static_cast<int*>(p.host_pos_ring->data()) + (p.host_pos_cursor++ & 3u);
+    *pos_slot      = int(seq.position);
+    CUDA_CHECK(cudaMemcpyAsync(p.position.p, pos_slot, sizeof(int), cudaMemcpyHostToDevice,
+                               p.stream));
+    const auto t1 = SteadyClock::now();
+    p.stat_embed_gather_ns.fetch_add(
+        static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count()),
+        std::memory_order_relaxed);
+    p.graphs[0].launch(p.stream);
+    const auto t2 = SteadyClock::now();
+    p.stat_graph_launch_ns.fetch_add(
+        static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(t2 - t1).count()),
+        std::memory_order_relaxed);
+    p.stat_graph_launch_calls.fetch_add(1, std::memory_order_relaxed);
+    seq.position += 1;
+}
+
+void Executor::rollback_chained(std::uint32_t slot) {
+    auto& p   = *impl_;
+    auto& seq = p.sequences.at(slot);
+    CUDA_CHECK(cudaMemcpyAsync(seq.recurrence.p, p.verification_trail.p, seq.recurrence.bytes,
+                               cudaMemcpyDeviceToDevice, p.stream));
+    seq.position    = p.chained_backup_pos;
+    seq.image_floor = std::min(seq.image_floor, seq.position);
+}
+
+StepHostTimings Executor::step_host_timings() const noexcept {
+    const auto& p = *impl_;
+    return StepHostTimings{
+        .graph_launch_ns    = p.stat_graph_launch_ns.load(std::memory_order_relaxed),
+        .graph_launch_calls = p.stat_graph_launch_calls.load(std::memory_order_relaxed),
+        .eager_launch_ns    = p.stat_eager_launch_ns.load(std::memory_order_relaxed),
+        .eager_launch_calls = p.stat_eager_launch_calls.load(std::memory_order_relaxed),
+        .embed_gather_ns    = p.stat_embed_gather_ns.load(std::memory_order_relaxed),
+    };
 }
 
 Tensor Executor::logits(std::uint32_t rows) const {

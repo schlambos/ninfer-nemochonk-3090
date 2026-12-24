@@ -679,6 +679,9 @@ struct EngineOptions {
     HybridExpertOptions hybrid_experts;
     // Qwen3.8-Flash-Next only.
     NgramTableOptions ngram_table;
+    // Mistral 5 Nano: the cross-tokenizer Engram graft sidecar (--engram-graft PATH).
+    // Empty: off, and nothing of the graft is constructed, allocated or called.
+    std::string engram_graft;
     // Inkling 2 full-attention KV pool. Zero retains the per-sequence layout.
     std::uint32_t kv_page_budget_mib = 0;
     // Qwen3.8-Flash-Next only: the indexer's pooled keys' format. BF16 halves their device memory,

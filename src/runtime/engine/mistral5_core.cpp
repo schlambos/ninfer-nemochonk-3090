@@ -205,6 +205,7 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
     run.expert_parallel    = options.tensor_parallel;
     run.expert_split       = options.tensor_split;
     run.fast_prefill       = options.fast_prefill;
+    run.engram_graft       = options.engram_graft;
     if (!model->banks.empty()) {
         const std::vector<std::size_t> widths(model->banks.size(), experts);
         run.profile = models::expert_profile(hybrid.routing_profile, reader.artifact_id(),

@@ -8,7 +8,9 @@ target_sources(ninfer_model_runtime PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/experts.cu"
   "${CMAKE_CURRENT_LIST_DIR}/projection.cu"
   "${CMAKE_CURRENT_LIST_DIR}/recurrence.cu"
-  "${CMAKE_CURRENT_LIST_DIR}/attention.cu")
+  "${CMAKE_CURRENT_LIST_DIR}/attention.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/engram_graft.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/engram_graft.cu")
 target_link_libraries(ninfer_model_runtime PRIVATE ${NINFER_CUBLAS_TARGET})
 
 # The CPU's expert rows are the GPU's bit for bit only without contraction (activation.h).

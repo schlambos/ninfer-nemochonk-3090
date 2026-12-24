@@ -330,6 +330,22 @@ struct SequenceCore<Instance>::Impl {
         spec_accepted, spec_anchors, spec_columns, counts_backup;
     std::unique_ptr<PinnedHostBuffer> host_spec;
 
+    // Device-chained single-token decode (Item 4) + CUPTI-free inter-step host timing state.
+    cudaEvent_t async_sample_ev = nullptr;
+    std::unique_ptr<PinnedHostBuffer> host_async_token;
+    std::shared_ptr<Request> chained_request;
+    Clock::time_point chained_step_start{};
+    ExpertDeliveryStats chained_gate_before{};
+    bool chained_pause_spec      = false;
+    bool chained_observed_closed = false;
+    std::uint64_t decode_sample_launch_ns    = 0;
+    std::uint64_t decode_accept_ns           = 0;
+    std::uint64_t decode_device_wait_ns      = 0;
+    std::uint64_t decode_host_ns             = 0;
+    std::uint64_t decode_chained_steps       = 0;
+    std::uint64_t decode_sync_fallback_steps = 0;
+    std::uint64_t decode_chained_rewinds     = 0;
+
     std::thread worker;
 
     Impl(Instance& i, DeviceContext& d, const EngineOptions& options)
@@ -457,6 +473,9 @@ struct SequenceCore<Instance>::Impl {
                                                                sizeof(std::int32_t));
         }
         sample_workspace = std::make_unique<WorkspaceArena>(workspace);
+        host_async_token = std::make_unique<PinnedHostBuffer>(sizeof(std::int32_t));
+        std::memset(host_async_token->data(), 0, sizeof(std::int32_t));
+        CUDA_CHECK(cudaEventCreateWithFlags(&async_sample_ev, cudaEventDisableTiming));
         load_sampling_kernels();
         worker = std::thread([this] {
             const DeviceWaitWatch watched(device, "sequence worker");
@@ -472,6 +491,7 @@ struct SequenceCore<Instance>::Impl {
         }
         queue_cv.notify_all();
         if (worker.joinable()) { worker.join(); }
+        if (async_sample_ev) { cudaEventDestroy(async_sample_ev); }
     }
 
     [[nodiscard]] std::size_t mask_words() const noexcept { return (std::size_t(domain) + 31) / 32; }
@@ -648,6 +668,9 @@ struct SequenceCore<Instance>::Impl {
     // Not a request's own error: the Engine stops serving, and the cause is logged here, where it
     // is the operator's only lead.
     void fail_engine(std::exception_ptr error) {
+        chained_request.reset();
+        chained_pause_spec      = false;
+        chained_observed_closed = false;
         const auto running = std::count_if(
             slots.begin(), slots.end(), [](const Slot& slot) { return slot.request != nullptr; });
         publish_diagnostic(diagnostics, DiagnosticLevel::Error,
@@ -673,6 +696,11 @@ struct SequenceCore<Instance>::Impl {
                     return stopping || !pending.empty() || any_active() || session.tasks.pending();
                 });
                 if (stopping) {
+                    if (chained_request) {
+                        lock.unlock();
+                        try { drain_chained(); } catch (...) {}
+                        lock.lock();
+                    }
                     session.tasks.close(lock);
                     auto waiting = std::move(pending);
                     pending.clear();
@@ -687,10 +715,25 @@ struct SequenceCore<Instance>::Impl {
                     publish_stats();
                     return;
                 }
+                if (chained_request && session.tasks.pending()) {
+                    lock.unlock();
+                    try { drain_chained(); } catch (...) { fail_engine(std::current_exception()); }
+                    lock.lock();
+                }
                 session.tasks.run_queued(lock);
             }
             bool worked = true;
             try {
+                // If another slot is free for a pending request, drain any in-flight chained
+                // decode before admit() touches head_stream() on another sequence.
+                if (chained_request && slots.size() > 1) {
+                    bool has_pending = false;
+                    {
+                        std::lock_guard lock(queue_mutex);
+                        has_pending = !pending.empty();
+                    }
+                    if (has_pending) { drain_chained(); }
+                }
                 // An admitted prompt shows as running while its first step computes, which
                 // can take as long as the whole prompt.
                 if (admit()) { publish_stats(); }
@@ -1178,14 +1221,24 @@ struct SequenceCore<Instance>::Impl {
     bool step() {
         std::shared_ptr<Request> prefilling;
         bool decoding = false;
+        std::size_t decoding_count = 0;
         for (const Slot& slot : slots) {
             if (!slot.request) { continue; }
             if (slot.request->decoding) {
+                ++decoding_count;
                 // A request runs a decode step unless its kept logits still wait for their mask.
                 decoding = decoding || !slot.request->awaiting_sample || mask_ready(*slot.request);
             } else if (!prefilling || prefills_before(*slot.request, *prefilling)) {
                 prefilling = slot.request;
             }
+        }
+        if (chained_request) {
+            const bool preempt =
+                (prefilling && decode_run >= decode_rounds_before(*prefilling)) ||
+                decoding_count != 1 || slots[chained_request->slot].request != chained_request;
+            decode_run += decode_run != UINT32_MAX;
+            complete_chained_step(!preempt && !chained_pause_spec);
+            return true;
         }
         if (prefilling && (!decoding || decode_run >= decode_rounds_before(*prefilling))) {
             decode_run = 0;
@@ -1284,6 +1337,8 @@ struct SequenceCore<Instance>::Impl {
     }
     void sample(std::span<const SampleRow> rows, std::int32_t purpose, std::span<TokenId> out,
                 std::span<runtime::RawTokenLogprob> logprobs, const Tensor* source = nullptr) {
+        const bool time_decode    = purpose == ops::kSamplePurposeDecode;
+        const auto t_launch0      = time_decode ? Clock::now() : Clock::time_point{};
         const cudaStream_t stream = instance.executor->head_stream();
         const std::size_t n       = rows.size();
         auto* configs             = static_cast<ops::SamplingConfig*>(host_sample->data());
@@ -1389,8 +1444,11 @@ struct SequenceCore<Instance>::Impl {
         }
         CUDA_CHECK(cudaMemcpyAsync(tokens, sample_out.p, n * sizeof(std::int32_t),
                                    cudaMemcpyDeviceToHost, stream));
+        const auto t_wait0 = time_decode ? Clock::now() : Clock::time_point{};
+        if (time_decode) { decode_sample_launch_ns += elapsed_ns(t_launch0, t_wait0); }
         CUDA_CHECK(ninfer::wait_for_stream(stream));
         instance.executor->check_experts();
+        if (time_decode) { decode_device_wait_ns += elapsed_ns(t_wait0, Clock::now()); }
         for (std::size_t b = 0; b < n; ++b) {
             std::int32_t token = tokens[b];
             if (b == 0 && runtime::consume_armed_numerical_fault(
@@ -2065,7 +2123,7 @@ struct SequenceCore<Instance>::Impl {
     // ends there finishes after that commit.
     std::uint32_t accept(const std::shared_ptr<Request>& request, std::span<const TokenId> tokens,
                          std::span<const runtime::RawTokenLogprob> logprobs, bool committed,
-                         const Draws& draws) {
+                         const Draws& draws, bool defer_terminal = false) {
         Request& r                    = *request;
         const OutputDecision decision = r.output.preview_model(tokens, r.budget->remaining(),
                                                                r.budget->limit_reason(), logprobs);
@@ -2119,13 +2177,13 @@ struct SequenceCore<Instance>::Impl {
         }
         if (decision.finished()) {
             if (decision.stop_cut) {
-                if (committed) {
+                if (committed && !defer_terminal) {
                     rewind_to_hold(r);
                 } else {
                     r.stop_rewind = true;
                 }
             }
-            finish_committed(request, decision.finish_reason, committed);
+            finish_committed(request, decision.finish_reason, committed && !defer_terminal);
             return accepted;
         }
         r.feed.assign(1, tokens[accepted > 0 ? accepted - 1 : 0]);
@@ -2147,9 +2205,302 @@ struct SequenceCore<Instance>::Impl {
         if (r.cancelled.load(std::memory_order_acquire)) {
             (void)r.output.preview_terminal(FinishReason::Cancelled);
             push_events(r, r.output.commit_preview(), std::nullopt);
-            finish_committed(request, FinishReason::Cancelled, committed);
+            finish_committed(request, FinishReason::Cancelled, committed && !defer_terminal);
         }
         return accepted;
+    }
+
+    [[nodiscard]] bool can_async_chain(const Request& r) const noexcept {
+        if constexpr (requires {
+                          instance.executor->can_decode_chained(0u);
+                          instance.executor->decode_chained(
+                              0u, static_cast<const std::int32_t*>(nullptr));
+                          instance.executor->rollback_chained(0u);
+                      }) {
+            if (trace != nullptr || !instance.executor->can_decode_chained(r.slot)) {
+                return false;
+            }
+            const auto& exec = r.options.execution;
+            if (r.constrained || r.mask || r.awaiting_sample || exec.logprobs ||
+                !exec.bad_words.empty() || !exec.banned_scripts.empty() ||
+                (exec.post_thinking_sampling && !r.post_thinking)) {
+                return false;
+            }
+            if (r.feed.size() != 1 || r.cancelled.load(std::memory_order_acquire)) {
+                return false;
+            }
+            if (!r.budget || r.budget->remaining() <= 1) { return false; }
+            if (r.output.model_token_budget_remaining(r.budget->remaining()) <= 1) {
+                return false;
+            }
+            if (r.position + 2 > max_context) { return false; }
+            return true;
+        } else {
+            (void)r;
+            return false;
+        }
+    }
+
+    void flush_host_work_stats() {
+        std::lock_guard lock(stats_mutex);
+        stats.host_work.decode_sample_launch_ns    += std::exchange(decode_sample_launch_ns, 0);
+        stats.host_work.decode_accept_ns           += std::exchange(decode_accept_ns, 0);
+        stats.host_work.decode_device_wait_ns      += std::exchange(decode_device_wait_ns, 0);
+        stats.host_work.decode_host_ns             += std::exchange(decode_host_ns, 0);
+        stats.host_work.decode_chained_steps       += std::exchange(decode_chained_steps, 0);
+        stats.host_work.decode_sync_fallback_steps += std::exchange(decode_sync_fallback_steps, 0);
+        stats.host_work.decode_chained_rewinds     += std::exchange(decode_chained_rewinds, 0);
+    }
+
+    void sample_async_launch(Request& r, std::int32_t purpose) {
+        const auto t0             = Clock::now();
+        const cudaStream_t stream = instance.executor->head_stream();
+        const SampleRow row       = sample_row(r);
+        auto* configs             = static_cast<ops::SamplingConfig*>(host_sample->data());
+        auto* positions           = reinterpret_cast<std::int32_t*>(configs + slots.size());
+        ops::SamplingConfig config;
+        config.temperature       = row.params->temperature;
+        config.top_k             = row.params->top_k;
+        config.top_p             = row.params->top_p;
+        config.min_p             = row.params->min_p;
+        config.presence_penalty  = row.exempt_penalties ? 0.0F : row.params->presence_penalty;
+        config.frequency_penalty = row.exempt_penalties ? 0.0F : row.params->frequency_penalty;
+        config.seed              = row.params->seed;
+        config.draw              = row.params->gumbel ? ops::kSampleDrawGumbel
+                                                      : ops::kSampleDrawInverseCdf;
+        config.token_counts      = row.counts ? static_cast<std::int32_t*>(token_counts.p) +
+                                                    std::size_t(row.slot) * domain
+                                              : nullptr;
+        configs[0]               = config;
+        positions[0]             = static_cast<std::int32_t>(row.position);
+        CUDA_CHECK(cudaMemcpyAsync(sample_config.p, configs, sizeof(ops::SamplingConfig),
+                                   cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(sample_position.p, positions, sizeof(std::int32_t),
+                                   cudaMemcpyHostToDevice, stream));
+        const Tensor logits = instance.executor->logits(1);
+        ban(logits, 0, 1, row.ban_token, stream);
+        Tensor sampled(sample_out.p, DType::I32, {1});
+        const Tensor logical(sample_position.p, DType::I32, {1});
+        const auto* device_configs = static_cast<const ops::SamplingConfig*>(sample_config.p);
+        {
+            auto scope = sample_workspace->scope();
+            ops::sample(logits, sampled, static_cast<std::int32_t>(domain), device_configs, logical,
+                        purpose, *sample_workspace, stream);
+        }
+        CUDA_CHECK(cudaMemcpyAsync(host_async_token->data(), sample_out.p, sizeof(std::int32_t),
+                                   cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaEventRecord(async_sample_ev, stream));
+        decode_sample_launch_ns += elapsed_ns(t0, Clock::now());
+    }
+
+    void complete_chained_step(bool allow_speculate) {
+        if constexpr (requires {
+                          instance.executor->can_decode_chained(0u);
+                          instance.executor->decode_chained(
+                              0u, static_cast<const std::int32_t*>(nullptr));
+                          instance.executor->rollback_chained(0u);
+                      }) {
+            const auto request = chained_request;
+            if (!request) { return; }
+            Request& r                = *request;
+            const cudaStream_t stream = instance.executor->head_stream();
+            const auto t_call0        = Clock::now();
+
+            bool spec_launched = false;
+            if (allow_speculate && can_async_chain(r)) {
+                bool gate_allows = true;
+                if (lookup_drafts > 0 && !r.lookup_gate.open &&
+                    r.lookup_gate.closed_steps + 1 >= runtime::LookupGate::kReprobeInterval) {
+                    gate_allows = false;
+                }
+                if (gate_allows) {
+                    instance.executor->decode_chained(
+                        r.slot, static_cast<const std::int32_t*>(sample_out.p));
+                    spec_launched = true;
+                    ++decode_chained_steps;
+                }
+            }
+
+            const auto t_wait0 = Clock::now();
+            CUDA_CHECK(ninfer::wait_for_event(async_sample_ev));
+            instance.executor->check_experts();
+            const auto t_wait1 = Clock::now();
+            const std::uint64_t wait_ns = elapsed_ns(t_wait0, t_wait1);
+            decode_device_wait_ns += wait_ns;
+
+            std::int32_t tok = *static_cast<const std::int32_t*>(host_async_token->data());
+            if (runtime::consume_armed_numerical_fault(runtime::armed_decode_numerical_faults)) {
+                tok = ops::kSamplerNonFiniteToken;
+            }
+            const auto rollback_spec = [&] {
+                const auto t_rb0 = Clock::now();
+                CUDA_CHECK(ninfer::wait_for_stream(stream));
+                instance.executor->check_experts();
+                instance.executor->rollback_chained(r.slot);
+                decode_device_wait_ns += elapsed_ns(t_rb0, Clock::now());
+                ++decode_chained_rewinds;
+            };
+            if (tok < 0 || std::uint32_t(tok) >= domain) {
+                if (spec_launched) { rollback_spec(); }
+                chained_request.reset();
+                chained_pause_spec      = false;
+                chained_observed_closed = false;
+                decode_host_ns += elapsed_ns(t_call0, t_wait0) + elapsed_ns(t_wait1, Clock::now());
+                flush_host_work_stats();
+                try {
+                    throw_numerical_failure(
+                        r, tok == ops::kSamplerNonFiniteToken ? tok : kInvalidSampleId);
+                } catch (...) { fail(request, std::current_exception()); }
+                return;
+            }
+
+            if (drafts > 0) { ++r.speculative.fallback_steps; }
+            const std::size_t gen_before = r.generated.size();
+            const auto t_acc0            = Clock::now();
+            bool accept_ok               = true;
+            try {
+                (void)accept(request, std::span<const TokenId>(&tok, 1), {}, /*committed=*/true,
+                             Draws{}, /*defer_terminal=*/spec_launched);
+            } catch (...) {
+                accept_ok = false;
+                if (spec_launched) { rollback_spec(); }
+                chained_request.reset();
+                chained_pause_spec      = false;
+                chained_observed_closed = false;
+                decode_accept_ns += elapsed_ns(t_acc0, Clock::now());
+                decode_host_ns += elapsed_ns(t_call0, t_wait0) + elapsed_ns(t_wait1, Clock::now());
+                flush_host_work_stats();
+                fail(request, std::current_exception());
+            }
+            if (!accept_ok) { return; }
+            const auto t_acc1 = Clock::now();
+            decode_accept_ns += elapsed_ns(t_acc0, t_acc1);
+
+            const auto step_end       = Clock::now();
+            const double step_seconds = seconds(chained_step_start, step_end);
+            const std::size_t committed =
+                r.generated.size() > gen_before ? r.generated.size() - gen_before : 0;
+
+            ExpertDeliveryStats gate_after{};
+            if (lookup_drafts != 0 && step_seconds > 0) {
+                if (!chained_observed_closed && !r.lookup_gate.open) {
+                    r.lookup_gate.observe_closed();
+                }
+                gate_after = instance.executor->expert_stats();
+                const double misses = double(gate_after.misses - chained_gate_before.misses);
+                const double file =
+                    double(gate_after.file_miss_count - chained_gate_before.file_miss_count);
+                const double ram =
+                    double(gate_after.ram_miss_count - chained_gate_before.ram_miss_count);
+                if (file + ram > 0) {
+                    plain_cost.file_share =
+                        runtime::LookupGate::ema_plain(plain_cost.file_share, file / (file + ram));
+                }
+                if (committed != 0) {
+                    plain_cost.seconds = runtime::LookupGate::ema_plain(
+                        plain_cost.seconds, step_seconds / double(committed));
+                    plain_cost.misses = runtime::LookupGate::ema_plain(
+                        plain_cost.misses, misses / double(committed));
+                    ++plain_cost.steps;
+                }
+                if (plain_cost.seconds > 0) {
+                    const std::uint32_t lookup_steps = round_drafts(1, lookup_drafts);
+                    constexpr double kRamMissSeconds = 260e-6;
+                    const double miss_cost =
+                        kRamMissSeconds *
+                        (1 + plain_cost.file_share * (double(gate_after.tier_cost_ratio) - 1));
+                    const double predicted_round =
+                        plain_cost.seconds + lookup_steps * plain_cost.misses * miss_cost;
+                    auto& gate = r.lookup_gate;
+                    if (gate.reprice(plain_cost.seconds, predicted_round, lookup_steps / 2.0)) {
+                        std::fprintf(stderr,
+                                     "lookup gate %s (request %llu): G=%.3f ms (accepted "
+                                     "%.2f, round %.3f ms, plain %.3f ms/tok, miss %.3f "
+                                     "ms, file share %.2f)\n",
+                                     gate.open ? "open" : "closed",
+                                     static_cast<unsigned long long>(r.id),
+                                     gate.gain(plain_cost.seconds, predicted_round,
+                                               lookup_steps / 2.0) *
+                                         1e3,
+                                     gate.accepted, gate.round_seconds * 1e3,
+                                     plain_cost.seconds * 1e3, miss_cost * 1e3,
+                                     plain_cost.file_share);
+                    }
+                }
+            }
+            chained_observed_closed = false;
+
+            const bool keep_spec =
+                spec_launched && active(request) && !r.finish_after_commit.has_value() &&
+                !r.stop_rewind && !r.words_rewind.has_value() && !r.awaiting_sample &&
+                r.feed.size() == 1 && r.feed[0] == tok &&
+                !r.cancelled.load(std::memory_order_acquire) && r.position + 1 <= max_context &&
+                !(r.options.execution.post_thinking_sampling && !r.post_thinking &&
+                  r.output.reasoning_closed());
+
+            if (keep_spec) {
+                slots[r.slot].fed.push_back(tok);
+                r.position += 1;
+                sample_async_launch(r, ops::kSamplePurposeDecode);
+                chained_step_start  = step_end;
+                chained_gate_before = gate_after;
+                chained_pause_spec  = false;
+                if (lookup_drafts > 0 && speculates(r)) {
+                    const std::uint32_t lookup_steps = round_drafts(1, lookup_drafts);
+                    if (!r.lookup_gate.open) {
+                        if (r.lookup_gate.closed_steps + 1 >=
+                            runtime::LookupGate::kReprobeInterval) {
+                            chained_pause_spec = true;
+                        }
+                    } else if (lookup_steps > 0) {
+                        auto cursor_copy = slots[r.slot].lookup_cursor;
+                        TokenId probe    = 0;
+                        if (runtime::lookup_draft(slots[r.slot].fed, lookup_ngram, 1, &probe,
+                                                  cursor_copy, &r.lookup_index) != 0) {
+                            chained_pause_spec = true;
+                        }
+                    }
+                }
+            } else if (spec_launched) {
+                rollback_spec();
+                chained_request.reset();
+                chained_pause_spec = false;
+                if (r.stop_rewind) { rewind_to_hold(r); }
+                if (const auto reason = std::exchange(r.finish_after_commit, std::nullopt)) {
+                    finish(request, *reason);
+                } else {
+                    check_capacity(request);
+                }
+            } else {
+                chained_request.reset();
+                chained_pause_spec = false;
+                check_capacity(request);
+            }
+
+            const std::uint64_t total_call_ns = elapsed_ns(t_call0, Clock::now());
+            const std::uint64_t call_wait_ns  = std::min(total_call_ns, decode_device_wait_ns);
+            decode_host_ns += total_call_ns - call_wait_ns;
+            {
+                std::lock_guard lock(stats_mutex);
+                stats.decode_rounds += 1;
+                stats.decode_row_rounds += 1;
+                stats.decode_seconds_total += step_seconds;
+                stats.host_work.decode_sample_launch_ns += std::exchange(decode_sample_launch_ns, 0);
+                stats.host_work.decode_accept_ns        += std::exchange(decode_accept_ns, 0);
+                stats.host_work.decode_device_wait_ns   += std::exchange(decode_device_wait_ns, 0);
+                stats.host_work.decode_host_ns          += std::exchange(decode_host_ns, 0);
+                stats.host_work.decode_chained_steps    += std::exchange(decode_chained_steps, 0);
+                stats.host_work.decode_sync_fallback_steps +=
+                    std::exchange(decode_sync_fallback_steps, 0);
+                stats.host_work.decode_chained_rewinds  += std::exchange(decode_chained_rewinds, 0);
+            }
+        } else {
+            (void)allow_speculate;
+        }
+    }
+
+    void drain_chained() {
+        while (chained_request) { complete_chained_step(/*allow_speculate=*/false); }
     }
 
     // Whether the request's next step can be a speculative round: an Engine with drafts, room for
@@ -2337,11 +2688,28 @@ struct SequenceCore<Instance>::Impl {
         }
         if (!deferred.empty()) { sample_deferred(deferred); }
         for (const auto& request : alone) {
-            // The control span that closes the reasoning, after the token before it: one forward
-            // of all of them, then the token after.
+            // The control span that closes the reasoning, after the token before it, then the
+            // token after. An executor with a narrow feed width takes the span in calls of
+            // that many tokens, so short spans run through narrow expert delivery (the CPU/GPU
+            // split and persistent admission) instead of one wide bank fill; only the last
+            // call leaves logits. The tokens, their order and the sampled row are unchanged.
             Request& r = *request;
             if (r.constrained && !r.mask) { schedule_mask(r); }
-            instance.executor->forward(r.slot, r.feed, 1);
+            std::uint32_t width = 0;
+            if constexpr (requires { instance.executor->narrow_feed_width(); }) {
+                width = instance.executor->narrow_feed_width();
+            }
+            if (width == 0 || r.feed.size() <= width) {
+                instance.executor->forward(r.slot, r.feed, 1);
+            } else {
+                const std::span<const TokenId> feed(r.feed);
+                for (std::size_t at = 0; at < feed.size(); at += width) {
+                    const auto part =
+                        feed.subspan(at, std::min<std::size_t>(width, feed.size() - at));
+                    instance.executor->forward(r.slot, part,
+                                                at + part.size() == feed.size() ? 1U : 0U);
+                }
+            }
             Slot& slot = slots[r.slot];
             slot.fed.insert(slot.fed.end(), r.feed.begin(), r.feed.end());
             r.position += static_cast<std::uint32_t>(r.feed.size());
@@ -2361,9 +2729,33 @@ struct SequenceCore<Instance>::Impl {
                 next_mask(request);
             } catch (...) { fail(request, std::current_exception()); }
         }
-        if (!batch.empty()) { plain_step(batch); }
+        if (!batch.empty()) {
+            if (alone.empty() && speculative.empty() && deferred.empty() && batch.size() == 1 &&
+                decoding == 1 && can_async_chain(*batch[0])) {
+                auto& request = batch[0];
+                std::array<std::uint32_t, 1> seqs{request->slot};
+                std::array<TokenId, 1> toks{request->feed.front()};
+                instance.executor->decode(seqs, toks);
+                slots[request->slot].fed.push_back(request->feed.front());
+                request->position += 1;
+                sample_async_launch(*request, ops::kSamplePurposeDecode);
+                chained_request         = request;
+                chained_step_start      = start;
+                chained_gate_before     = gate_before;
+                chained_pause_spec      = false;
+                chained_observed_closed = !request->lookup_gate.open;
+                decode_host_ns += elapsed_ns(start, Clock::now());
+                flush_host_work_stats();
+                return;
+            }
+            ++decode_sync_fallback_steps;
+            plain_step(batch);
+        }
         if (!speculative.empty()) { speculative_round(speculative, proposals, looked_up, window); }
-        const double step_seconds = seconds(start, Clock::now());
+        const auto step_end_tp    = Clock::now();
+        const double step_seconds = seconds(start, step_end_tp);
+        const std::uint64_t step_ns = elapsed_ns(start, step_end_tp);
+        decode_host_ns += step_ns > decode_device_wait_ns ? step_ns - decode_device_wait_ns : 0;
         // The controller times rounds of the drafter's proposals alone: a step that ran nothing
         // else and looked nothing up.
         if (mtp_controller && !drafting.empty() && alone.empty() && batch.empty() &&
@@ -2392,7 +2784,7 @@ struct SequenceCore<Instance>::Impl {
             const double ram    = double(gate_after.ram_miss_count - gate_before.ram_miss_count);
             if (file + ram > 0) {
                 plain_cost.file_share =
-                    runtime::LookupGate::ema(plain_cost.file_share, file / (file + ram));
+                    runtime::LookupGate::ema_plain(plain_cost.file_share, file / (file + ram));
             }
             const bool looked = std::any_of(looked_up.begin(), looked_up.end(),
                                             [](char l) { return l != 0; }) &&
@@ -2412,9 +2804,9 @@ struct SequenceCore<Instance>::Impl {
                     }
                 }
             } else if (!batch.empty() && speculative.empty() && tokens != 0) {
-                plain_cost.seconds = runtime::LookupGate::ema(
+                plain_cost.seconds = runtime::LookupGate::ema_plain(
                     plain_cost.seconds, step_seconds / double(tokens));
-                plain_cost.misses = runtime::LookupGate::ema(
+                plain_cost.misses = runtime::LookupGate::ema_plain(
                     plain_cost.misses, misses / double(tokens));
                 ++plain_cost.steps;
             }
@@ -2451,6 +2843,13 @@ struct SequenceCore<Instance>::Impl {
         stats.decode_rounds += 1;
         stats.decode_row_rounds += alone.size() + batch.size() + speculative.size();
         stats.decode_seconds_total += step_seconds;
+        stats.host_work.decode_sample_launch_ns    += std::exchange(decode_sample_launch_ns, 0);
+        stats.host_work.decode_accept_ns           += std::exchange(decode_accept_ns, 0);
+        stats.host_work.decode_device_wait_ns      += std::exchange(decode_device_wait_ns, 0);
+        stats.host_work.decode_host_ns             += std::exchange(decode_host_ns, 0);
+        stats.host_work.decode_chained_steps       += std::exchange(decode_chained_steps, 0);
+        stats.host_work.decode_sync_fallback_steps += std::exchange(decode_sync_fallback_steps, 0);
+        stats.host_work.decode_chained_rewinds     += std::exchange(decode_chained_rewinds, 0);
     }
 
     // Keeps logits row `row` of `source` for the request until its grammar mask is ready.
@@ -2549,9 +2948,11 @@ struct SequenceCore<Instance>::Impl {
             if (drafts > 0) { ++now[b]->speculative.fallback_steps; }
             try {
                 if (!mask_usable(now[b])) { continue; }
+                const auto t_acc0 = Clock::now();
                 accept(now[b], sampled[b], rows[b].logprobs ? &logprobs[b] : nullptr,
                        Draws{.logits = source ? &*source : &logits,
                              .column = source ? b : columns[b]});
+                decode_accept_ns += elapsed_ns(t_acc0, Clock::now());
                 next_mask(now[b]);
             } catch (...) { fail(now[b], std::current_exception()); }
         }
@@ -3330,6 +3731,44 @@ RuntimeStats SequenceCore<Instance>::runtime_stats() const {
     stats.experts.ahead_issued = experts.ahead_issued;
     stats.experts.ahead_landed = experts.ahead_landed;
     stats.experts.bank_wait_ns = experts.bank_wait_ns;
+    stats.experts.cpu_promotions          = experts.cpu_promotions;
+    stats.experts.serve_ns                = static_cast<std::uint64_t>(experts.serve_seconds * 1e9);
+    stats.experts.post_ns                 = static_cast<std::uint64_t>(experts.post_seconds * 1e9);
+    stats.experts.split_copy_a_us         = experts.split_copy_a_us;
+    stats.experts.split_copy_b_us_per_mb  = experts.split_copy_b_us_per_mb;
+    stats.experts.split_cpu_a_us          = experts.split_cpu_a_us;
+    stats.experts.split_cpu_b_us_per_mb   = experts.split_cpu_b_us_per_mb;
+    stats.experts.split_copy_1exp_us      = experts.split_copy_1exp_us;
+    stats.experts.split_cpu_1exp_us       = experts.split_cpu_1exp_us;
+    stats.experts.eot_gap_us              = experts.eot_gap_us;
+    stats.experts.fxs_bg_nominations      = experts.fxs_bg_nominations;
+    stats.experts.fxs_bg_candidates       = experts.fxs_bg_candidates;
+    stats.experts.fxs_bg_issued           = experts.fxs_bg_issued;
+    stats.experts.fxs_bg_completed        = experts.fxs_bg_completed;
+    stats.experts.fxs_bg_cancelled        = experts.fxs_bg_cancelled;
+    stats.experts.fxs_bg_copied_bytes     = experts.fxs_bg_copied_bytes;
+    stats.experts.fxs_bg_useful_hits      = experts.fxs_bg_useful_hits;
+    stats.experts.fxs_bg_useful_fills     = experts.fxs_bg_useful_fills;
+    stats.experts.fxs_bg_unused_evictions = experts.fxs_bg_unused_evictions;
+    stats.experts.fxs_bg_skip_one_off     = experts.fxs_bg_skip_one_off;
+    stats.experts.fxs_bg_skip_resident    = experts.fxs_bg_skip_resident;
+    stats.experts.fxs_bg_skip_pending     = experts.fxs_bg_skip_pending;
+    stats.experts.fxs_bg_skip_duplicate   = experts.fxs_bg_skip_duplicate;
+    stats.experts.fxs_bg_skip_unprofitable = experts.fxs_bg_skip_unprofitable;
+    stats.experts.fxs_bg_skip_busy_victim = experts.fxs_bg_skip_busy_victim;
+    stats.experts.fxs_bg_skip_rounds_busy = experts.fxs_bg_skip_rounds_busy;
+    stats.experts.fxs_bg_skip_no_slack    = experts.fxs_bg_skip_no_slack;
+    stats.experts.fxs_bg_skip_budget      = experts.fxs_bg_skip_budget;
+    stats.experts.fxs_bg_skip_no_host_slot = experts.fxs_bg_skip_no_host_slot;
+    stats.experts.fxs_bg_pending          = memory.fxs_bg_pending;
+    if constexpr (requires { impl_->instance.executor->step_host_timings(); }) {
+        const auto h = impl_->instance.executor->step_host_timings();
+        stats.host_work.decode_graph_launch_ns    = h.graph_launch_ns;
+        stats.host_work.decode_graph_launch_calls = h.graph_launch_calls;
+        stats.host_work.decode_eager_launch_ns    = h.eager_launch_ns;
+        stats.host_work.decode_eager_launch_calls = h.eager_launch_calls;
+        stats.host_work.decode_embed_gather_ns    = h.embed_gather_ns;
+    }
     return stats;
 }
 

@@ -154,6 +154,10 @@ struct ExpertDeliveryOptions {
     // Encode SSD->VRAM admissions on-the-fly into PAL1-2level so VRAM and Host RAM share one
     // uniform compressed wire format and compact VRAM slot stride.
     bool fxs_pal1_vram = false;
+    // Asynchronous FXS background promotion budget per decode token at end-of-token slack
+    // (AW1 e336bd3ec cost/slack-gated pattern adapted to FXS). 0 disables background fills.
+    std::uint32_t fxs_bg_fills_per_token = 6;
+    std::uint64_t fxs_bg_fill_max_bytes  = 24ULL << 20;
     FxsHostPool* fxs_host = nullptr;
     // What else the owner placed on the device, for an error that finds it short: "12,288 MiB of
     // weights, 9,216 MiB of attention caches for 393,216 positions".
@@ -205,6 +209,17 @@ struct ExpertDeliveryStats {
     std::uint64_t pairs = 0, pair_hits = 0, admissions = 0;
     // Missing experts and their pairs the CPU computed.
     std::uint64_t cpu_experts = 0, cpu_pairs = 0;
+    // Forced per-call promotions (gpu_least) kept off the CPU (0 under async FXS promotion).
+    std::uint64_t cpu_promotions = 0;
+    // Asynchronous FXS background promotion observability (AW1 e336bd3ec pattern adapted to FXS).
+    std::uint64_t fxs_bg_nominations = 0, fxs_bg_candidates = 0;
+    std::uint64_t fxs_bg_issued = 0, fxs_bg_completed = 0, fxs_bg_cancelled = 0;
+    std::uint64_t fxs_bg_copied_bytes = 0;
+    std::uint64_t fxs_bg_useful_hits = 0, fxs_bg_useful_fills = 0, fxs_bg_unused_evictions = 0;
+    std::uint64_t fxs_bg_skip_one_off = 0, fxs_bg_skip_resident = 0, fxs_bg_skip_pending = 0;
+    std::uint64_t fxs_bg_skip_duplicate = 0, fxs_bg_skip_unprofitable = 0;
+    std::uint64_t fxs_bg_skip_busy_victim = 0, fxs_bg_skip_rounds_busy = 0;
+    std::uint64_t fxs_bg_skip_no_slack = 0, fxs_bg_skip_budget = 0, fxs_bg_skip_no_host_slot = 0;
     // Misses found already present in a layer bank (a prefetched layer, a repeated wide call).
     std::uint64_t bank_reuses = 0, prefetched_layers = 0;
     // Misses that entered a slot of a lent bank, and experts that left one (for another miss, or
@@ -220,7 +235,12 @@ struct ExpertDeliveryStats {
     std::uint64_t ram_miss_count = 0, file_miss_count = 0, miss_read_bytes = 0;
     std::uint64_t fxs_swaps = 0, fxs_d2h_bytes = 0;
     float tier_cost_ratio = 1;
-    double service_seconds = 0;
+    // Latest live ExpertSplit fitted lines and measured end-of-token gap (snapshots, not summed).
+    double split_copy_a_us = 0, split_copy_b_us_per_mb = 0;
+    double split_cpu_a_us = 0, split_cpu_b_us_per_mb = 0;
+    double split_copy_1exp_us = 0, split_cpu_1exp_us = 0;
+    double eot_gap_us = 0;
+    double service_seconds = 0, serve_seconds = 0, post_seconds = 0;
 };
 // Counters accumulated after `start` (startup warm-up work excluded from request statistics).
 [[nodiscard]] inline ExpertDeliveryStats operator-(ExpertDeliveryStats now,
@@ -235,6 +255,26 @@ struct ExpertDeliveryStats {
     now.admissions -= start.admissions;
     now.cpu_experts -= start.cpu_experts;
     now.cpu_pairs -= start.cpu_pairs;
+    now.cpu_promotions -= start.cpu_promotions;
+    now.fxs_bg_nominations -= start.fxs_bg_nominations;
+    now.fxs_bg_candidates -= start.fxs_bg_candidates;
+    now.fxs_bg_issued -= start.fxs_bg_issued;
+    now.fxs_bg_completed -= start.fxs_bg_completed;
+    now.fxs_bg_cancelled -= start.fxs_bg_cancelled;
+    now.fxs_bg_copied_bytes -= start.fxs_bg_copied_bytes;
+    now.fxs_bg_useful_hits -= start.fxs_bg_useful_hits;
+    now.fxs_bg_useful_fills -= start.fxs_bg_useful_fills;
+    now.fxs_bg_unused_evictions -= start.fxs_bg_unused_evictions;
+    now.fxs_bg_skip_one_off -= start.fxs_bg_skip_one_off;
+    now.fxs_bg_skip_resident -= start.fxs_bg_skip_resident;
+    now.fxs_bg_skip_pending -= start.fxs_bg_skip_pending;
+    now.fxs_bg_skip_duplicate -= start.fxs_bg_skip_duplicate;
+    now.fxs_bg_skip_unprofitable -= start.fxs_bg_skip_unprofitable;
+    now.fxs_bg_skip_busy_victim -= start.fxs_bg_skip_busy_victim;
+    now.fxs_bg_skip_rounds_busy -= start.fxs_bg_skip_rounds_busy;
+    now.fxs_bg_skip_no_slack -= start.fxs_bg_skip_no_slack;
+    now.fxs_bg_skip_budget -= start.fxs_bg_skip_budget;
+    now.fxs_bg_skip_no_host_slot -= start.fxs_bg_skip_no_host_slot;
     now.bank_reuses -= start.bank_reuses;
     now.prefetched_layers -= start.prefetched_layers;
     now.lent_admissions -= start.lent_admissions;
@@ -256,6 +296,8 @@ struct ExpertDeliveryStats {
     now.ahead_landed -= start.ahead_landed;
     now.bank_wait_ns -= start.bank_wait_ns;
     now.service_seconds -= start.service_seconds;
+    now.serve_seconds -= start.serve_seconds;
+    now.post_seconds -= start.post_seconds;
     return now;
 }
 // Sum over ranks.
@@ -271,6 +313,26 @@ struct ExpertDeliveryStats {
     a.admissions += b.admissions;
     a.cpu_experts += b.cpu_experts;
     a.cpu_pairs += b.cpu_pairs;
+    a.cpu_promotions += b.cpu_promotions;
+    a.fxs_bg_nominations += b.fxs_bg_nominations;
+    a.fxs_bg_candidates += b.fxs_bg_candidates;
+    a.fxs_bg_issued += b.fxs_bg_issued;
+    a.fxs_bg_completed += b.fxs_bg_completed;
+    a.fxs_bg_cancelled += b.fxs_bg_cancelled;
+    a.fxs_bg_copied_bytes += b.fxs_bg_copied_bytes;
+    a.fxs_bg_useful_hits += b.fxs_bg_useful_hits;
+    a.fxs_bg_useful_fills += b.fxs_bg_useful_fills;
+    a.fxs_bg_unused_evictions += b.fxs_bg_unused_evictions;
+    a.fxs_bg_skip_one_off += b.fxs_bg_skip_one_off;
+    a.fxs_bg_skip_resident += b.fxs_bg_skip_resident;
+    a.fxs_bg_skip_pending += b.fxs_bg_skip_pending;
+    a.fxs_bg_skip_duplicate += b.fxs_bg_skip_duplicate;
+    a.fxs_bg_skip_unprofitable += b.fxs_bg_skip_unprofitable;
+    a.fxs_bg_skip_busy_victim += b.fxs_bg_skip_busy_victim;
+    a.fxs_bg_skip_rounds_busy += b.fxs_bg_skip_rounds_busy;
+    a.fxs_bg_skip_no_slack += b.fxs_bg_skip_no_slack;
+    a.fxs_bg_skip_budget += b.fxs_bg_skip_budget;
+    a.fxs_bg_skip_no_host_slot += b.fxs_bg_skip_no_host_slot;
     a.bank_reuses += b.bank_reuses;
     a.prefetched_layers += b.prefetched_layers;
     a.lent_admissions += b.lent_admissions;
@@ -281,7 +343,18 @@ struct ExpertDeliveryStats {
     a.miss_read_bytes += b.miss_read_bytes;
     a.fxs_swaps += b.fxs_swaps;
     a.fxs_d2h_bytes += b.fxs_d2h_bytes;
-    if (b.requests) a.tier_cost_ratio = b.tier_cost_ratio;
+    if (b.requests) {
+        a.tier_cost_ratio = b.tier_cost_ratio;
+        if (b.split_copy_b_us_per_mb > 0) {
+            a.split_copy_a_us        = b.split_copy_a_us;
+            a.split_copy_b_us_per_mb = b.split_copy_b_us_per_mb;
+            a.split_cpu_a_us         = b.split_cpu_a_us;
+            a.split_cpu_b_us_per_mb  = b.split_cpu_b_us_per_mb;
+            a.split_copy_1exp_us     = b.split_copy_1exp_us;
+            a.split_cpu_1exp_us      = b.split_cpu_1exp_us;
+        }
+        if (b.eot_gap_us > 0) { a.eot_gap_us = b.eot_gap_us; }
+    }
     a.copied_bytes += b.copied_bytes;
     a.promoted_bytes += b.promoted_bytes;
     a.ahead_asked += b.ahead_asked;
@@ -293,6 +366,8 @@ struct ExpertDeliveryStats {
     a.ahead_landed += b.ahead_landed;
     a.bank_wait_ns += b.bank_wait_ns;
     a.service_seconds += b.service_seconds;
+    a.serve_seconds += b.serve_seconds;
+    a.post_seconds += b.post_seconds;
     return a;
 }
 struct ExpertDeliveryMemory {
@@ -306,7 +381,8 @@ struct ExpertDeliveryMemory {
     // Physical granules containing primed experts locked against eviction, and their slot count.
     std::uint64_t locked_bytes = 0;
     // lent_slots: the slots the lent banks hold now (ExpertDeliveryOptions::lend_banks).
-    std::uint32_t cache_slots = 0, banks = 0, lent_slots = 0, locked_slots = 0;
+    // fxs_bg_pending: reserved or in-flight asynchronous FXS background fills now.
+    std::uint32_t cache_slots = 0, banks = 0, lent_slots = 0, locked_slots = 0, fxs_bg_pending = 0;
 };
 
 // One Program, rank and serial compute stream. Sources outlive this object. All device addresses

@@ -80,6 +80,7 @@ struct Options {
     std::optional<std::uint64_t> expert_cache_bytes;
     ninfer::HybridExpertOptions hybrid_experts;
     ninfer::NgramTableOptions ngram_table;
+    std::string engram_graft; // --engram-graft: Mistral 5's Engram graft sidecar
     std::optional<std::uint32_t> kv_resident;
     ninfer::LoopKvCache loop_kv = ninfer::LoopKvCache::PerPass; // Inkling 2: --loop-kv
     ninfer::LoopDepthOptions loop_depth; // --loop-adapter, --loop-passes, --loop-cd-*
@@ -371,6 +372,8 @@ Options parse_arguments(const std::vector<std::string>& arguments,
                        option, out.hybrid_experts, [&] { return value(option.data()); })) {
         } else if (ninfer::product::parse_ngram_table_option(
                        option, out.ngram_table, [&] { return value(option.data()); })) {
+        } else if (option == "--engram-graft") {
+            out.engram_graft = value(option.data());
         } else if (ninfer::product::parse_prompt_route_option(
                        option, out.prompt_routes, [&] { return value(option.data()); }, false)) {
         } else if (ninfer::product::parse_kv_resident_option(
@@ -576,6 +579,7 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
     // token a reply generates.
     engine_options.hybrid_experts.route_bias_prompts = options.hybrid_experts.route_bias > 0;
     engine_options.ngram_table                   = options.ngram_table;
+    engine_options.engram_graft                  = options.engram_graft;
     engine_options.kv_resident_positions         = options.kv_resident;
     engine_options.max_context      = options.capacity ? options.capacity : options.context;
     engine_options.qsa_indexer_dtype = options.qsa_indexer_dtype;

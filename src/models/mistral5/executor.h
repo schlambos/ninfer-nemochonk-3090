@@ -39,6 +39,8 @@ struct Options {
     // MMQ integer kernels, Q8_0 weights against Q8_1 inputs.
     bool fast_prefill{};
     std::shared_ptr<RouteTrace> trace;
+    // --engram-graft PATH: the cross-tokenizer Engram graft sidecar. Empty: off.
+    std::string engram_graft;
 };
 
 struct Memory {
@@ -58,6 +60,14 @@ struct Piece {
     std::uint32_t sequence;
     std::span<const std::int32_t> tokens;
     bool logits;
+};
+
+struct StepHostTimings {
+    std::uint64_t graph_launch_ns    = 0;
+    std::uint64_t graph_launch_calls = 0;
+    std::uint64_t eager_launch_ns    = 0;
+    std::uint64_t eager_launch_calls = 0;
+    std::uint64_t embed_gather_ns    = 0;
 };
 
 class Executor {
@@ -82,6 +92,10 @@ public:
     // The most tokens one forward() takes: a chunk, or a span of several.
     std::uint32_t prompt_step() const;
 
+    // The widest alone feed (a thinking control span after its anchor token) that still runs
+    // through narrow expert delivery; 0 keeps such feeds in one forward().
+    std::uint32_t narrow_feed_width() const;
+
     void set_media(std::uint32_t sequence, const qwen3_5::PreparedPromptData& prompt);
     // After the prompt stream has completed.
     double vision_seconds(std::uint32_t sequence) const;
@@ -101,6 +115,14 @@ public:
 
     void forward_pieces(std::span<const Piece> pieces);
     void decode(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> tokens);
+    // Device-chained single-token decode (Item 4): consumes the previous step's sampled device
+    // token id on-stream without host readback, backing up `recurrence` into verification_trail
+    // slot 0 so rollback_chained() can restore exact state if the async readback terminates or
+    // triggers a control span.
+    [[nodiscard]] bool can_decode_chained(std::uint32_t slot) const noexcept;
+    void decode_chained(std::uint32_t slot, const std::int32_t* device_token);
+    void rollback_chained(std::uint32_t slot);
+    [[nodiscard]] StepHostTimings step_host_timings() const noexcept;
     Tensor logits(std::uint32_t rows) const;
 
     std::uint32_t draft_tokens() const { return options().mtp_tokens; }

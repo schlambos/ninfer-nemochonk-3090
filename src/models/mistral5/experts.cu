@@ -1468,6 +1468,201 @@ __global__ void __launch_bounds__(Tile * 4)
                                                 nullptr, 0, 0);
 }
 
+// Cold legacy-PAL2 fallback for narrow_n1_pal1_kernel (keeps PAL1 hot loop at ~56-61 regs / 0 spill
+// while preserving 100% bit-exactness for legacy PAL2 bitmap blobs tested in ninfer_pal2_test).
+template <int K, int N, bool Up, int Tile>
+__device__ __noinline__ void narrow_n1_pal2_fallback(const unsigned char* expert_base,
+                                                     const B* __restrict__ xs, B* __restrict__ y,
+                                                     unsigned char* tile_scales, int pair, int row0,
+                                                     int local_row, int row, int quarter, int tid) {
+    constexpr int kSteps     = K / kCols;
+    constexpr int kThreads   = Tile * 4;
+    constexpr int kNibStride = kSteps * 16;
+    __shared__ unsigned pal_scratch[2 * (kThreads / 32)];
+    const int warp = tid >> 5, lane = tid & 31;
+    const auto* pal_nib = pal_load_tile_scales<N * kSteps, Tile * kSteps, kThreads>(
+        expert_base, row0 * kSteps, tid, warp, lane, tile_scales, pal_scratch);
+    const unsigned char* row_nib    = pal_nib + std::int64_t(row) * kNibStride;
+    const unsigned char* row_scales = tile_scales + local_row * kSteps;
+    float acc[2][4]                 = {};
+    for (int i = 0; i < kSteps; ++i) {
+        const auto* p        = row_nib + i * 16 + 4 * quarter;
+        const unsigned codes = unsigned(p[0]) | (unsigned(p[1]) << 8) | (unsigned(p[2]) << 16) |
+                               (unsigned(p[3]) << 24);
+        const float s = block_scale(unsigned(row_scales[i]));
+#pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            unsigned a, b;
+            codes_bf16(codes, 4 * half, a, b);
+            const float2 p2 = pair_of(a), q2 = pair_of(b);
+            const float v0 = __fmul_rn(p2.x, s), v1 = __fmul_rn(p2.y, s), v2 = __fmul_rn(q2.x, s),
+                        v3 = __fmul_rn(q2.y, s);
+            const uint2 in =
+                *reinterpret_cast<const uint2*>(&xs[i * kCols + 16 * half + 4 * quarter]);
+            const float2 c = pair_of(in.x), d = pair_of(in.y);
+            acc[half][0] = __fmaf_rn(v0, c.x, acc[half][0]);
+            acc[half][1] = __fmaf_rn(v1, c.y, acc[half][1]);
+            acc[half][2] = __fmaf_rn(v2, d.x, acc[half][2]);
+            acc[half][3] = __fmaf_rn(v3, d.y, acc[half][3]);
+        }
+    }
+    float sum = ((acc[0][0] + acc[1][0]) + (acc[0][1] + acc[1][1])) +
+                ((acc[0][2] + acc[1][2]) + (acc[0][3] + acc[1][3]));
+    sum += __shfl_xor_sync(0xffffffffU, sum, 1);
+    sum += __shfl_xor_sync(0xffffffffU, sum, 2);
+    if (!quarter) {
+        y[std::int64_t(pair) * N + row] = __float2bfloat16_rn(Up ? expert_relu2(sum) : sum);
+    }
+}
+
+// Single-token (n == 1) PAL1-2level narrow expert kernel, adapted from explore-123/t1_inline_gpu.cu
+// (narrow_pal1_ref) and narrow_body above. Dropping kTogether=2, pair-dedup SMEM, and runtime raw/
+// unaligned branches from the hot K-loop brings Up from 128 regs / 8B stack to ~61 regs / 0 stack
+// and Down (Tile=16) from 168-207 regs / 29.8 KB SMEM to ~56 regs / 14.3 KB SMEM / 0 stack (6+
+// CTAs/SM on sm_86 -> single wave for all 1..10 active experts). Preserves exact FP32 FMA order
+// and BF16 rounding (memcmp == 0 vs narrow_kernel) across PAL1, raw fallback, and legacy PAL2.
+template <int K, int N, bool Up, int Tile, int KAhead, int MinBlocks>
+__global__ void __launch_bounds__(Tile * 4, MinBlocks)
+    narrow_n1_pal1_kernel(const void* const* table, int count, const int* __restrict__ ids,
+                          const B* __restrict__ x, B* __restrict__ y,
+                          const std::uint32_t* __restrict__ pal2_mask) {
+    constexpr int kSteps      = K / kCols;
+    constexpr int kAhead      = KAhead;
+    constexpr int kTile       = Tile;
+    constexpr int kThreads    = kTile * 4;
+    constexpr int kNibStride  = kSteps * 16;
+    constexpr int kPalU2      = kAhead * 2;
+    constexpr int kPalU2Loads = (8 * kPalU2) / 32;
+    constexpr int kRowPitch   = kAhead * 16;
+    static_assert(kSteps % kAhead == 0 && N % kTile == 0 && kThreads >= 32 && kTile % 8 == 0 &&
+                  (8 * kPalU2) % 32 == 0);
+    __shared__ __align__(16) B xs[K];
+    __shared__ __align__(16) unsigned char staged[kTile / 8][8 * kRowPitch];
+    __shared__ __align__(16) unsigned char tile_scales[kTile * kSteps];
+
+    const int pair = blockIdx.y, tile_block = blockIdx.x;
+    const int tid = threadIdx.x, e = ids[pair];
+    if (e < 0) { return; }
+
+    const int warp = tid >> 5, lane = tid & 31, own = (tid >> 2) & 7;
+    const int row0 = tile_block * kTile, local_row = tid >> 2, row = row0 + local_row,
+              quarter       = tid & 3;
+    const auto* expert_base = static_cast<const unsigned char*>(table[(Up ? 0 : 3) * count + e]);
+    const bool pal_active   = pal2_is_set(pal2_mask, Up ? 0 : 1, count, e);
+
+    const auto* xfrom =
+        reinterpret_cast<const uint4*>(x + std::int64_t(Up ? pair / selected : pair) * K);
+    for (int i = tid; i < K / 8; i += kThreads) { reinterpret_cast<uint4*>(xs)[i] = xfrom[i]; }
+
+    if (pal_active) {
+        if (*reinterpret_cast<const unsigned*>(expert_base) != kMxfp4Pal1Magic ||
+            (reinterpret_cast<std::uintptr_t>(expert_base) & 7u) != 0u) {
+            narrow_n1_pal2_fallback<K, N, Up, Tile>(expert_base, xs, y, tile_scales, pair, row0,
+                                                    local_row, row, quarter, tid);
+            return;
+        }
+        const auto* pal_nib = pal1_load_tile_scales<N * kSteps, kTile * kSteps, kThreads>(
+            expert_base, row0 * kSteps, tid, tile_scales);
+        // pal1_load_tile_scales ends with __syncthreads(), making xs visible too.
+        if ((reinterpret_cast<std::uintptr_t>(pal_nib) & 7u) != 0u) {
+            narrow_n1_pal2_fallback<K, N, Up, Tile>(expert_base, xs, y, tile_scales, pair, row0,
+                                                    local_row, row, quarter, tid);
+            return;
+        }
+        const auto* w_pal8 =
+            reinterpret_cast<const uint2*>(pal_nib + std::int64_t(row - own) * kNibStride);
+        unsigned char* tile = staged[warp];
+        uint2 next[kPalU2Loads];
+        const auto fetch = [&](int first) {
+#pragma unroll
+            for (int j = 0; j < kPalU2Loads; ++j) {
+                const int t = 32 * j + lane, rr = t / kPalU2, ww = t % kPalU2;
+                next[j] = __ldcs(w_pal8 + rr * (kNibStride / 8) + first * 2 + ww);
+            }
+        };
+        const auto stash = [&] {
+#pragma unroll
+            for (int j = 0; j < kPalU2Loads; ++j) {
+                const int t = 32 * j + lane, rr = t / kPalU2, ww = t % kPalU2;
+                *reinterpret_cast<uint2*>(tile + rr * kRowPitch + 8 * ww) = next[j];
+            }
+        };
+        fetch(0);
+        float acc[2][4] = {};
+        for (int first = 0; first < kSteps; first += kAhead) {
+            stash();
+            __syncwarp();
+            if (first + kAhead < kSteps) { fetch(first + kAhead); }
+            const unsigned char* mine       = tile + own * kRowPitch;
+            const unsigned char* row_scales = tile_scales + local_row * kSteps + first;
+#pragma unroll 2
+            for (int i = 0; i < kAhead; ++i) {
+                const unsigned codes =
+                    *reinterpret_cast<const unsigned*>(mine + i * 16 + 4 * quarter);
+                const float s = block_scale(unsigned(row_scales[i]));
+#pragma unroll
+                for (int half = 0; half < 2; ++half) {
+                    unsigned a, b;
+                    codes_bf16(codes, 4 * half, a, b);
+                    const float2 p = pair_of(a), q = pair_of(b);
+                    const float v0 = __fmul_rn(p.x, s), v1 = __fmul_rn(p.y, s),
+                                v2 = __fmul_rn(q.x, s), v3 = __fmul_rn(q.y, s);
+                    const uint2 in = *reinterpret_cast<const uint2*>(
+                        &xs[(first + i) * kCols + 16 * half + 4 * quarter]);
+                    const float2 c = pair_of(in.x), d = pair_of(in.y);
+                    acc[half][0] = __fmaf_rn(v0, c.x, acc[half][0]);
+                    acc[half][1] = __fmaf_rn(v1, c.y, acc[half][1]);
+                    acc[half][2] = __fmaf_rn(v2, d.x, acc[half][2]);
+                    acc[half][3] = __fmaf_rn(v3, d.y, acc[half][3]);
+                }
+            }
+            __syncwarp();
+        }
+        float sum = ((acc[0][0] + acc[1][0]) + (acc[0][1] + acc[1][1])) +
+                    ((acc[0][2] + acc[1][2]) + (acc[0][3] + acc[1][3]));
+        sum += __shfl_xor_sync(0xffffffffU, sum, 1);
+        sum += __shfl_xor_sync(0xffffffffU, sum, 2);
+        if (!quarter) {
+            y[std::int64_t(pair) * N + row] = __float2bfloat16_rn(Up ? expert_relu2(sum) : sum);
+        }
+        return;
+    }
+
+    // Raw MXFP4 outlier fallback (kept outside the PAL1 loop so its addressing adds zero regs).
+    __syncthreads();
+    const auto* rrow = expert_base + std::int64_t(row) * kSteps * kBlock;
+    float acc[2][4]  = {};
+    for (int i = 0; i < kSteps; ++i) {
+        const auto* blk      = rrow + i * kBlock;
+        const float s        = block_scale(unsigned(blk[0]));
+        const int at         = 1 + 4 * quarter;
+        const unsigned codes = unsigned(blk[at]) | (unsigned(blk[at + 1]) << 8) |
+                               (unsigned(blk[at + 2]) << 16) | (unsigned(blk[at + 3]) << 24);
+#pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            unsigned a, b;
+            codes_bf16(codes, 4 * half, a, b);
+            const float2 p = pair_of(a), q = pair_of(b);
+            const float v0 = __fmul_rn(p.x, s), v1 = __fmul_rn(p.y, s), v2 = __fmul_rn(q.x, s),
+                        v3 = __fmul_rn(q.y, s);
+            const uint2 in =
+                *reinterpret_cast<const uint2*>(&xs[i * kCols + 16 * half + 4 * quarter]);
+            const float2 c = pair_of(in.x), d = pair_of(in.y);
+            acc[half][0] = __fmaf_rn(v0, c.x, acc[half][0]);
+            acc[half][1] = __fmaf_rn(v1, c.y, acc[half][1]);
+            acc[half][2] = __fmaf_rn(v2, d.x, acc[half][2]);
+            acc[half][3] = __fmaf_rn(v3, d.y, acc[half][3]);
+        }
+    }
+    float sum = ((acc[0][0] + acc[1][0]) + (acc[0][1] + acc[1][1])) +
+                ((acc[0][2] + acc[1][2]) + (acc[0][3] + acc[1][3]));
+    sum += __shfl_xor_sync(0xffffffffU, sum, 1);
+    sum += __shfl_xor_sync(0xffffffffU, sum, 2);
+    if (!quarter) {
+        y[std::int64_t(pair) * N + row] = __float2bfloat16_rn(Up ? expert_relu2(sum) : sum);
+    }
+}
+
 // One launch a stage: blocks [pair 0's up tiles, pair 0's down tiles, pair 1's, ...]. A down
 // block waits for its pair's up tiles on `counters` (`arrived` at counters[p], `done` at
 // counters[fused_max_pairs + p], both zero between launches) instead of a kernel boundary, so a
@@ -1621,7 +1816,18 @@ void narrow_experts(const Layer& l, const void* const* table, int count, const i
         }
     };
     if (table && pal2_mask) {
-        launch_narrow.template operator()<true>();
+        if (n == 1) {
+            // Single-token PAL1 decode: low-register fast path (Tile=32 Up, Tile=16 Down for both
+            // resident and sparse stages -> 6+ CTAs/SM, single wave across all 1..10 active experts).
+            narrow_n1_pal1_kernel<latent, width, true, 32, 8, 4>
+                <<<dim3(width / 32, selected), 128, 0, stream>>>(
+                    table, count, ids, input, intermediate, pal2_mask);
+            narrow_n1_pal1_kernel<width, latent, false, 16, 16, 4>
+                <<<dim3(latent / 16, selected), 64, 0, stream>>>(
+                    table, count, ids, intermediate, products, pal2_mask);
+        } else {
+            launch_narrow.template operator()<true>();
+        }
     } else {
         launch_narrow.template operator()<false>();
     }

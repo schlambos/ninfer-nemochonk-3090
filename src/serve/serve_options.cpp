@@ -1516,6 +1516,10 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
                                               [&] { return require_value(arg.c_str()); })) {
             continue;
         }
+        if (arg == "--engram-graft") {
+            options.engram_graft = require_value(arg.c_str());
+            continue;
+        }
         if (product::parse_kv_resident_option(arg, options.kv_resident_positions,
                                               [&] { return require_value(arg.c_str()); })) {
             continue;
