@@ -1812,11 +1812,12 @@ struct Executor::Impl {
         // the cache's to lend, so they stay out of this bound as they are out of `room`.
         if (growing && model.expert_residency() == ExpertResidency::Host) {
             // The eighth rule above protects the cache's slots from a wide span; where the
-            // device has room the cache can lend for the span's whole calls, try the same
-            // widths the rule did, widest first (NINFER_SPAN_WIDE=0 keeps the two-chunk
-            // fallback). The borrowed buffers return to the cache after the span.
+            // device has room the cache can lend for the span's whole calls, try up to five
+            // chunks (measured on the RTX 4070: 10,240-token spans fit the 2.0 GiB the cache
+            // can lend and halve fresh-prompt TTFT; six needs more than the room). The
+            // borrowed buffers return to the cache after; NINFER_SPAN_WIDE overrides.
             const std::uint32_t wide = std::getenv("NINFER_SPAN_WIDE") == nullptr
-                                           ? kSpanChunks
+                                           ? 5
                                            : std::uint32_t(std::atoi(std::getenv("NINFER_SPAN_WIDE")));
             for (std::uint32_t chunks = wide; chunks >= 2; chunks /= 2) {
                 const auto tokens = std::uint32_t(std::min<std::uint64_t>(

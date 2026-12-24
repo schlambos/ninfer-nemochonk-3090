@@ -14,10 +14,14 @@
 #include "ops/linear/gguf/matrix_activation.cuh"
 #include "ops/linear/gguf/q8_1_value.cuh"
 
+#include <cooperative_groups.h>
+
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 
 #include <algorithm>
+#include <cstdlib>
+#include <map>
 #include <cfloat>
 #include <climits>
 #include <cmath>
@@ -419,8 +423,10 @@ __device__ __forceinline__ float* split_mixed(const MixArgs& a, int q, int t) {
            (std::int64_t(q) * a.tokens + t) * a.hidden;
 }
 
-__global__ void __launch_bounds__(32) mix_split_terms_kernel(MixArgs a) {
-    ninfer::pdl::arch_enter_glue();
+// The split kernels' phases as device functions, so a fused cooperative kernel can run them with
+// a grid sync between the passes (one launch instead of two or three). The arithmetic, including
+// every warp reduction's order, is exactly the separate kernels'.
+__device__ __forceinline__ void mix_split_terms_body(const MixArgs& a) {
     const int w = int(blockIdx.x), t = int(blockIdx.y), i = 32 * w + int(threadIdx.x);
     const bool valid = i < (a.hidden >> 2);
     float4 s[kMaxStates], qv[kMaxQueries];
@@ -431,11 +437,7 @@ __global__ void __launch_bounds__(32) mix_split_terms_kernel(MixArgs a) {
     keep_warp_sums(split_terms(a, t, w), v);
 }
 
-// Block (w, t): the mixed quads of row t from its sums. The first pass (`normed` false) writes the
-// raw mixes and, for normed outputs, the mixed rows and the warps' sums of their squares; the
-// second the normed outputs.
-__global__ void __launch_bounds__(32) mix_split_rows_kernel(MixArgs a, bool normed) {
-    ninfer::pdl::arch_enter_glue();
+__device__ __forceinline__ void mix_split_rows_body(const MixArgs& a, bool normed) {
     const int w = int(blockIdx.x), t = int(blockIdx.y), i = 32 * w + int(threadIdx.x);
     const bool valid = i < (a.hidden >> 2);
     const int warps  = row_warps(a.hidden);
@@ -466,6 +468,33 @@ __global__ void __launch_bounds__(32) mix_split_rows_kernel(MixArgs a, bool norm
         }
     }
     keep_warp_sums(split_squares(a, t, w), squares);
+}
+
+__global__ void __launch_bounds__(32) mix_split_terms_kernel(MixArgs a) {
+    ninfer::pdl::arch_enter_glue();
+    mix_split_terms_body(a);
+}
+
+// Block (w, t): the mixed quads of row t from its sums. The first pass (`normed` false) writes the
+// raw mixes and, for normed outputs, the mixed rows and the warps' sums of their squares; the
+// second the normed outputs.
+__global__ void __launch_bounds__(32) mix_split_rows_kernel(MixArgs a, bool normed) {
+    ninfer::pdl::arch_enter_glue();
+    mix_split_rows_body(a, normed);
+}
+
+// A whole split mix in one cooperative launch: the warps' term sums, then the raw pass, then the
+// normed pass, with a grid-wide sync between them. Grid (row_warps, tokens).
+__global__ void __launch_bounds__(32) mix_split_fused_kernel(MixArgs a) {
+    ninfer::pdl::arch_enter_glue();
+    const auto grid = cooperative_groups::this_grid();
+    mix_split_terms_body(a);
+    grid.sync();
+    mix_split_rows_body(a, false);
+    if (mix_normed(a)) {
+        grid.sync();
+        mix_split_rows_body(a, true);
+    }
 }
 
 // ---- FP32 products ------------------------------------------------------------------------------
@@ -2496,8 +2525,7 @@ __global__ void __launch_bounds__(kRowBlock)
 
 // Block (w, t) of a split call: the update of warp w's quads of row t and their sums of its mix,
 // whose other states and queries load before the update.
-__global__ void __launch_bounds__(32) residual_split_kernel(ResidualArgs a) {
-    ninfer::pdl::arch_enter_glue();
+__device__ __forceinline__ void residual_split_body(const ResidualArgs& a) {
     const int w = int(blockIdx.x), t = int(blockIdx.y), i = 32 * w + int(threadIdx.x);
     const MixArgs& m = a.mix;
     const bool valid = i < (a.hidden >> 2);
@@ -2515,6 +2543,25 @@ __global__ void __launch_bounds__(32) residual_split_kernel(ResidualArgs a) {
     float v[kMixValues];
     mix_terms(s, qv, v);
     keep_warp_sums(split_terms(m, t, w), v);
+}
+
+__global__ void __launch_bounds__(32) residual_split_kernel(ResidualArgs a) {
+    ninfer::pdl::arch_enter_glue();
+    residual_split_body(a);
+}
+
+// The residual update and its depth mix in one cooperative launch. Grid (row_warps, tokens).
+__global__ void __launch_bounds__(32) residual_split_fused_kernel(ResidualArgs a) {
+    ninfer::pdl::arch_enter_glue();
+    const auto grid = cooperative_groups::this_grid();
+    residual_split_body(a);
+    if (a.mix.query_count == 0) { return; }
+    grid.sync();
+    mix_split_rows_body(a.mix, false);
+    if (mix_normed(a.mix)) {
+        grid.sync();
+        mix_split_rows_body(a.mix, true);
+    }
 }
 
 // Block per row: its raw inputs into its history slot.
@@ -3276,11 +3323,55 @@ void mix_split_rows(const MixArgs& a, cudaStream_t stream) {
 
 } // namespace
 
+// A cooperative launch of `kernel` over `blocks` blocks of 32 threads, where the grid fits the
+// device's cooperative capacity (else false, and the caller keeps the separate launches). CUDA
+// graph capture records it like any launch; sm_89 needs no special attribute beyond cooperative.
+bool split_fused_enabled() {
+    static const bool on = std::getenv("NINFER_SPLIT_FUSED") == nullptr ||
+                           std::atoi(std::getenv("NINFER_SPLIT_FUSED")) != 0;
+    return on;
+}
+
+bool cooperative_fits(const void* kernel, unsigned blocks) {
+    static std::map<const void*, int> resident;
+    auto it = resident.find(kernel);
+    if (it == resident.end()) {
+        int count = 0;
+        if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&count, kernel, 32, 0) != cudaSuccess) {
+            (void)cudaGetLastError();
+            count = 0;
+        }
+        it = resident.emplace(kernel, count).first;
+    }
+    if (it->second <= 0) { return false; }
+    int device = 0, sms = 0;
+    if (cudaGetDevice(&device) != cudaSuccess ||
+        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    return blocks <= unsigned(it->second) * unsigned(sms);
+}
+
+template <class... Args>
+void launch_cooperative(const void* kernel, dim3 grid, cudaStream_t stream, Args&&... args) {
+    void* params[] = {const_cast<void*>(static_cast<const void*>(&args))...};
+    CUDA_CHECK(cudaLaunchCooperativeKernel(kernel, grid, dim3(32), params, 0, stream));
+}
+
 void mix(const MixArgs& args, cudaStream_t stream) {
     check_mix(args);
     row_threads(args.hidden);
     if (args.tokens <= 0 || args.query_count == 0) { return; }
     if (split_mix(args)) {
+        const unsigned blocks = unsigned(row_warps(args.hidden)) * unsigned(args.tokens);
+        if (split_fused_enabled() && cooperative_fits((const void*)mix_split_fused_kernel, blocks)) {
+            launch_cooperative((const void*)mix_split_fused_kernel,
+                               dim3(unsigned(row_warps(args.hidden)), unsigned(args.tokens)),
+                               stream, args);
+            check_launch("mix_split_fused");
+            return;
+        }
         ninfer::pdl::launch_arch(dim3(unsigned(row_warps(args.hidden)), unsigned(args.tokens)), 32,
                                  0, stream, mix_split_terms_kernel, args);
         check_launch("mix_split_terms");
@@ -3643,6 +3734,15 @@ void residual(const ResidualArgs& args, cudaStream_t stream) {
     // A short call given the split scratch spreads its rows over one-warp blocks.
     if (args.mix.split != nullptr && args.rows.tokens <= kSplitRows &&
         (args.mix.query_count == 0 || args.mix.tokens == args.rows.tokens)) {
+        const unsigned blocks = unsigned(row_warps(args.hidden)) * unsigned(args.rows.tokens);
+        if (args.mix.query_count > 0 && split_fused_enabled() &&
+            cooperative_fits((const void*)residual_split_fused_kernel, blocks)) {
+            launch_cooperative((const void*)residual_split_fused_kernel,
+                               dim3(unsigned(row_warps(args.hidden)), unsigned(args.rows.tokens)),
+                               stream, args);
+            check_launch("residual_split_fused");
+            return;
+        }
         ninfer::pdl::launch_arch(dim3(unsigned(row_warps(args.hidden)), unsigned(args.rows.tokens)),
                                  32, 0, stream, residual_split_kernel, args);
         check_launch("residual_split");
