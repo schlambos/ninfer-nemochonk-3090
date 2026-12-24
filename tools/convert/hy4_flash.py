@@ -405,6 +405,39 @@ def expert_gate_up(gguf: Hy4GGUFShards, layer: int, experts: int, width: int,
     return select_rows(both, tuple(spans))
 
 
+def _engram_config_from_artifact(artifact_path: Path, expected_rows: int, head_dim: int,
+                               layers: list[int], layer_rows: list[int]) -> dict:
+    from tools.artifact.reader import Artifact
+
+    with Artifact(artifact_path) as reader:
+        comp = reader.directory.components.get("engram")
+        if not isinstance(comp, dict) or not isinstance(comp.get("config"), dict):
+            raise ValueError(f"{artifact_path}: lacks an engram component")
+        cfg = comp["config"]
+        if cfg.get("architectures") != [TABLE_ARCHITECTURE]:
+            raise ValueError(f"{artifact_path}: expected {TABLE_ARCHITECTURE} artifact")
+        if int(cfg.get("rows", -1)) != expected_rows or int(cfg.get("row_width", -1)) != head_dim:
+            raise ValueError(
+                f"{artifact_path}: Engram shape ({cfg.get('rows')}, {cfg.get('row_width')}) "
+                f"differs from expected ({expected_rows}, {head_dim})"
+            )
+        if cfg.get("format") not in SUPPORTED_TABLE_TYPES.values():
+            raise ValueError(f"{artifact_path}: unsupported Engram format {cfg.get('format')!r}")
+        digest = cfg.get("table_sha256", "")
+        if not isinstance(digest, str) or len(digest) != 64:
+            raise ValueError(f"{artifact_path}: invalid table_sha256")
+        return {
+            "architectures": [TABLE_ARCHITECTURE],
+            "model_type": "hy4_flash_engram",
+            "layers": list(layers),
+            "layer_rows": list(layer_rows),
+            "rows": expected_rows,
+            "row_width": head_dim,
+            "format": cfg["format"],
+            "table_sha256": digest,
+        }
+
+
 def _resolve_table_file(gguf: Hy4GGUFShards | None, engram: GGUFFile | None) -> GGUFFile:
     if engram is not None:
         if TABLE_TENSOR not in engram.tensors:
@@ -456,21 +489,30 @@ def build_model(base, gguf: Hy4GGUFShards | None, *, components=("text", "engram
     special_ids = None
 
     if has_engram:
-        table_file = _resolve_table_file(gguf, engram)
-        total_rows = (constants["total_rows"] if constants
-                      else int(np.prod(table_file.info(TABLE_TENSOR).shape[:-1])))
         head_dim = config["engram_head_dim"]
-        table_fmt, _ = table_info(table_file, total_rows, head_dim)
-        engram_cfg = {
-            "architectures": [TABLE_ARCHITECTURE],
-            "model_type": "hy4_flash_engram",
-            "layers": list(config["engram_layer_ids"]),
-            "layer_rows": list(constants["layer_rows"]) if constants else [],
-            "rows": total_rows,
-            "row_width": head_dim,
-            "format": table_fmt,
-            "table_sha256": table_digest(table_file),
-        }
+        if isinstance(engram, Path):
+            if "engram" in selected:
+                raise ValueError("--components with engram requires a GGUF Engram source, not .ninfer")
+            total_rows = constants["total_rows"]
+            engram_cfg = _engram_config_from_artifact(
+                engram, total_rows, head_dim,
+                config["engram_layer_ids"], list(constants["layer_rows"]),
+            )
+        else:
+            table_file = _resolve_table_file(gguf, engram)
+            total_rows = (constants["total_rows"] if constants
+                          else int(np.prod(table_file.info(TABLE_TENSOR).shape[:-1])))
+            table_fmt, _ = table_info(table_file, total_rows, head_dim)
+            engram_cfg = {
+                "architectures": [TABLE_ARCHITECTURE],
+                "model_type": "hy4_flash_engram",
+                "layers": list(config["engram_layer_ids"]),
+                "layer_rows": list(constants["layer_rows"]) if constants else [],
+                "rows": total_rows,
+                "row_width": head_dim,
+                "format": table_fmt,
+                "table_sha256": table_digest(table_file),
+            }
         comp_records["engram"] = {"config": engram_cfg}
         if constants:
             config["engram"] = {

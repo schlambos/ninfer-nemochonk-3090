@@ -502,8 +502,12 @@ def main(argv=None):
                                  "or --source engram=ENGRAM.gguf")
             gguf = (stack.enter_context(Hy4GGUFShards(paths["gguf"]))
                     if "gguf" in paths else None)
-            engram = (stack.enter_context(GGUFFile(paths["engram"]))
-                      if "engram" in paths else None)
+            if "engram" in paths:
+                engram_path = Path(paths["engram"])
+                engram = (engram_path if engram_path.suffix == ".ninfer"
+                          else stack.enter_context(GGUFFile(engram_path)))
+            else:
+                engram = None
             model = build_hy4_flash(base, gguf, components=components, engram=engram,
                                     resource_overrides=overrides)
             recipe = Recipe(model)
