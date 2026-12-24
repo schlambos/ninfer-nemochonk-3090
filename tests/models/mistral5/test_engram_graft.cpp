@@ -239,8 +239,10 @@ int main() {
             alive_total += alive;
             if (i == 0) {
                 expect(alive > 0, "rocket prompt must have a completable donor window");
-                expect(!valid_utf8(std::string(pieces[2].bytes) + pieces[3].bytes) ||
-                           !valid_utf8(std::string(pieces[2].bytes)),
+                const std::string p2(pieces[2].bytes);
+                std::string p23(p2);
+                p23.append(pieces[3].bytes);
+                expect(!valid_utf8(p23) || !valid_utf8(p2),
                        "rocket prompt should expose a split UTF-8 boundary");
             }
         }
