@@ -243,7 +243,7 @@ const std::vector<std::string>& calibration_candidates(std::string_view key, ops
 
 namespace {
 
-std::string catalog_digest(ops::DeviceTier tier, std::string_view skip = {}) {
+std::string catalog_digest(ops::DeviceTier tier, bool skip_q8 = false) {
     std::uint64_t hash = 0xcbf29ce484222325ULL;
     const auto feed    = [&](std::string_view text, char terminator) {
         for (const char c : text) {
@@ -254,7 +254,7 @@ std::string catalog_digest(ops::DeviceTier tier, std::string_view skip = {}) {
         hash *= 0x100000001b3ULL;
     };
     for (const RouteCatalogEntry& entry : calibration_route_catalog(tier)) {
-        if (cc >= 90 && (entry.key == "gguf_vector/q8_0" || entry.key == "gguf_vector_fused/q8_0")) {
+        if (skip_q8 && (entry.key == "gguf_vector/q8_0" || entry.key == "gguf_vector_fused/q8_0")) {
             continue;
         }
         feed(entry.key, '\n');
@@ -271,7 +271,7 @@ const std::string& calibration_route_catalog_digest(ops::DeviceTier tier, int co
     // A Blackwell card running Ampere code skips the Q8_0 probe too. Hash only
     // what it measures, so switching builds does not invalidate its profile.
     if (tier == ops::DeviceTier::Ampere && compute_capability >= 90) {
-        static const auto compatible = catalog_digest(ops::DeviceTier::Ampere, "gguf_vector/q8_0");
+        static const auto compatible = catalog_digest(ops::DeviceTier::Ampere, true);
         return compatible;
     }
     static const std::array<std::string, 5> digests = {
