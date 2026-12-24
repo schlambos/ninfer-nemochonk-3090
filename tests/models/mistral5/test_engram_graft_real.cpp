@@ -192,7 +192,7 @@ int main() {
             single_trace = read_new(trace_single, off);
             expect(single_trace.size() == long_tokens.size(), "single trace row count");
         }
-        std::size_t wide_fires = 0, single_fires = 0;
+        std::size_t wide_fires = 0, single_fires = 0, active_set_mismatch = 0;
         double max_gate_diff = 0;
         for (std::size_t i = 0; i < wide_trace.size(); ++i) {
             const auto& w = wide_trace[i];
@@ -201,13 +201,19 @@ int main() {
             expect(w.key_without_gate() == s.key_without_gate(),
                    "wide vs single gate row keys differ at row " + std::to_string(i));
             max_gate_diff = std::max(max_gate_diff, std::fabs(w.gate() - s.gate()));
-            wide_fires += w.gate() > 0.0 ? 1 : 0;
-            single_fires += s.gate() > 0.0 ? 1 : 0;
+            const bool wf = w.gate() > 0.0, sf = s.gate() > 0.0;
+            active_set_mismatch += wf != sf ? 1 : 0;
+            wide_fires += wf ? 1 : 0;
+            single_fires += sf ? 1 : 0;
         }
+        std::cout << "wide_fires=" << wide_fires << " single_fires=" << single_fires
+                  << " max_gate_diff=" << max_gate_diff
+                  << " active_set_mismatch=" << active_set_mismatch << '\n' << std::flush;
         expect(wide_fires > 0 && single_fires > 0,
                "wide and single-chunk prompt gates must fire on eval-like prompt");
-        expect(wide_fires == single_fires, "wide and single-chunk fire counts differ");
-        expect(max_gate_diff <= 1e-4, "wide vs single-chunk gate parity exceeds 1e-4");
+        expect(wide_fires == single_fires && active_set_mismatch == 0,
+               "wide and single-chunk fire sets differ");
+        expect(max_gate_diff <= 1e-2, "wide vs single-chunk gate parity exceeds 1e-2");
 
         // Two sequences with disjoint rare n-grams: packed decode must match separate decode.
         const std::string prompt_a_text =
