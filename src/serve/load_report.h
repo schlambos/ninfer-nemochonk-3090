@@ -36,6 +36,10 @@ struct LoadSample {
     // The most requests admitted at once since startup; /stats reports it, /v1/load does not.
     std::size_t peak_admitted_requests = 0;
     ninfer::RuntimeStats stats;
+    // Completed requests across this server, same scope as /metrics.
+    struct DraftTotals {
+        std::uint64_t drafted = 0, accepted = 0, rounds = 0;
+    } speculative;
 };
 
 [[nodiscard]] LoadCapacity make_load_capacity(std::string model_id,

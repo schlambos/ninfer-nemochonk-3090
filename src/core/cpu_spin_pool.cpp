@@ -229,14 +229,14 @@ std::vector<std::uint32_t> divide_pool_threads(std::uint32_t pools, std::uint32_
     return out;
 }
 
-std::vector<RowTask> row_tasks(std::span<const RowPart> parts, std::uint32_t threads, int quantum,
-                               std::uint32_t per_thread) {
+void row_tasks(std::span<const RowPart> parts, std::uint32_t threads, int quantum,
+               std::vector<RowTask>& tasks, std::uint32_t per_thread) {
     const double kPerThread = double(std::max(1U, per_thread));
     quantum                     = std::max(1, quantum);
     double total                = 0;
     for (const auto& part : parts) { total += double(std::max(part.rows, 0)) * part.cost; }
-    std::vector<RowTask> tasks;
-    if (!(total > 0)) { return tasks; }
+    tasks.clear();
+    if (!(total > 0)) { return; }
     const double target = total / (kPerThread * double(std::max(1U, threads)));
     for (std::size_t i = 0; i < parts.size(); ++i) {
         const int rows = parts[i].rows;
@@ -250,6 +250,12 @@ std::vector<RowTask> row_tasks(std::span<const RowPart> parts, std::uint32_t thr
             tasks.push_back({std::uint32_t(i), begin, end});
         }
     }
+}
+
+std::vector<RowTask> row_tasks(std::span<const RowPart> parts, std::uint32_t threads, int quantum,
+                               std::uint32_t per_thread) {
+    std::vector<RowTask> tasks;
+    row_tasks(parts, threads, quantum, tasks, per_thread);
     return tasks;
 }
 
@@ -353,12 +359,12 @@ void CpuSpinPool::work(int cpu) {
             continue;
         }
         std::unique_lock lock(mutex_);
-        wake_line_.sleeping.fetch_add(1, std::memory_order_seq_cst);
+        sleeping_.fetch_add(1, std::memory_order_seq_cst);
         wake_.wait(lock, [&] {
             return wake_line_.stop.load() || wake_line_.spinning.load() ||
-                   wake_line_.posted.load() != seen;
+                   wake_line_.posted.load(std::memory_order_seq_cst) != seen;
         });
-        wake_line_.sleeping.fetch_sub(1, std::memory_order_seq_cst);
+        sleeping_.fetch_sub(1, std::memory_order_relaxed);
     }
 }
 

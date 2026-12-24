@@ -108,6 +108,7 @@ struct RowPart {
 struct RowTask {
     std::uint32_t part = 0;
     int begin = 0, end = 0;
+    bool operator==(const RowTask&) const noexcept = default;
 };
 
 // The parts' rows as about `per_thread` tasks per thread of about equal work (three by
@@ -115,6 +116,8 @@ struct RowTask {
 // whose threads differ in speed (performance and efficiency cores) asks for more, smaller
 // tasks, so the last claim leaves a shorter slowest-thread tail: Sluice's fixed 32-row
 // chunk stealing (thehun927/cascade-sm86 src/cpu_iq4_worker.cpp) at task granularity.
+void row_tasks(std::span<const RowPart> parts, std::uint32_t threads, int quantum,
+               std::vector<RowTask>& out, std::uint32_t per_thread = 3);
 [[nodiscard]] std::vector<RowTask> row_tasks(std::span<const RowPart> parts, std::uint32_t threads,
                                              int quantum, std::uint32_t per_thread = 3);
 
@@ -171,13 +174,13 @@ public:
         job_.size.store(generation << 32 | count, std::memory_order_release);
         ticket_.store(generation << 32, std::memory_order_release);
         // Spinning workers poll `posted`, so posting needs no lock or notify while none
-        // sleeps. A worker counts itself in `sleeping` under the mutex before it waits and
+        // sleeps. A worker counts itself in `sleeping_` under the mutex before it waits and
         // rechecks `posted` in its wait predicate (both sequentially consistent), so either
         // its predicate sees this generation or the count below sees the sleeper: posting
         // without the lock cannot lose the wakeup. Taking the lock before notifying orders
         // the notify after a counted worker's wait entry.
         wake_line_.posted.store(generation, std::memory_order_seq_cst);
-        if (wake_line_.sleeping.load(std::memory_order_seq_cst) != 0) {
+        if (sleeping_.load(std::memory_order_seq_cst) != 0) {
             {
                 std::lock_guard lock(mutex_);
             }
@@ -213,7 +216,6 @@ private:
     struct alignas(64) WakeLine {
         std::atomic<std::uint64_t> posted{0}; // the latest run's generation
         std::atomic<bool> spinning{false}, stop{false};
-        std::atomic<unsigned> sleeping{0}; // workers in (or entering) the condition wait
     } wake_line_;
     // The run's job, read by every claim.
     struct alignas(64) JobLine {
@@ -228,6 +230,7 @@ private:
         std::atomic<std::chrono::steady_clock::rep> finished{0};
     } complete_;
     alignas(64) std::mutex mutex_;
+    std::atomic<std::uint32_t> sleeping_{0}; // workers in (or entering) the condition wait
     std::mutex failure_mutex_;
     std::condition_variable wake_;
     std::exception_ptr failure_;

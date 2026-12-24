@@ -876,6 +876,285 @@ void two_ranks(int devices) {
     std::cout << "two ranks checked\n";
 }
 
+// Asynchronous cost-aware CPU-miss background fills: disabled policy, zero-issue budget,
+// 1-fill-per-token budget shared across layers, unprofitable & zero-slack skips, busy victim
+// protection, 3-table victim invalidation before reuse, pending reread non-hit semantics,
+// completion publication + useful hit/fill & unused eviction accounting, cancellation, located
+// read failure, and elastic/loan recovery.
+void async_bg_fills(DeviceContext& device) {
+    ExpertSplit fast_cpu_slow_copy;
+    for (int i = 0; i < 400; ++i) {
+        fast_cpu_slow_copy.copied(0.005, 10.2);
+        fast_cpu_slow_copy.copied(0.020, 11.0);   // ~50 us/MB copy, ~10 us base
+        fast_cpu_slow_copy.computed(0.005, 45.0);
+        fast_cpu_slow_copy.computed(0.020, 165.0); // ~8000 us/MB on tiny 5-10 KB toy banks
+    }
+    ExpertSplit cheap_cpu_expensive_copy;
+    for (int i = 0; i < 200; ++i) {
+        cheap_cpu_expensive_copy.copied(1.0, 50000.0); // 50 ms/MB copy -> unprofitable
+        cheap_cpu_expensive_copy.computed(1.0, 5.0);
+    }
+
+    // 1. Disabled policy, zero-issue budget, cross-layer 1-per-token budget, slack & unprofitable.
+    {
+        Model model;
+        // 1 slot per layer (16,384 bytes per slot pair), tier rounds disabled (every = 0).
+        ExpertCache cache(device, model.layers(device), std::vector<std::uint64_t>{16384}, nullptr,
+                          false, ExpertTierOptions{.every = 0, .swaps = 16});
+        cache.hand_over(0);
+        cache.hand_over(1);
+        require(cache.stats().slots == 2, "one slot per layer");
+
+        // Warm candidates: layer 0 expert 10 (5 routes), layer 1 expert 11 (8 routes).
+        cache.observe(0, std::vector<std::int32_t>(5, 10), true);
+        cache.observe(1, std::vector<std::int32_t>(8, 11), true);
+        const std::vector<CpuMissNomination> both = {{0, 10, 1, 3}, {1, 11, 1, 3}};
+
+        // Disabled policy (default bg_.enabled == false): issues nothing.
+        ExpertCacheDecodeContext ctx{
+            .nominations     = both,
+            .raw_nominations = 2,
+            .split           = fast_cpu_slow_copy,
+            .slack_known     = true,
+            .slack_us        = 2000.0};
+        require(cache.adapt_decode(ctx).empty() && cache.stats().cpu_bg_issued == 0,
+                "disabled policy issues zero background fills");
+
+        // Explicit zero-issue budget (fills_per_token = 0): counts candidates, skips on budget.
+        cache.set_bg_options({.enabled = true, .fills_per_token = 0, .max_bytes_per_token = 8ULL << 20});
+        require(cache.adapt_decode(ctx).empty() && cache.stats().cpu_bg_issued == 0 &&
+                    cache.stats().cpu_bg_candidates == 2 && cache.stats().cpu_bg_skip_budget == 2,
+                "zero fills_per_token budget issues nothing");
+
+        // Unknown / insufficient slack skip.
+        cache.set_bg_options({.enabled = true, .fills_per_token = 1, .max_bytes_per_token = 8ULL << 20});
+        ExpertCacheDecodeContext no_slack = ctx;
+        no_slack.slack_known              = false;
+        require(cache.adapt_decode(no_slack).empty() && cache.stats().cpu_bg_skip_no_slack == 2,
+                "unknown slack skips background fill");
+        no_slack.slack_known = true;
+        no_slack.slack_us    = 0.001;
+        require(cache.adapt_decode(no_slack).empty() && cache.stats().cpu_bg_skip_no_slack == 4,
+                "insufficient slack skips background fill");
+
+        // Unprofitable cost skip (copy far exceeds expected CPU savings).
+        ExpertCacheDecodeContext bad_cost = ctx;
+        bad_cost.split                    = cheap_cpu_expensive_copy;
+        require(cache.adapt_decode(bad_cost).empty() &&
+                    cache.stats().cpu_bg_skip_unprofitable == 2,
+                "cost-unprofitable candidates are rejected");
+
+        // Profitable cross-layer nominations share the 1-fill-per-token budget across all layers.
+        const auto issued = cache.adapt_decode(ctx);
+        require(issued.size() == 1 && cache.stats().cpu_bg_issued == 1 &&
+                    cache.stats().cpu_bg_skip_budget == 3,
+                "at most one background fill per token across all layers");
+        const auto chosen_layer  = issued[0].first;
+        const auto chosen_expert = issued[0].second;
+        // Pending reread before prepare_compute() / land(): not cached, observe is not a hit.
+        require(cache.cached(chosen_layer, 0, chosen_expert) == nullptr,
+                "pending background fill is not published before completion");
+        const auto hits_before = cache.stats().hits;
+        cache.observe(chosen_layer, std::vector<std::int32_t>{chosen_expert, chosen_expert}, true);
+        require(cache.stats().hits == hits_before, "pending reread never counts as a cache hit");
+        require(cudaDeviceSynchronize() == cudaSuccess, "side stream copy completes");
+        cache.prepare_compute();
+        require(cache.stats().bg_pending == 0 && cache.stats().cpu_bg_completed == 1,
+                "completed background fill lands cleanly");
+        require(holds(model.cached(int(chosen_layer), "bg fill landed"), chosen_expert),
+                "all three projection tables publish exact bytes");
+        cache.observe(chosen_layer, std::vector<std::int32_t>{chosen_expert, chosen_expert}, true);
+        require(cache.stats().hits == hits_before + 2 && cache.stats().cpu_bg_useful_fills == 1 &&
+                    cache.stats().cpu_bg_useful_hits == 2,
+                "subsequent routes record useful background fill hits");
+
+        // Fill the other layer via bg fill, then evict it without any hit -> unused_evictions.
+        const std::uint32_t other_layer = chosen_layer == 0 ? 1 : 0;
+        const std::int32_t other_expert = chosen_layer == 0 ? 11 : 10;
+        const std::vector<CpuMissNomination> second = {{other_layer, other_expert, 1, 3}};
+        ExpertCacheDecodeContext ctx2               = ctx;
+        ctx2.nominations                            = second;
+        ctx2.raw_nominations                        = 1;
+        require(cache.adapt_decode(ctx2).size() == 1, "second layer bg fill issued");
+        require(cudaDeviceSynchronize() == cudaSuccess, "second bg fill copy");
+        cache.prepare_compute();
+        require(cache.stats().cpu_bg_completed == 2, "second bg fill completed");
+
+        // Busy victim protection: route other_expert in this pass, nominate hotter candidate 25.
+        cache.observe(other_layer, std::vector<std::int32_t>(30, 25), true);
+        cache.observe(other_layer, std::vector<std::int32_t>{other_expert}, true);
+        const std::vector<CpuMissNomination> evict_busy = {{other_layer, 25, 1, 4}};
+        ExpertCacheDecodeContext busy_ctx               = ctx;
+        busy_ctx.nominations                            = evict_busy;
+        busy_ctx.raw_nominations                        = 1;
+        require(cache.adapt_decode(busy_ctx).empty() &&
+                    cache.stats().cpu_bg_skip_busy_victim >= 1 &&
+                    cache.cached(other_layer, 0, other_expert) != nullptr,
+                "busy victim routed in the pass is protected from background eviction");
+
+        //Note: observing other_expert above gave it 1 hit; test unused eviction on a fresh 3rd fill!
+        // Next pass does NOT route other_expert: candidate 25 now evicts other_expert, invalidating
+        // all 3 victim table pointers back to host BEFORE candidate 25 lands!
+        cache.observe(other_layer, std::vector<std::int32_t>{30}, true);
+        require(cache.adapt_decode(busy_ctx).size() == 1, "unbusy victim evicted for hotter bg fill");
+        require(cache.cached(other_layer, 0, other_expert) == nullptr &&
+                    cache.cached(other_layer, 0, 25) == nullptr,
+                "victim leaves immediately while replacement remains pending");
+        require(model.cached(int(other_layer), "victim invalidated before reuse").empty(),
+                "all three victim projection table entries point back to host before slot reuse");
+        require(cudaDeviceSynchronize() == cudaSuccess, "replacement copy");
+        cache.prepare_compute();
+        require(model.cached(int(other_layer), "replacement published") == std::vector<int>{25},
+                "replacement publishes after completion");
+        // End a pass without routing 25 so 25 enters the tier's cold snapshot with zero hits,
+        // then evict 25 via demand admit on the next pass -> unused_evictions == 1!
+        cache.adapt();
+        std::vector<unsigned char> in_use(kExperts, 0);
+        const auto demanded = admit(cache, model, other_layer, 40, 100, in_use);
+        require(demanded.slot[0] != nullptr && demanded.victim == 25 &&
+                    cache.stats().cpu_bg_unused_evictions == 1,
+                "evicting an unhit background fill increments unused_evictions");
+
+        // Cancellation path: issue bg fill for hotter candidate 45, cancel before prepare_compute.
+        cache.observe(chosen_layer, std::vector<std::int32_t>(40, 45), true);
+        const std::vector<CpuMissNomination> to_cancel = {{chosen_layer, 45, 1, 5}};
+        ExpertCacheDecodeContext cancel_ctx            = ctx;
+        cancel_ctx.nominations                         = to_cancel;
+        cancel_ctx.raw_nominations                     = 1;
+        require(cache.adapt_decode(cancel_ctx).size() == 1 && cache.stats().bg_pending == 1,
+                "fill queued before cancellation");
+        cache.cancel_pending_bg();
+        require(cache.stats().bg_pending == 0 && cache.stats().cpu_bg_cancelled == 1 &&
+                    cache.cached(chosen_layer, 0, 45) == nullptr &&
+                    model.cached(int(chosen_layer), "cancelled bg fill").empty(),
+                "cancel_pending_bg drops unpublished fill and restores free slot");
+
+        const auto st = cache.stats();
+        require(st.demand_copied_bytes + st.round_copied_bytes + st.cpu_bg_copied_bytes +
+                        st.unclassified_copied_bytes ==
+                    st.copied_bytes,
+                "separated transfer byte classes sum to copied_bytes");
+    }
+
+    // 2. Located file read failure on a background fill + elastic/loan recovery with bg fills.
+    {
+        const auto path =
+            std::filesystem::current_path() /
+            ("ninfer_bg_cache_" + std::to_string(std::random_device{}()) + ".experts");
+        struct Remove {
+            std::filesystem::path path;
+            ~Remove() {
+                std::error_code ec;
+                std::filesystem::remove(path, ec);
+            }
+        } remove{path};
+        Model model;
+        {
+            std::ofstream file(path, std::ios::binary);
+            std::uint64_t offset = 0;
+            for (Bank* bank : {&model.g0, &model.u0, &model.d0, &model.g1, &model.u1, &model.d1}) {
+                bank->spill(file, offset);
+            }
+            require(bool(file), "write located experts file");
+        }
+        const std::vector<std::filesystem::path> paths{path};
+        ExpertFiles files(device, paths, {});
+        ExpertCache cache(device, model.layers(device), std::vector<std::uint64_t>{16384}, nullptr,
+                          false, ExpertTierOptions{.every = 0}, &files);
+        cache.hand_over(0);
+        cache.set_bg_options({.enabled = true, .fills_per_token = 1, .max_bytes_per_token = 8ULL << 20});
+        // Truncate file so unpinned expert 1 fails to load on background fill.
+        std::filesystem::resize_file(path, 0);
+        cache.observe(0, std::vector<std::int32_t>(10, 1), true);
+        const std::vector<CpuMissNomination> bad_loc = {{0, 1, 1, 3}};
+        ExpertCacheDecodeContext ctx{.nominations     = bad_loc,
+                                     .raw_nominations = 1,
+                                     .split           = fast_cpu_slow_copy,
+                                     .slack_known     = true,
+                                     .slack_us        = 2000.0};
+        require(cache.adapt_decode(ctx).size() == 1, "located bg fill issued");
+        for (int tries = 0; tries < 200 && cache.stats().bg_pending != 0; ++tries) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            cache.prepare_compute();
+        }
+        require(cache.stats().bg_pending == 0 && cache.stats().cpu_bg_cancelled == 1 &&
+                    cache.cached(0, 0, 1) == nullptr && model.cached(0, "failed located bg").empty(),
+                "failed located background read drops cleanly and frees slot");
+    }
+
+    // 3. Elastic VMM + lent buffer recovery with background-filled slots.
+    const std::uint64_t granule = vmm::granularity(device.rank(0).device);
+    if (granule != 0) {
+        std::mt19937 rng{314u};
+        const auto unit = std::int64_t(granule / 8);
+        Bank g0{unit, rng}, u0{unit, rng}, d0{unit, rng};
+        ExpertCache cache(
+            device,
+            {{.rank = 0, .stream = device.stream, .gate = g0.view(), .up = u0.view(), .down = d0.view()}},
+            std::vector<std::uint64_t>{granule}, nullptr, false, ExpertTierOptions{.every = 0});
+        cache.make_elastic();
+        DeviceBuffer lent_buf{static_cast<std::size_t>(granule)};
+        cudaStream_t transfer = nullptr;
+        require(cudaStreamCreateWithFlags(&transfer, cudaStreamNonBlocking) == cudaSuccess,
+                "elastic bg stream");
+        cache.lend(
+            std::vector<ExpertCache::Loan>{{.rank = 0, .base = lent_buf.p, .bytes = lent_buf.bytes}});
+        require(cache.expand(0, 2 * granule, false) > 0, "elastic bg expand");
+        cache.hand_over(0);
+        cache.set_bg_options({.enabled = true, .fills_per_token = 1, .max_bytes_per_token = 64ULL << 20});
+        ExpertSplit large_split;
+        for (int i = 0; i < 200; ++i) {
+            large_split.copied(1.0, 50.0);
+            large_split.computed(1.0, 250.0);
+        }
+        // Fill own slots with cold experts 0..2, then bg-fill hot expert 12 into an elastic/lent slot.
+        std::vector<unsigned char> idle(kExperts, 0);
+        for (std::int32_t e = 0; e < 3; ++e) {
+            ExpertCache::Admitted adm;
+            if (!cache.admit_free(0, e, adm)) { break; }
+            require(cudaMemcpy(adm.slot[0], g0.pointers[e], std::size_t(g0.bytes),
+                               cudaMemcpyHostToDevice) == cudaSuccess &&
+                        cudaMemcpy(adm.slot[1], u0.pointers[e], std::size_t(u0.bytes),
+                                   cudaMemcpyHostToDevice) == cudaSuccess &&
+                        cudaMemcpy(adm.slot[2], d0.pointers[e], std::size_t(d0.bytes),
+                                   cudaMemcpyHostToDevice) == cudaSuccess,
+                    "seed cold slot");
+            for (int k = 0; k < 3; ++k) {
+                const Bank* b = k == 0 ? &g0 : k == 1 ? &u0 : &d0;
+                auto* tbl     = static_cast<const void**>(b->table.p);
+                require(cudaMemcpy(tbl + e, &adm.slot[k], sizeof(void*), cudaMemcpyHostToDevice) ==
+                            cudaSuccess,
+                        "patch cold slot");
+            }
+        }
+        cache.observe(0, std::vector<std::int32_t>(30, 12), true);
+        const std::vector<CpuMissNomination> nom12 = {{0, 12, 1, 3}};
+        require(cache.adapt_decode({.nominations     = nom12,
+                                    .raw_nominations = 1,
+                                    .split           = large_split,
+                                    .slack_known     = true,
+                                    .slack_us        = 5000.0})
+                        .size() == 1,
+                "elastic/lent bg fill issued");
+        require(cudaDeviceSynchronize() == cudaSuccess, "elastic/lent bg copy");
+        cache.prepare_compute();
+        // Reclaim lent buffer and shrink elastic region: hot bg-filled expert 12 migrates to own slot!
+        cache.reclaim(0, transfer);
+        require(cudaStreamSynchronize(transfer) == cudaSuccess, "reclaim sync");
+        require(cache.shrink(0, ~std::uint64_t{0}) > 0, "shrink all elastic");
+        require(cache.cached(0, 0, 12) != nullptr && holds(g0.verify("bg migrated gate"), 12) &&
+                    holds(d0.verify("bg migrated down", 256), 12),
+                "hot background-filled expert survives reclaim + shrink into own slot");
+        cache.observe(0, std::vector<std::int32_t>{12}, true);
+        require(cache.stats().cpu_bg_useful_fills == 1 && cache.stats().cpu_bg_useful_hits == 1,
+                "migrated background-filled expert retains useful-hit attribution");
+        cache.give_back(0, transfer);
+        require(cudaDeviceSynchronize() == cudaSuccess, "give_back sync");
+        cache.prepare_compute();
+        cudaStreamDestroy(transfer);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -895,6 +1174,7 @@ int main() {
         loans(device);
         three_loans(device);
         elastic(device);
+        async_bg_fills(device);
         two_ranks(devices);
         std::cout << "PASS qwen4_exp expert cache\n";
         return 0;

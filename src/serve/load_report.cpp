@@ -111,6 +111,11 @@ std::string make_stats_report(const LoadCapacity& capacity, const LoadSample& sa
             report[block] = std::move(*found);
         }
     }
+    const auto& draft = sample.speculative;
+    report["speculative"] = Json{{"scope", "server_completed_requests"},
+                                 {"drafted_tokens", draft.drafted},
+                                 {"accepted_tokens", draft.accepted},
+                                 {"rounds", draft.rounds}};
     Json entries = Json::array();
     for (std::uint32_t i = 0; i < stats.queue_entries; ++i) {
         entries.push_back(Json{{"request_id", stats.queue[i].request_id},

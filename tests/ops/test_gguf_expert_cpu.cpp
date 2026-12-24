@@ -10,6 +10,7 @@
 // compares those with the GPU's), and so must the GPU's planar q8_1 activation (load_q8_1). SiLU
 // and the tanh-approximated GELU (ops/common/silu.h) against FP64, and the BF16 middles of every
 // backend, DeepSeek-V4.1's clamped one included.
+#include "core/cpu_spin_pool.h"
 #include "ops/common/silu.h"
 #include "ops/moe_experts/gguf_expert_cpu.h"
 
@@ -715,6 +716,24 @@ void check(const Matrix& m, int tokens, std::mt19937& rng) {
     const GgufCpuMatrix w{m.format, m.bytes.data(), m.row_bytes, m.rows, m.k};
     std::vector<float> scalar(oracle.size());
     gguf_cpu_rows(w, a, 0, m.rows, scalar.data(), m.rows, GgufCpuBackend::Scalar);
+    if ((m.k == 2048 && m.rows == 512) || (m.k == 512 && m.rows == 2048)) {
+        // Replay Qwen4's fused gate/up half-parts or whole down, beside other jobs.
+        const int quantum = m.rows == 512 ? 32 : 16;
+        const int rows = m.rows == 512 ? 256 : 2048;
+        const std::vector<RowPart> parts(4 * (m.rows / rows), RowPart{rows, 1.0});
+        std::vector<RowTask> tasks;
+        row_tasks(parts, 24, quantum, tasks, 6);
+        require(tasks == row_tasks(parts, 24, quantum, 6), "six-claim partitions differ");
+        std::vector<float> split(oracle.size(), std::numeric_limits<float>::quiet_NaN());
+        for (const auto& task : tasks) {
+            const int offset = int(task.part) * rows;
+            if (offset >= m.rows) { break; }
+            gguf_cpu_rows(w, a, offset + task.begin, offset + task.end, split.data(), m.rows,
+                          GgufCpuBackend::Automatic);
+        }
+        require(std::memcmp(split.data(), scalar.data(), scalar.size() * sizeof(float)) == 0,
+                "six-claim A3B rows differ from the unsplit scalar product");
+    }
     // The GPU's planar q8_1 activation of the same columns, read back in reverse column order.
     {
         const int groups = m.k / 32;
@@ -1018,6 +1037,19 @@ int main() {
         for (const QType format : {QType::GGUF_Q2_0, QType::GGUF_IQ4_NL}) {
             const Matrix down = make(format, 512, 1152, rng);
             for (const int tokens : {1, 2, 8, 9}) { check(down, tokens, rng); }
+        }
+        // A3B: a target token plus zero through six proposals.
+        {
+            auto draft_rng = rng;
+            for (const QType format : {QType::GGUF_IQ1_M, QType::GGUF_IQ2_XXS, QType::GGUF_IQ2_XS,
+                                       QType::GGUF_IQ2_S, QType::GGUF_IQ3_XXS, QType::GGUF_IQ3_S,
+                                       QType::GGUF_Q4_K}) {
+                const auto gate = make(format, 512, 2048, draft_rng);
+                for (int tokens = 1; tokens <= 7; ++tokens) { check(gate, tokens, draft_rng); }
+                if (format == QType::GGUF_IQ1_M) { continue; } // gate/up only in this artifact
+                const auto down = make(format, 2048, 512, draft_rng);
+                for (int tokens = 1; tokens <= 7; ++tokens) { check(down, tokens, draft_rng); }
+            }
         }
         // Qwen4-35B-A3B's QUASAR IQ2_S: down rows of 512 values (two blocks) in Q2_K; [gate; up]
         // rows of 2048 and DeepSeek-V4.1's and Inkling 2's odd block counts.

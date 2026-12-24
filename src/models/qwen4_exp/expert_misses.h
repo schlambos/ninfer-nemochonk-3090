@@ -35,6 +35,7 @@
 
 #include "core/device.h"
 #include "core/expert_disk.h"
+#include "core/expert_split.h"
 #include "core/qtype.h"
 #include "core/tensor.h"
 #include "core/weight.h"
@@ -144,6 +145,19 @@ struct MissOptions {
     // beside their wait for the service (the executor's weight read-ahead). Where nothing else
     // asks for the copy kernel, it then serves those calls only.
     bool read_ahead = false;
+    // Asynchronous CPU-miss nomination threshold for 1-token decode calls (0: disabled; 2: a miss
+    // computed on the CPU after 2 prior CPU computations stays on the CPU for the current call and
+    // nominates itself for a cost-aware asynchronous ExpertCache fill at route settlement).
+    std::uint8_t cpu_promote_misses = 0;
+};
+
+struct CpuMissBatch {
+    std::vector<CpuMissNomination> nominations;
+    std::uint64_t raw_nominations = 0;
+    std::uint64_t one_off_skips   = 0;
+    std::uint64_t duplicate_skips = 0;
+    ExpertSplit split{};
+    bool workers_busy = false;
 };
 
 struct MissStats {
@@ -230,6 +244,17 @@ public:
     // With a CPU share: its threads and vector backend, e.g. "15 pinned threads, avx2"; else
     // empty.
     [[nodiscard]] std::string cpu_description() const;
+    // Drains the race-free batch of repeat CPU-miss nominations and fitted split lines from the
+    // completed decode pass on `rank`.
+    [[nodiscard]] CpuMissBatch take_decode_nominations(std::size_t rank = 0);
+    // Resets the repeat CPU-miss count for `(layer, expert)` once an async fill is issued.
+    void note_bg_fill_issued(std::size_t layer, std::int32_t expert);
+    // Halves repeat CPU-miss counts across all layers (driven explicitly by decode token cadence).
+    void age_cpu_miss_history();
+    // Clears repeat CPU-miss counts and unconsumed nominations (prompt boundary / cancellation).
+    void reset_cpu_miss_history();
+    // Clears unconsumed nominations without wiping recurrence history.
+    void discard_pending_nominations();
 
 private:
     struct Impl;

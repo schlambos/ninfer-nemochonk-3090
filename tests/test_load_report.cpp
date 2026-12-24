@@ -125,7 +125,13 @@ int main() {
     sample.stats.active_captures_completed        = 3;
     sample.stats.pressure_private_owners_demoted  = 2;
     sample.stats.pressure_private_owners_degraded = 2;
+    sample.speculative = {60, 42, 20};
     const Json stats = Json::parse(make_stats_report(capacity, sample));
+    failures += check(stats.at("speculative").at("drafted_tokens") == 60 &&
+                          stats.at("speculative").at("accepted_tokens") == 42 &&
+                          stats.at("speculative").at("rounds") == 20 &&
+                          !Json::parse(make_load_report(capacity, sample)).contains("speculative"),
+                      "completed draft totals are stats-only");
     failures += check(stats.at("object") == "ninfer.stats" &&
                           stats.at("capacity") == report.at("capacity") &&
                           stats.at("requests").at("admitted") == 6 &&

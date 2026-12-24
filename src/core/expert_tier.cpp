@@ -178,7 +178,7 @@ ExpertTier::Victim ExpertTier::background_victim(std::size_t layer, std::int32_t
                                                  std::span<const unsigned char> busy) {
     const Entry& cand = entries_[index(layer, expert)];
     if (cand.state != State::Out) { return {}; }
-    const float candidate    = cand.count; // routes already counted: never double-count pairs
+    const float candidate    = cand.count; // routes already observed: never double-count pairs
     const std::uint32_t pool = pools_[layer];
     if (cold_[pool].empty()) { refresh_cold(); }
     const auto& list   = cold_[pool];
@@ -199,6 +199,9 @@ ExpertTier::Victim ExpertTier::background_victim(std::size_t layer, std::int32_t
         if (victim.state != State::Held) { continue; }
         ++held;
         if (l == busy_layer && std::size_t(e) < busy.size() && busy[std::size_t(e)] != 0) {
+            if (!best.saw_busy || victim.count < best.busy_count) {
+                best.busy_count = victim.count;
+            }
             best.saw_busy = true;
             continue;
         }
@@ -216,7 +219,6 @@ ExpertTier::Victim ExpertTier::background_victim(std::size_t layer, std::int32_t
     if (candidate < options_.min_count ||
         candidate < options_.gain_ratio * best.count + options_.min_gain) {
         best.expert = -1;
-        return best;
     }
     return best;
 }
