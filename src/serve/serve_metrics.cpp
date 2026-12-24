@@ -171,9 +171,15 @@ void ServeMetrics::record_done(const GenerationOutcome& outcome) {
     prefix_cache_hit_tokens_total_ += metrics.prefix_cache_hit_tokens;
     draft_tokens_total_ += metrics.speculative_draft_tokens;
     draft_accepted_tokens_total_ += metrics.speculative_accepted_tokens;
+    draft_rounds_total_ += metrics.speculative_rounds;
     bad_words_rewinds_total_ += outcome.bad_words.rewinds;
     bad_words_dropped_tokens_total_ += outcome.bad_words.dropped_tokens;
     bad_words_rewind_seconds_total_ += outcome.bad_words.rewind_seconds;
+}
+
+LoadSample::DraftTotals ServeMetrics::draft_totals() const {
+    const std::lock_guard lock(mutex_);
+    return {draft_tokens_total_, draft_accepted_tokens_total_, draft_rounds_total_};
 }
 
 void ServeMetrics::record_failure() {

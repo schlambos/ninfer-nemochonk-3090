@@ -67,6 +67,7 @@ int main() {
     outcome.metrics.prefill_seconds             = 100.0; // per-request wall time is not a rate input
     outcome.metrics.decode_seconds              = 100.0;
     outcome.metrics.prefix_cache_hit_tokens     = 300;
+    outcome.metrics.speculative_rounds          = 10;
     outcome.metrics.speculative_draft_tokens    = 30;
     outcome.metrics.speculative_accepted_tokens = 21;
     outcome.bad_words = ninfer::BadWordsStats{.rewinds = 2, .dropped_tokens = 5, .rewind_seconds = 0.25};
@@ -78,6 +79,9 @@ int main() {
 
     const std::string body = metrics.render(capacity, sample);
     const auto values      = samples(body);
+    const auto draft       = metrics.draft_totals();
+    failures += check(draft.drafted == 60 && draft.accepted == 42 && draft.rounds == 20,
+                      "stats snapshot counts each completed request once");
     failures += check(body.find("# TYPE llamacpp:prompt_tokens_total counter") != std::string::npos &&
                           body.find("# TYPE llamacpp:requests_processing gauge") !=
                               std::string::npos,

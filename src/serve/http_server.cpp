@@ -1113,9 +1113,9 @@ void HttpServer::handle_stats(const httplib::Request& req, httplib::Response& re
     try {
         const ModelRegistry::Lease lease = lease_query_model(req);
         res.set_header("Cache-Control", "no-store");
-        res.set_content(
-            make_stats_report(model_facts(lease).capacity, load_sample(lease.service())),
-            "application/json");
+        auto sample        = load_sample(lease.service());
+        sample.speculative = metrics_.draft_totals();
+        res.set_content(make_stats_report(model_facts(lease).capacity, sample), "application/json");
     } catch (const ApiException& exception) { write_openai_error(res, exception.error()); }
 }
 

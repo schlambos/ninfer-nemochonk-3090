@@ -230,8 +230,8 @@ std::vector<std::uint32_t> divide_pool_threads(std::uint32_t pools, std::uint32_
 }
 
 void row_tasks(std::span<const RowPart> parts, std::uint32_t threads, int quantum,
-               std::vector<RowTask>& tasks) {
-    constexpr double kPerThread = 3;
+               std::vector<RowTask>& tasks, std::uint32_t per_thread) {
+    const double kPerThread = double(std::max(1U, per_thread));
     quantum                     = std::max(1, quantum);
     double total                = 0;
     for (const auto& part : parts) { total += double(std::max(part.rows, 0)) * part.cost; }
@@ -252,9 +252,10 @@ void row_tasks(std::span<const RowPart> parts, std::uint32_t threads, int quantu
     }
 }
 
-std::vector<RowTask> row_tasks(std::span<const RowPart> parts, std::uint32_t threads, int quantum) {
+std::vector<RowTask> row_tasks(std::span<const RowPart> parts, std::uint32_t threads, int quantum,
+                               std::uint32_t per_thread) {
     std::vector<RowTask> tasks;
-    row_tasks(parts, threads, quantum, tasks);
+    row_tasks(parts, threads, quantum, tasks, per_thread);
     return tasks;
 }
 

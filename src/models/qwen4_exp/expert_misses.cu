@@ -933,7 +933,10 @@ struct ExpertMisses::Impl {
                 parts.push_back({width, cost});
             }
         }
-        row_tasks(parts, pool->threads(), 32, tasks);
+        // AW1 960917414 (Inkling CpuExperts): finer claims on mixed P/E cores.
+        // Keep whole quantization groups and reuse the service thread's task buffer.
+        const unsigned per_thread = hidden == 2048 && width == 512 ? 6U : 3U;
+        row_tasks(parts, pool->threads(), 32, tasks, per_thread);
         pool->run(
             tasks.size(),
             [&](std::size_t index) {
@@ -976,7 +979,7 @@ struct ExpertMisses::Impl {
         for (const auto& job : cpu_experts) {
             parts.push_back({hidden, ExpertSplit::cpu_work(1.0, int(job.tokens.size()))});
         }
-        row_tasks(parts, pool->threads(), kRowQuantum, tasks);
+        row_tasks(parts, pool->threads(), kRowQuantum, tasks, per_thread);
         pool->run(
             tasks.size(),
             [&](std::size_t index) {

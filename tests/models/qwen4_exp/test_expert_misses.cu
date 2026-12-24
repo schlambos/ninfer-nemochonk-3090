@@ -1128,8 +1128,11 @@ int run() {
     for (const bool cpu : {false, true}) {
         const std::string label = std::string("A3B, ") + (cpu ? "CPU share" : "GPU only");
         Fixture f(device, cpu ? 0.5 : 0.0, true);
-        eager_late(f, stream, cpu, label + ", eager");
-        replay_late(f, stream, cpu, label + ", replayed");
+        for (int tokens = 1; tokens <= 7; ++tokens) {
+            const std::string width = ", " + std::to_string(tokens) + " tokens";
+            eager_late(f, stream, cpu, label + ", eager" + width, tokens);
+            replay_late(f, stream, cpu, label + ", replayed" + width, tokens);
+        }
         wide_call(device, stream, cpu ? 0.5 : 0.0, false, label + ", wide", {}, true);
         wide_call(device, stream, cpu ? 0.5 : 0.0, true, label + ", wide with few-pair experts", {},
                   true);
