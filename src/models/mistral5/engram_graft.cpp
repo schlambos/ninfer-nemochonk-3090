@@ -173,10 +173,18 @@ EngramGraft::EngramGraft(const fs::path& path, const Model& model, std::uint32_t
     dev_kv_   = DeviceBuffer(kEngramTile * (kEngramStreams + 1) * hidden * sizeof(float));
     dev_gates_ = DeviceBuffer(kEngramTile * sizeof(float));
     host_gates_.assign(kEngramTile, 0.0F);
-    device_bytes_ += dev_rows_.bytes + dev_keep_.bytes + dev_kv_.bytes + dev_gates_.bytes;
+    dev_h_ = DeviceBuffer(kEngramTile * static_cast<std::size_t>(hidden) * sizeof(float));
+    dev_h_post_ = DeviceBuffer(kEngramTile * static_cast<std::size_t>(hidden) * sizeof(float));
+    host_h_.assign(kEngramTile * static_cast<std::size_t>(hidden), 0.0F);
+    host_h_post_.assign(kEngramTile * static_cast<std::size_t>(hidden), 0.0F);
+    device_bytes_ += dev_rows_.bytes + dev_keep_.bytes + dev_kv_.bytes + dev_gates_.bytes +
+                     dev_h_.bytes + dev_h_post_.bytes;
     if (const char* path = std::getenv("NINFER_ENGRAM_TRACE"); path && *path) {
         trace_.open(path, std::ios::out | std::ios::trunc);
         trace_ << "# sequence position keep gate row_sum row_ids[24]\n";
+    }
+    if (const char* path = std::getenv("NINFER_ENGRAM_TRACE_H"); path && *path) {
+        trace_h_.open(path, std::ios::out | std::ios::binary | std::ios::trunc);
     }
 }
 
@@ -365,8 +373,15 @@ void EngramGraft::load_donor_tokenizer() {
         const auto c = read_file(config);
         donor_config_.assign(c.begin(), c.end());
     }
+    const fs::path generation = json.parent_path() / "generation_config.json";
+    if (fs::exists(generation, ec)) {
+        const auto g = read_file(generation);
+        donor_generation_.assign(g.begin(), g.end());
+    } else {
+        donor_generation_ = "{}"; // the tokenizer requires all three resources to be present
+    }
     donor_ = std::make_unique<qwen3_5::frontend::Tokenizer>(
-        qwen3_5::frontend::TokenizerResources{donor_json_, donor_config_, {}});
+        qwen3_5::frontend::TokenizerResources{donor_json_, donor_config_, donor_generation_});
 }
 
 void EngramGraft::load_table() {
@@ -572,6 +587,7 @@ void EngramGraft::apply(int slot, float* residual, int rows, float rms_eps, cuda
     std::vector<float> row_sums;
     std::vector<std::int64_t> row_positions;
     std::vector<std::uint32_t> row_sequences;
+    std::vector<std::vector<std::int32_t>> row_donor_ids;
 
     for (int t0 = 0; t0 < rows; t0 += kEngramTile) {
         const int tn = std::min(kEngramTile, rows - t0);
@@ -580,6 +596,7 @@ void EngramGraft::apply(int slot, float* residual, int rows, float rms_eps, cuda
         row_sums.assign(static_cast<std::size_t>(tn), 0.0F);
         row_positions.assign(static_cast<std::size_t>(tn), -1);
         row_sequences.assign(static_cast<std::size_t>(tn), 0);
+        row_donor_ids.assign(static_cast<std::size_t>(tn), {});
         std::fill(host_keep, host_keep + tn, 0.0F);
         const bool skip = spec_.prefill_only && rows == 1;
         if (!skip) {
@@ -598,6 +615,7 @@ void EngramGraft::apply(int slot, float* residual, int rows, float rms_eps, cuda
                     ++dead_rows_;
                     continue;
                 }
+                row_donor_ids[static_cast<std::size_t>(local)] = donor_ids;
                 std::int32_t* ids = row_ids_scratch_.data() + static_cast<std::size_t>(local) * n_cols;
                 engram_hash_donor_ids(meta_, slot, donor_ids.data(), static_cast<int>(donor_ids.size()),
                                       spec_.mode, spec_.shuffle_seed, ids);
@@ -665,14 +683,35 @@ void EngramGraft::apply(int slot, float* residual, int rows, float rms_eps, cuda
                            slot_[slot].alpha, spec_.stream_mask[0], spec_.stream_mask[1],
                            spec_.stream_mask[2],
                            residual + static_cast<std::size_t>(t0) * kEngramStreams * hidden,
-                           static_cast<float*>(dev_gates_.p), stream);
+                           static_cast<float*>(dev_gates_.p), static_cast<float*>(dev_h_.p),
+                           static_cast<float*>(dev_h_post_.p), stream);
         CUDA_CHECK(cudaMemcpyAsync(host_gates_.data(), dev_gates_.p,
                                    static_cast<std::size_t>(tn) * sizeof(float),
                                    cudaMemcpyDeviceToHost, stream));
+        if (trace_h_.is_open()) {
+            CUDA_CHECK(cudaMemcpyAsync(host_h_.data(), dev_h_.p,
+                                       static_cast<std::size_t>(tn) * hidden * sizeof(float),
+                                       cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaMemcpyAsync(host_h_post_.data(), dev_h_post_.p,
+                                       static_cast<std::size_t>(tn) * hidden * sizeof(float),
+                                       cudaMemcpyDeviceToHost, stream));
+        }
         CUDA_CHECK(cudaStreamSynchronize(stream));
         for (int local = 0; local < tn; ++local) {
             const float gate = host_gates_[static_cast<std::size_t>(local)];
             if (gate > 0.0F) { ++gate_fires_; }
+            if (trace_h_.is_open()) {
+                const std::int64_t position = row_positions[static_cast<std::size_t>(local)];
+                trace_h_.write(reinterpret_cast<const char*>(&position), sizeof(position));
+                trace_h_.write(reinterpret_cast<const char*>(&host_keep[local]), sizeof(float));
+                trace_h_.write(reinterpret_cast<const char*>(&gate), sizeof(float));
+                trace_h_.write(reinterpret_cast<const char*>(
+                                   host_h_.data() + static_cast<std::size_t>(local) * hidden),
+                               static_cast<std::streamsize>(hidden) * sizeof(float));
+                trace_h_.write(reinterpret_cast<const char*>(
+                                   host_h_post_.data() + static_cast<std::size_t>(local) * hidden),
+                               static_cast<std::streamsize>(hidden) * sizeof(float));
+            }
             if (trace_.is_open()) {
                 trace_ << row_sequences[static_cast<std::size_t>(local)] << ' '
                        << row_positions[static_cast<std::size_t>(local)] << ' '
@@ -681,6 +720,9 @@ void EngramGraft::apply(int slot, float* residual, int rows, float rms_eps, cuda
                 const std::int32_t* ids =
                     row_ids_scratch_.data() + static_cast<std::size_t>(local) * n_cols;
                 for (int c = 0; c < n_cols; ++c) { trace_ << ' ' << ids[c]; }
+                const auto& donor = row_donor_ids[static_cast<std::size_t>(local)];
+                trace_ << " | " << donor.size();
+                for (const std::int32_t id : donor) { trace_ << ' ' << id; }
                 trace_ << '\n';
             }
         }

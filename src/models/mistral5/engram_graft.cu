@@ -35,7 +35,8 @@ __device__ __forceinline__ float block_sum(float v, float* red) {
 __global__ void engram_graft_kernel(const float* __restrict__ kv, const float* __restrict__ gate_w,
                                     const float* __restrict__ keep, int width, float rms_eps, float tau,
                                     float alpha, float s0, float s1, float s2, float* __restrict__ streams,
-                                    float* __restrict__ gates) {
+                                    float* __restrict__ gates, float* __restrict__ debug_h,
+                                    float* __restrict__ debug_h_post) {
     const int r     = (int) (blockIdx.x / kEngramStreams);
     const int c     = (int) (blockIdx.x % kEngramStreams);
     if (gates && c == kEngramStreams - 1) { gates[r] = 0.f; }
@@ -50,6 +51,12 @@ __global__ void engram_graft_kernel(const float* __restrict__ kv, const float* _
     const float* val = kvt + (size_t) kEngramStreams * width;
     const float* gw  = gate_w + (size_t) c * width;
     float* x         = streams + ((size_t) r * kEngramStreams + c) * width;
+    if (debug_h && c == kEngramStreams - 1) {
+        for (int i = threadIdx.x; i < width; i += kEngThreads) {
+            debug_h[(size_t) r * width + i] = x[i];
+            if (debug_h_post) { debug_h_post[(size_t) r * width + i] = x[i]; }
+        }
+    }
 
     const int n4 = width >> 2;
     float xx = 0.f, kk = 0.f, xkg = 0.f;
@@ -84,19 +91,27 @@ __global__ void engram_graft_kernel(const float* __restrict__ kv, const float* _
         a.w = fmaf(v.w, scale, a.w);
         reinterpret_cast<float4*>(x)[i] = a;
     }
+    __syncthreads(); // the post dump reads elements other threads wrote
+    if (debug_h_post && c == kEngramStreams - 1) {
+        for (int i = threadIdx.x; i < width; i += kEngThreads) {
+            debug_h_post[(size_t) r * width + i] = x[i];
+        }
+    }
 }
 
 } // namespace
 
 void engram_graft_apply(const float* kv, const float* gate_w, const float* keep, int rows, int width,
                         float rms_eps, float tau, float alpha, float s0, float s1, float s2,
-                        float* streams, float* gates, cudaStream_t stream) {
+                        float* streams, float* gates, float* debug_h, float* debug_h_post,
+                        cudaStream_t stream) {
     if (rows <= 0) { return; }
     if (width <= 0 || (width & 3) != 0) {
         throw std::invalid_argument("mistral5 engram_graft_apply: width must be a positive multiple of 4");
     }
     engram_graft_kernel<<<(unsigned) (rows * kEngramStreams), kEngThreads, 0, stream>>>(
-        kv, gate_w, keep, width, rms_eps, tau, alpha, s0, s1, s2, streams, gates);
+        kv, gate_w, keep, width, rms_eps, tau, alpha, s0, s1, s2, streams, gates, debug_h,
+        debug_h_post);
     if (!stream) { cudaStreamSynchronize(nullptr); }
 }
 

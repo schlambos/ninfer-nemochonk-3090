@@ -164,7 +164,7 @@ private:
     EngramGraftMeta meta_;
     std::shared_ptr<const qwen3_5::frontend::Tokenizer> recipient_;
     std::unique_ptr<qwen3_5::frontend::Tokenizer> donor_;
-    std::string donor_json_, donor_config_;
+    std::string donor_json_, donor_config_, donor_generation_;
     std::unique_ptr<qwen4_exp::NgramTableReader> weights_, scales_;
     std::uint64_t weight_offset_ = 0, scale_offset_ = 0;
     Slot slot_[kEngramMaxSlots];
@@ -177,10 +177,12 @@ private:
 
     // Staging for one tile.
     std::unique_ptr<PinnedHostBuffer> host_rows_, host_keep_;
-    DeviceBuffer dev_rows_, dev_keep_, dev_kv_, dev_gates_;
-    std::vector<float> host_gates_;
+    DeviceBuffer dev_rows_, dev_keep_, dev_kv_, dev_gates_, dev_h_, dev_h_post_;
+    std::vector<float> host_gates_, host_h_, host_h_post_;
     // NINFER_ENGRAM_TRACE=path: one line per applied row (position, keep, gate, row sum, row ids).
     std::ofstream trace_;
+    // NINFER_ENGRAM_TRACE_H=path: per row (int64 position, float keep, float gate, hidden floats).
+    std::ofstream trace_h_;
     std::vector<std::uint64_t> ids_scratch_;
     std::vector<std::uint8_t> raw_weights_, raw_scales_;
     std::vector<std::int32_t> row_ids_scratch_;
@@ -191,9 +193,11 @@ private:
 };
 
 // The injection kernel (donor's `engram_graft_apply`), over kv [rows][(kStreams + 1) * width].
-// `gates` (optional, [rows]) receives each row's thresholded gate of the masked stream.
+// `gates` (optional, [rows]) receives each row's thresholded gate of the masked stream; `debug_h`
+// and `debug_h_post` (optional, [rows][width]) receive that stream's values before and after.
 void engram_graft_apply(const float* kv, const float* gate_w, const float* keep, int rows, int width,
                         float rms_eps, float tau, float alpha, float s0, float s1, float s2,
-                        float* streams, float* gates, cudaStream_t stream);
+                        float* streams, float* gates, float* debug_h, float* debug_h_post,
+                        cudaStream_t stream);
 
 } // namespace ninfer::models::mistral5
