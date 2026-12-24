@@ -514,12 +514,13 @@ __device__ __forceinline__ void gemv_row(const float* __restrict__ w, const floa
     if (k % 4 == 0 && x_stride % 4 == 0) {
         const int quads = k / 4;
         const auto* w4  = reinterpret_cast<const float4*>(wr);
-        // The thread's quads i, i + 256, ... in order, the loads of up to kGemvAhead of them
+        constexpr int kAhead = N <= 2 ? kGemvAhead : (N <= 4 ? 2 : 1);
+        // The thread's quads i, i + 256, ... in order, the loads of up to kAhead of them
         // issued before their products.
-        for (int i = threadIdx.x; i < quads; i += kGemvAhead * kGemvThreads) {
-            float4 wv[kGemvAhead], xv[kGemvAhead][N];
+        for (int i = threadIdx.x; i < quads; i += kAhead * kGemvThreads) {
+            float4 wv[kAhead], xv[kAhead][N];
 #pragma unroll
-            for (int a = 0; a < kGemvAhead; ++a) {
+            for (int a = 0; a < kAhead; ++a) {
                 const int at = i + a * kGemvThreads;
                 if (at >= quads) { continue; }
                 wv[a] = w4[at];
@@ -529,7 +530,7 @@ __device__ __forceinline__ void gemv_row(const float* __restrict__ w, const floa
                 }
             }
 #pragma unroll
-            for (int a = 0; a < kGemvAhead; ++a) {
+            for (int a = 0; a < kAhead; ++a) {
                 if (i + a * kGemvThreads >= quads) { continue; }
 #pragma unroll
                 for (int t = 0; t < N; ++t) { dot[t] += dot4(wv[a], xv[a][t]); }
@@ -609,6 +610,44 @@ __global__ void __launch_bounds__(kGemvThreads)
     if (lane == 0) {
 #pragma unroll
         for (int t = 0; t < N; ++t) { b.out[e][std::int64_t(t) * out_stride + row] = 0.0f + dot[t]; }
+    }
+}
+
+constexpr int kShort64Rows = kGemvThreads / 16; // 16 rows/block (2 rows/warp) for k <= 64
+
+template <int N>
+__global__ void __launch_bounds__(kGemvThreads)
+    gemv_short64_kernel(GemvBatch b, int m, int k, std::int64_t x_stride, std::int64_t out_stride) {
+    ninfer::pdl::arch_enter();
+    const int e      = int(blockIdx.y);
+    const int sub    = int(threadIdx.x & 15);
+    const int row    = int(blockIdx.x) * kShort64Rows + int(threadIdx.x >> 4);
+    const int rquads = k >> 2;
+    __shared__ float4 sx[N][16];
+    const float* x = b.x[e];
+    for (int idx = int(threadIdx.x); idx < N * rquads; idx += kGemvThreads) {
+        const int t = idx / rquads, q = idx % rquads;
+        sx[t][q] = reinterpret_cast<const float4*>(x + std::int64_t(t) * x_stride)[q];
+    }
+    __syncthreads();
+    if (row >= m) { return; }
+    float dot[N] = {};
+    if (sub < rquads) {
+        const float4 wv = reinterpret_cast<const float4*>(b.w[e] + std::int64_t(row) * k)[sub];
+#pragma unroll
+        for (int t = 0; t < N; ++t) { dot[t] += dot4(wv, sx[t][sub]); }
+    }
+    const unsigned mask16 = (threadIdx.x & 16) ? 0xFFFF0000u : 0x0000FFFFu;
+#pragma unroll
+    for (int t = 0; t < N; ++t) {
+        dot[t] = dot[t] + 0.0f; // match o=16 XOR with idle lanes 16..31 (+0.0f)
+#pragma unroll
+        for (int o = 8; o > 0; o >>= 1) { dot[t] += __shfl_xor_sync(mask16, dot[t], o); }
+    }
+    if (sub == 0) {
+        float* out = b.out[e];
+#pragma unroll
+        for (int t = 0; t < N; ++t) { out[std::int64_t(t) * out_stride + row] = 0.0f + dot[t]; }
     }
 }
 
@@ -2772,6 +2811,50 @@ __global__ void situ_q8_kernel(const float* __restrict__ gu, std::int64_t stride
     ops::gguf::quantize_q8_1_value(m, r, p, qs, ds, width);
 }
 
+__global__ void __launch_bounds__(128)
+    situ_q8_f4_kernel(const float* __restrict__ gu, std::int64_t stride, int width,
+                      const float* __restrict__ pair_scale, float gate_cap, float up_cap,
+                      std::int8_t* __restrict__ qs, half2* __restrict__ ds) {
+    ninfer::pdl::arch_enter_glue();
+    const int p  = int(blockIdx.x);
+    const int q  = int(blockIdx.y) * 128 + int(threadIdx.x);
+    const int r0 = 4 * q;
+    if (r0 >= width) { return; }
+    const float s    = pair_scale[p];
+    const float* row = gu + std::int64_t(p) * stride;
+    const float4 gv  = *reinterpret_cast<const float4*>(row + r0);
+    const float4 uv  = *reinterpret_cast<const float4*>(row + width + r0);
+    const auto one   = [&](float g, float u) {
+        return __bfloat162float(__float2bfloat16(
+            situ(ops::silu_detail::mul(g, s), ops::silu_detail::mul(u, s), gate_cap, up_cap)));
+    };
+    float v[4] = {one(gv.x, uv.x), one(gv.y, uv.y), one(gv.z, uv.z), one(gv.w, uv.w)};
+    const unsigned mask8 = 0xFFu << (int(threadIdx.x) & 24);
+    float amax = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+#pragma unroll
+    for (int o = 4; o > 0; o >>= 1) { amax = fmaxf(amax, __shfl_xor_sync(mask8, amax, o)); }
+    float t[4];
+#pragma unroll
+    for (int e = 0; e < 4; ++e) { t[e] = v[e] + __shfl_xor_sync(mask8, v[e], 4); }
+#pragma unroll
+    for (int e = 0; e < 4; ++e) { t[e] += __shfl_xor_sync(mask8, t[e], 2); }
+#pragma unroll
+    for (int e = 0; e < 4; ++e) { t[e] += __shfl_xor_sync(mask8, t[e], 1); }
+    const float sum = (t[0] + t[2]) + (t[1] + t[3]);
+    const float d   = amax / 127.0f;
+    char4 c         = make_char4(0, 0, 0, 0);
+    if (amax != 0.0f) {
+        c = make_char4(static_cast<signed char>(roundf(v[0] / d)),
+                       static_cast<signed char>(roundf(v[1] / d)),
+                       static_cast<signed char>(roundf(v[2] / d)),
+                       static_cast<signed char>(roundf(v[3] / d)));
+    }
+    *reinterpret_cast<char4*>(qs + std::int64_t(p) * width + r0) = c;
+    if ((q & 7) == 0) {
+        ds[std::int64_t(p) * (width / 32) + (q >> 3)] = make_half2(__float2half(d), __float2half(sum));
+    }
+}
+
 // situ_rows_kernel's middles of pair p, values i0 .. i0 + 3, for quantize_moe_glu_activation.
 struct SituMiddle {
     const float* __restrict__ gu;
@@ -2929,6 +3012,18 @@ __global__ void add_rows_kernel(float* h, const float* y, std::int64_t y_stride,
     if (at >= n) { return; }
     const std::int64_t t = at / hidden, c = at % hidden;
     h[at] += y[t * y_stride + c];
+}
+
+__global__ void add_rows_f4_kernel(float* __restrict__ h, const float* __restrict__ y,
+                                   std::int64_t y_stride4, int hidden4, std::int64_t n4) {
+    ninfer::pdl::arch_enter_glue();
+    const std::int64_t at = std::int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (at >= n4) { return; }
+    const std::int64_t t = at / hidden4, c = at % hidden4;
+    auto* h4       = reinterpret_cast<float4*>(h);
+    const auto* y4 = reinterpret_cast<const float4*>(y);
+    const float4 a = h4[at], b = y4[t * y_stride4 + c];
+    h4[at] = make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w);
 }
 
 __global__ void silu_mul_kernel(const float* gu, int width, std::int64_t n, __nv_bfloat16* out) {
@@ -3439,10 +3534,15 @@ void gemm_f32_batch(int m, int n, int k, const GemvBatch& batch, float* split,
         check_launch("f32 tile products");
         return;
     }
-    const bool short_k = k <= 128 && k % 4 == 0 && x_stride % 4 == 0;
+    const bool short_64 = k <= 64 && k % 4 == 0 && x_stride % 4 == 0;
+    const bool short_k  = k <= 128 && k % 4 == 0 && x_stride % 4 == 0;
     const auto launch = [&](auto tokens) {
         constexpr int N = decltype(tokens)::value;
-        if (short_k) {
+        if (short_64) {
+            ninfer::pdl::launch_arch(dim3(blocks_for(m, kShort64Rows), unsigned(batch.count)),
+                                     kGemvThreads, 0, stream, gemv_short64_kernel<N>, batch, m, k,
+                                     x_stride, out_stride);
+        } else if (short_k) {
             ninfer::pdl::launch_arch(dim3(blocks_for(m, kShortRows), unsigned(batch.count)),
                                      kGemvThreads, 0, stream, gemv_short_kernel<N>, batch, m, k,
                                      x_stride, out_stride);
@@ -3808,6 +3908,13 @@ void situ_q8(const float* gu, std::int64_t stride, int pairs, int width, const f
              float gate_cap, float up_cap, std::int8_t* qs, half2* ds, cudaStream_t stream) {
     if (width % 32 != 0) { throw std::invalid_argument("inkling2 situ_q8: whole 32-value groups"); }
     if (pairs <= 0) { return; }
+    if (pairs >= 128 && (stride & 3) == 0 && (reinterpret_cast<std::uintptr_t>(gu) & 15) == 0) {
+        ninfer::pdl::launch_arch(dim3(pairs, blocks_for(width / 4, 128)), 128, 0, stream,
+                                 situ_q8_f4_kernel, gu, stride, width, pair_scale, gate_cap, up_cap,
+                                 qs, ds);
+        check_launch("situ_q8");
+        return;
+    }
     ninfer::pdl::launch_arch(dim3(pairs, blocks_for(width, kSituThreads)), kSituThreads, 0, stream,
                              situ_q8_kernel, gu, stride, width, pair_scale, gate_cap, up_cap, qs,
                              ds);
@@ -3892,6 +3999,15 @@ void add_rows(float* h, const float* y, std::int64_t y_stride, int hidden, int r
               cudaStream_t stream) {
     const std::int64_t n = std::int64_t(rows) * hidden;
     if (n <= 0) { return; }
+    if (n >= 16384 && (hidden & 3) == 0 && (y_stride & 3) == 0 &&
+        (reinterpret_cast<std::uintptr_t>(h) & 15) == 0 &&
+        (reinterpret_cast<std::uintptr_t>(y) & 15) == 0) {
+        const std::int64_t n4 = n >> 2;
+        ninfer::pdl::launch_arch(blocks_for(n4, 256), 256, 0, stream, add_rows_f4_kernel, h, y,
+                                 y_stride >> 2, hidden >> 2, n4);
+        check_launch("add_rows");
+        return;
+    }
     ninfer::pdl::launch_arch(blocks_for(n, 256), 256, 0, stream, add_rows_kernel, h, y, y_stride,
                              hidden, n);
     check_launch("add_rows");
