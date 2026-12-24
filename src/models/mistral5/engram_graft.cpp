@@ -586,6 +586,8 @@ void EngramGraft::begin_call(std::span<const std::int32_t> tokens, std::span<con
 }
 
 void EngramGraft::end_call() noexcept {
+    if (trace_.is_open()) { trace_.flush(); }
+    if (trace_h_.is_open()) { trace_h_.flush(); }
     call_open_   = false;
     call_tokens_ = {};
     call_segs_.clear();
