@@ -142,25 +142,44 @@ __device__ __forceinline__ void bf16_general_gemv_row(const __nv_bfloat16* __res
         for (int i = 0; i < kGemvFlight; ++i) {
             wv[i] = first + 32 * i < vectors ? __ldg(w + first + 32 * i) : uint4{};
         }
-        float wf[kGemvFlight][8];
+        if constexpr (T <= 2) {
+            float wf[kGemvFlight][8];
 #pragma unroll
-        for (int i = 0; i < kGemvFlight; ++i) { unpack_bf16x8(wv[i], wf[i]); }
+            for (int i = 0; i < kGemvFlight; ++i) { unpack_bf16x8(wv[i], wf[i]); }
 #pragma unroll
-        for (int t = 0; t < T; ++t) {
-            const auto* xt =
-                reinterpret_cast<const uint4*>(x + static_cast<std::int64_t>(t) * K) + first;
-            uint4 xv[kGemvFlight];
+            for (int t = 0; t < T; ++t) {
+                const auto* xt =
+                    reinterpret_cast<const uint4*>(x + static_cast<std::int64_t>(t) * K) + first;
+                uint4 xv[kGemvFlight];
 #pragma unroll
-            for (int i = 0; i < kGemvFlight; ++i) {
-                xv[i] = first + 32 * i < vectors ? xt[32 * i] : uint4{};
+                for (int i = 0; i < kGemvFlight; ++i) {
+                    xv[i] = first + 32 * i < vectors ? xt[32 * i] : uint4{};
+                }
+#pragma unroll
+                for (int i = 0; i < kGemvFlight; ++i) {
+                    if (first + 32 * i >= vectors) { break; }
+                    float xf[8];
+                    unpack_bf16x8(xv[i], xf);
+#pragma unroll
+                    for (int e = 0; e < 8; ++e) { acc[t] = fmaf(wf[i][e], xf[e], acc[t]); }
+                }
             }
+        } else {
 #pragma unroll
             for (int i = 0; i < kGemvFlight; ++i) {
                 if (first + 32 * i >= vectors) { break; }
-                float xf[8];
-                unpack_bf16x8(xv[i], xf);
+                float wf[8];
+                unpack_bf16x8(wv[i], wf);
+                const std::int32_t off = first + 32 * i;
 #pragma unroll
-                for (int e = 0; e < 8; ++e) { acc[t] = fmaf(wf[i][e], xf[e], acc[t]); }
+                for (int t = 0; t < T; ++t) {
+                    const uint4 xv =
+                        __ldg(reinterpret_cast<const uint4*>(x + static_cast<std::int64_t>(t) * K) + off);
+                    float xf[8];
+                    unpack_bf16x8(xv, xf);
+#pragma unroll
+                    for (int e = 0; e < 8; ++e) { acc[t] = fmaf(wf[e], xf[e], acc[t]); }
+                }
             }
         }
     }
@@ -183,12 +202,12 @@ __device__ __forceinline__ void store_gemv_row(Out* out, std::int32_t stride, st
     }
 }
 
-template <int T, class Out>
-__global__ void __launch_bounds__(kGemvWarps * 32)
+template <int T, class Out, int Warps = kGemvWarps>
+__global__ void __launch_bounds__(Warps * 32)
     bf16_general_gemv_kernel(const __nv_bfloat16* __restrict__ x,
                              const __nv_bfloat16* __restrict__ weight,
                              Out* __restrict__ out, std::int32_t N, std::int32_t K) {
-    const std::int32_t row  = static_cast<std::int32_t>(blockIdx.x) * kGemvWarps +
+    const std::int32_t row  = static_cast<std::int32_t>(blockIdx.x) * Warps +
                               static_cast<std::int32_t>(threadIdx.x >> 5);
     const std::int32_t lane = static_cast<std::int32_t>(threadIdx.x & 31);
     if (row >= N) { return; }
@@ -211,8 +230,8 @@ struct GemvProducts {
     std::int32_t count;
 };
 
-template <int T>
-__global__ void __launch_bounds__(kGemvWarps * 32)
+template <int T, int Warps = kGemvWarps>
+__global__ void __launch_bounds__(Warps * 32)
     bf16_general_gemv_together_kernel(const __nv_bfloat16* __restrict__ x,
                                       const GemvProducts products, std::int32_t K) {
     // The block's product, its fields read at compile-time indices: an index known only at run
@@ -229,7 +248,7 @@ __global__ void __launch_bounds__(kGemvWarps * 32)
             first_block = products.first_block[i];
         }
     }
-    const std::int32_t row = (block - first_block) * kGemvWarps +
+    const std::int32_t row = (block - first_block) * Warps +
                              static_cast<std::int32_t>(threadIdx.x >> 5);
     const std::int32_t lane = static_cast<std::int32_t>(threadIdx.x & 31);
     if (row >= n) { return; }
