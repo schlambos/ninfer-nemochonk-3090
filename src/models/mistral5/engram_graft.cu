@@ -115,4 +115,208 @@ void engram_graft_apply(const float* kv, const float* gate_w, const float* keep,
     if (!stream) { cudaStreamSynchronize(nullptr); }
 }
 
+
+// ---------------------------------------------------------------------------
+// CUDA-graph graft kernels (this sprint, engine work): GPU hash, VRAM-cache
+// gather/dequant and cache fill. No donor ships a graph-safe CUDA version for
+// this engine; the maths below replicates the CPU oracle bit-for-bit (the
+// host float_to_half algorithm, the rolling XOR-multiply-prime hash and the
+// SplitMix64 bucket shuffle are copied exactly, integer op for integer op).
+// ---------------------------------------------------------------------------
+namespace {
+
+__device__ __forceinline__ std::uint16_t half_from_float_dev(float value) {
+    const std::uint32_t x = __float_as_uint(value);
+    const std::uint32_t sign = (x & 0x80000000U) >> 16;
+    int exponent             = int((x >> 23) & 0xffU) - 127 + 15;
+    std::uint32_t mantissa   = x & 0x7fffffU;
+    if (exponent >= 31) { return std::uint16_t(sign | 0x7c00U); }
+    if (exponent <= 0) {
+        if (exponent < -10) { return std::uint16_t(sign); }
+        mantissa |= 0x800000U;
+        const std::uint32_t shift = std::uint32_t(14 - exponent);
+        const std::uint32_t add   = ((1U << (shift - 1)) - 1U) + ((mantissa >> shift) & 1U);
+        return std::uint16_t(sign | ((mantissa + add) >> shift));
+    }
+    const std::uint32_t add = 0xfffU + ((mantissa >> 13) & 1U);
+    return std::uint16_t(sign | (std::uint32_t(exponent) << 10) | ((mantissa + add) >> 13));
+}
+
+__device__ __forceinline__ float e8m0_scale_dev(std::uint8_t u) {
+    if (u == 0 || u == 255) { return 0.0F; }
+    return ldexpf(1.0F, int(u) - 127);
+}
+
+__device__ __forceinline__ std::uint32_t cache_slot_dev(std::int32_t row, std::uint32_t slots) {
+    const std::uint32_t h = std::uint32_t(row) * 2654435761U;
+    return std::uint32_t((std::uint64_t(h) * slots) >> 32);
+}
+
+__device__ __forceinline__ std::int32_t shuffle_dev(std::int32_t row_id, std::uint32_t offset,
+                                                    std::uint32_t prime, std::uint64_t seed,
+                                                    int slot, int col) {
+    if (prime <= 1U) { return row_id; }
+    const std::uint64_t r = std::uint64_t(std::uint32_t(row_id) - offset);
+    std::uint64_t x = r + 0x9E3779B97F4A7C15ULL *
+                              (seed * 64ULL + std::uint64_t(std::uint32_t(slot)) * 24ULL +
+                               std::uint64_t(std::uint32_t(col)) + 1ULL);
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
+    x ^= x >> 31;
+    return std::int32_t(offset + std::uint32_t(x % std::uint64_t(prime)));
+}
+
+// One thread per row: the rolling hash is sequential in the gram order, exactly as on host.
+__global__ void engram_hash_kernel(const std::int32_t* __restrict__ suffix,
+                                   const float* __restrict__ keep,
+                                   const std::int32_t* __restrict__ token_map, int token_map_size,
+                                   const std::uint64_t* __restrict__ mult,
+                                   const std::uint32_t* __restrict__ primes,
+                                   const std::uint32_t* __restrict__ offsets, std::int32_t pad,
+                                   int shuffled, std::uint64_t seed, int slot,
+                                   std::int32_t* __restrict__ out_rows) {
+    const int r = int(blockIdx.x * blockDim.x + threadIdx.x);
+    if (keep && keep[r] == 0.0F) {
+        for (int c = 0; c < 24; ++c) { out_rows[r * 24 + c] = -1; }
+        return;
+    }
+    const auto cid = [&](std::int32_t id) -> std::int32_t {
+        if (id < 0 || id >= token_map_size) { return -1; }
+        return token_map[id];
+    };
+    std::uint64_t toks[4];
+    bool blocked = false;
+    for (int t = 0; t < 4; ++t) {
+        const std::int32_t c = cid(suffix[r * 4 + t]); // suffix is newest-first
+        blocked              = blocked || (c < 0);
+        toks[t]              = std::uint64_t(blocked ? pad : c);
+    }
+    std::uint64_t rolling = toks[0] * mult[0];
+    for (int o = 1; o < 4; ++o) {
+        rolling ^= toks[o] * mult[o];
+        for (int h = 0; h < 8; ++h) {
+            const int col          = (o - 1) * 8 + h;
+            const std::uint32_t pr = primes[col];
+            std::int32_t rid       = std::int32_t((pr ? std::uint32_t(rolling % std::uint64_t(pr)) : 0U) +
+                                                  offsets[col]);
+            if (shuffled) { rid = shuffle_dev(rid, offsets[col], pr, seed, slot, col); }
+            out_rows[r * 24 + col] = rid;
+        }
+    }
+}
+
+// One block per (row, column): 256 threads dequantise one table row from the cache.
+__global__ void engram_gather_kernel(const std::uint8_t* __restrict__ cache_data,
+                                     const std::int32_t* __restrict__ cache_tags, std::uint32_t slots,
+                                     const std::int32_t* __restrict__ row_ids,
+                                     const float* __restrict__ keep, const float* __restrict__ lut,
+                                     std::uint32_t n_rows, int n_cols,
+                                     std::uint16_t* __restrict__ out_rows,
+                                     std::uint32_t* __restrict__ miss_count,
+                                     std::int32_t* __restrict__ miss_list, int miss_capacity) {
+    const int pair  = int(blockIdx.x);
+    const int r     = pair / n_cols;
+    const int c     = pair % n_cols;
+    const int j     = int(threadIdx.x); // 0..255 = head_dim
+    std::uint16_t* out = out_rows + (std::size_t(r) * n_cols + c) * 256 + j;
+    const std::int32_t row_id = row_ids[r * n_cols + c];
+    if ((keep && keep[r] == 0.0F) || row_id < 0 || std::uint32_t(row_id) >= n_rows) {
+        *out = 0;
+        return;
+    }
+    const std::uint32_t slot = cache_slot_dev(row_id, slots);
+    if (cache_tags[slot] != row_id) {
+        *out = 0;
+        if (j == 0) {
+            const std::uint32_t at = atomicAdd(miss_count, 1U);
+            if (int(at) < miss_capacity) {
+                miss_list[at] = row_id;
+                miss_list[miss_capacity + int(at)] = r * n_cols + c;
+            }
+        }
+        return;
+    }
+    const std::uint8_t* raw   = cache_data + std::size_t(slot) * 264;
+    const float scale         = e8m0_scale_dev(raw[256 + (j >> 5)]);
+    *out                      = half_from_float_dev(lut[raw[j]] * scale);
+}
+
+__global__ void engram_fill_kernel(const std::uint8_t* __restrict__ codes,
+                                   const std::uint8_t* __restrict__ scales,
+                                   const std::int32_t* __restrict__ row_ids, int head_dim,
+                                   std::uint8_t* __restrict__ cache_data,
+                                   std::int32_t* __restrict__ cache_tags, std::uint32_t slots) {
+    const int i   = int(blockIdx.x);
+    const int j   = int(threadIdx.x);
+    const std::int32_t row_id = row_ids[i];
+    if (row_id < 0) { return; }
+    const std::uint32_t slot = cache_slot_dev(row_id, slots);
+    std::uint8_t* raw        = cache_data + std::size_t(slot) * 264;
+    raw[j]                   = codes[std::size_t(i) * head_dim + j];
+    if (j < head_dim / 32) { raw[256 + j] = scales[std::size_t(i) * (head_dim / 32) + j]; }
+    __threadfence();
+    __syncthreads();
+    if (j == 0) { cache_tags[slot] = row_id; }
+}
+
+__global__ void engram_cache_row_kernel(const std::uint8_t* __restrict__ cache_data,
+                                        const std::int32_t* __restrict__ cache_tags,
+                                        std::uint32_t slots, std::int32_t row_id,
+                                        const float* __restrict__ lut,
+                                        std::uint16_t* __restrict__ out_bits,
+                                        std::uint32_t* __restrict__ miss_count) {
+    const int j = int(threadIdx.x);
+    const std::uint32_t slot = cache_slot_dev(row_id, slots);
+    if (cache_tags[slot] != row_id) {
+        out_bits[j] = 0;
+        if (j == 0) { *miss_count = 1U; }
+        return;
+    }
+    if (j == 0) { *miss_count = 0U; }
+    const std::uint8_t* raw = cache_data + std::size_t(slot) * 264;
+    const float scale       = e8m0_scale_dev(raw[256 + (j >> 5)]);
+    out_bits[j]             = half_from_float_dev(lut[raw[j]] * scale);
+}
+
+} // namespace
+
+void engram_hash_gpu(const std::int32_t* suffix, const float* keep, const std::int32_t* token_map,
+                     int token_map_size, const std::uint64_t* mult, const std::uint32_t* primes,
+                     const std::uint32_t* offsets, std::int32_t pad, int shuffled,
+                     std::uint64_t seed, int slot, int rows, std::int32_t* out_rows,
+                     cudaStream_t stream) {
+    if (rows <= 0) { return; }
+    engram_hash_kernel<<<(unsigned)rows, 1, 0, stream>>>(suffix, keep, token_map, token_map_size,
+                                                         mult, primes, offsets, pad, shuffled, seed,
+                                                         slot, out_rows);
+}
+
+void engram_gather_gpu(const std::uint8_t* cache_data, const std::int32_t* cache_tags,
+                       std::uint32_t slots, const std::int32_t* row_ids, const float* keep,
+                       const float* lut, std::uint32_t n_rows, int rows, int n_cols, int head_dim,
+                       std::uint16_t* out_rows, std::uint32_t* miss_count, std::int32_t* miss_list,
+                       int miss_capacity, cudaStream_t stream) {
+    if (rows <= 0) { return; }
+    if (head_dim != 256) { throw std::invalid_argument("engram gather: head_dim must be 256"); }
+    engram_gather_kernel<<<(unsigned)(rows * n_cols), 256, 0, stream>>>(
+        cache_data, cache_tags, slots, row_ids, keep, lut, n_rows, n_cols, out_rows, miss_count,
+        miss_list, miss_capacity);
+}
+
+void engram_fill_gpu(const std::uint8_t* codes, const std::uint8_t* scales,
+                     const std::int32_t* row_ids, int count, int head_dim, std::uint8_t* cache_data,
+                     std::int32_t* cache_tags, std::uint32_t slots, cudaStream_t stream) {
+    if (count <= 0) { return; }
+    engram_fill_kernel<<<(unsigned)count, 256, 0, stream>>>(codes, scales, row_ids, head_dim,
+                                                            cache_data, cache_tags, slots);
+}
+
+void engram_cache_row_gpu(const std::uint8_t* cache_data, const std::int32_t* cache_tags,
+                          std::uint32_t slots, std::int32_t row_id, const float* lut, int head_dim,
+                          std::uint16_t* out_bits, std::uint32_t* miss_count, cudaStream_t stream) {
+    if (head_dim != 256) { throw std::invalid_argument("engram cache row: head_dim must be 256"); }
+    engram_cache_row_kernel<<<1, 256, 0, stream>>>(cache_data, cache_tags, slots, row_id, lut,
+                                                   out_bits, miss_count);
+}
+
 } // namespace ninfer::models::mistral5

@@ -29,12 +29,17 @@
 #include <cublas_v2.h>
 #include <cuda_runtime.h>
 
+#include <array>
+#include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace ninfer::models::mistral5 {
@@ -62,6 +67,9 @@ struct EngramGraftSpec {
     std::uint64_t shuffle_seed          = 20260405ULL;
     std::uint64_t cache_rows            = 1ULL << 20;
     std::uint64_t ram_mib               = 0; // rows cached in RAM by the reader (0: none)
+    // Bounded VRAM row cache (CUDA sprint): table rows held on device, keyed by row id.
+    // 0 keeps the default. Budget cap is 512 MiB; the default uses ~320 MiB on the 3090.
+    std::uint64_t cache_slots           = 0;
 };
 
 // Donor hash geometry (`ds41_engram_meta.json` + `ds41_token_map.bin`).
@@ -101,6 +109,26 @@ struct EngramSeg {
 void engram_hash_donor_ids(const EngramGraftMeta& meta, int slot, const std::int32_t* ds_ids, int n_ds,
                            EngramGraftMode mode, std::uint64_t shuffle_seed, std::int32_t* out_rows);
 
+// FP32 -> FP16 (round-to-nearest-even), the exact conversion the eager oracle stages rows with.
+[[nodiscard]] std::uint16_t engram_float_to_half(float value);
+// Direct-mapped VRAM cache slot of a table row (multiplicative hash, Lemire reduction).
+[[nodiscard]] inline std::uint32_t engram_cache_slot(std::int32_t row, std::uint32_t slots) {
+    const std::uint32_t h = static_cast<std::uint32_t>(row) * 2654435761U;
+    return static_cast<std::uint32_t>((static_cast<std::uint64_t>(h) * slots) >> 32);
+}
+
+// Counters of the CUDA-graph graft path (atomics; read via EngramGraft::stats()).
+struct EngramGraftStats {
+    std::uint64_t bridge_ns = 0, bridge_calls = 0;
+    std::uint64_t hash_ns = 0, hash_calls = 0;
+    std::uint64_t fetch_ns = 0, fetch_rows = 0, fetch_calls = 0;
+    std::uint64_t gather_ns = 0, gather_calls = 0;
+    std::uint64_t cache_hits = 0, cache_misses = 0, cache_evictions = 0, direct_rows = 0;
+    std::uint64_t graph_prepares = 0, eager_prepares = 0, gather_recoveries = 0;
+    std::uint64_t prep_thread_posts = 0;
+    std::uint64_t rows_requested = 0;
+};
+
 class EngramGraft {
 public:
     // Loads the manifest, both tokenizers, the donor table readers and the adapter weights on the
@@ -133,6 +161,31 @@ public:
     // Injects slot `slot` into `residual` ([rows][3][hidden] FP32) before the layer runs.
     void apply(int slot, float* residual, int rows, float rms_eps, cudaStream_t stream);
 
+    // CUDA-graph decode path: prepares the current call's rows into the fixed device buffers
+    // the captured graph reads (dev rows/keep), on the graft side stream, overlapped with the
+    // main stream's in-flight work by the prep service thread; records the ready event and makes
+    // `stream` wait for it. No host synchronisation on `stream`. Call between begin_call and the
+    // graph launch; graph_prepared() then holds until end_call.
+    bool prepare_graph(cudaStream_t stream);
+    [[nodiscard]] bool graph_prepared() const noexcept { return graph_prepared_; }
+    // Records that `stream` has consumed the fixed buffers (graph launch or eager projection),
+    // so the next preparation may overwrite them. Called by the executor after a graph launch.
+    void note_launch(cudaStream_t stream);
+    [[nodiscard]] EngramGraftStats stats() const;
+    [[nodiscard]] std::uint64_t cache_bytes() const noexcept { return cache_bytes_; }
+    [[nodiscard]] std::uint32_t cache_slots() const noexcept { return cache_slots_; }
+
+    // Unit-test surface for the GPU path: hash of one donor window on device, one position's
+    // gathered row through hash/cache/gather, and single table rows direct vs through the cache.
+    [[nodiscard]] bool hash_gpu_ids(int slot, std::span<const std::int32_t> donor_ids,
+                                    EngramGraftMode mode, std::uint64_t seed,
+                                    std::int32_t* out_rows);
+    [[nodiscard]] bool fetch_row_prepared(int slot, std::int64_t position,
+                                          std::span<const std::int32_t> call_tokens, std::int64_t pos0,
+                                          std::uint16_t* out_row_bits, bool& dead);
+    [[nodiscard]] bool read_table_row_direct(std::int32_t row_id, float* out_row);
+    [[nodiscard]] bool read_table_row_cached(std::int32_t row_id, std::uint16_t* out_row_bits);
+
     // Unit-test surface: the row ids and the gathered row of one position, without a device.
     [[nodiscard]] bool bridge_rows(std::uint32_t sequence, std::int64_t position,
                                    std::span<const std::int32_t> call_tokens, std::int64_t pos0,
@@ -163,6 +216,25 @@ private:
                                         std::span<const std::int32_t> call_tokens,
                                         std::int64_t pos0) const;
 
+    // One call row bridged for staging: donor suffix (newest first) and liveness.
+    struct RowPrep {
+        bool dead = true;
+        std::array<std::int32_t, 4> suffix{{-1, -1, -1, -1}};
+        std::int64_t position = -1;
+        std::uint32_t sequence = 0;
+        std::vector<std::int32_t> donor_ids; // trace only
+    };
+    [[nodiscard]] std::vector<RowPrep> bridge_tile(int t0, int tn);
+    // Hash -> cache fill -> gather for bridged rows into the fixed dev rows/keep buffers.
+    // When `main_stream` is non-null the ready event is recorded and the stream waits for it;
+    // otherwise the graft stream is synchronised before returning (test/eager-tile use).
+    void stage_prepared(int slot, const std::vector<RowPrep>& preps, cudaStream_t main_stream);
+    void enqueue_projection(int slot, int tn, float* residual, float rms_eps, cudaStream_t stream,
+                            bool debug_h);
+    [[nodiscard]] bool read_table_row(int row_id, float* out_row);
+    [[nodiscard]] bool read_table_raw(int row_id, std::uint8_t* codes, std::uint8_t* scales);
+    void prep_thread_main();
+
     EngramGraftSpec spec_;
     EngramGraftMeta meta_;
     std::shared_ptr<const qwen3_5::frontend::Tokenizer> recipient_;
@@ -170,6 +242,7 @@ private:
     std::string donor_json_, donor_config_, donor_generation_;
     std::unique_ptr<qwen4_exp::NgramTableReader> weights_, scales_;
     std::uint64_t weight_offset_ = 0, scale_offset_ = 0;
+    int table_fd_ = -1; // direct pread descriptor for small miss batches (same file/offsets)
     Slot slot_[kEngramMaxSlots];
     cublasHandle_t blas_ = nullptr;
 
@@ -181,6 +254,45 @@ private:
     // Staging for one tile.
     std::unique_ptr<PinnedHostBuffer> host_rows_, host_keep_;
     DeviceBuffer dev_rows_, dev_keep_, dev_kv_, dev_gates_, dev_h_, dev_h_post_;
+    // Fixed-address graph staging (allocated once, never moved): donor suffixes, hashed row
+    // ids, hash constants, the bounded VRAM row cache and its pinned side-stream staging.
+    DeviceBuffer dev_suffix_, dev_row_ids_, dev_token_map_, dev_mult_, dev_primes_, dev_offsets_;
+    DeviceBuffer dev_lut_, dev_miss_count_, dev_miss_list_, dev_miss_ids_;
+    DeviceBuffer dev_codes_stage_, dev_scales_stage_, cache_data_, cache_tags_;
+    std::unique_ptr<PinnedHostBuffer> host_suffix_, host_row_ids_, host_codes_stage_,
+        host_scales_stage_, host_miss_count_;
+    std::vector<std::int32_t> host_cache_tags_; // host mirror of cache_tags_ (-1: empty)
+    std::uint32_t cache_slots_ = 0;
+    std::uint64_t cache_bytes_ = 0;
+    cudaStream_t graft_stream_ = nullptr;
+    cudaEvent_t prep_done_ = nullptr, main_done_ = nullptr, gates_done_ = nullptr;
+    bool main_done_recorded_ = false;
+    int device_index_ = 0;
+    bool graph_prepared_ = false;
+    // Prep service thread (ExpertDelivery service pattern): bridges/hashes/fetches/gathers for
+    // graph decode while the caller's stream keeps working. Depth one, waited before launch.
+    std::thread prep_thread_;
+    std::mutex prep_mu_;
+    std::condition_variable prep_cv_;
+    bool prep_stop_ = false, prep_pending_ = false, prep_done_flag_ = false;
+    int prep_slot_ = -1;
+    cudaStream_t prep_stream_ = nullptr;
+    std::exception_ptr prep_error_;
+    bool prep_disabled_ = false;
+    // Lazy gate-fire accounting (gates copied async, counted when the copy lands).
+    std::unique_ptr<PinnedHostBuffer> host_gates_pinned_;
+    bool gates_pending_ = false;
+    int gates_pending_rows_ = 0;
+    // Trace scratch kept across a tile (positions/sequences/row ids for the text trace).
+    std::vector<RowPrep> trace_preps_;
+    std::vector<std::int32_t> trace_row_ids_;
+    // Monotonic counters (prep thread and caller both update).
+    std::atomic<std::uint64_t> c_bridge_ns_{0}, c_bridge_calls_{0}, c_hash_ns_{0}, c_hash_calls_{0};
+    std::atomic<std::uint64_t> c_fetch_ns_{0}, c_fetch_rows_{0}, c_fetch_calls_{0};
+    std::atomic<std::uint64_t> c_gather_ns_{0}, c_gather_calls_{0};
+    std::atomic<std::uint64_t> c_cache_hits_{0}, c_cache_misses_{0}, c_cache_evictions_{0};
+    std::atomic<std::uint64_t> c_direct_rows_{0}, c_recoveries_{0}, c_rows_requested_{0};
+    std::atomic<std::uint64_t> c_graph_prepares_{0}, c_eager_prepares_{0}, c_prep_posts_{0};
     std::vector<float> host_gates_, host_h_, host_h_post_;
     // NINFER_ENGRAM_TRACE=path: one line per applied row (position, keep, gate, row sum, row ids).
     std::ofstream trace_;
@@ -202,5 +314,28 @@ void engram_graft_apply(const float* kv, const float* gate_w, const float* keep,
                         float rms_eps, float tau, float alpha, float s0, float s1, float s2,
                         float* streams, float* gates, float* debug_h, float* debug_h_post,
                         cudaStream_t stream);
+
+// GPU hash: suffix [rows][4] donor ids, newest first (-1: absent) -> row ids [rows][n_cols].
+// Bit-identical to engram_hash_donor_ids over the same donor window (tested head by head).
+void engram_hash_gpu(const std::int32_t* suffix, const float* keep, const std::int32_t* token_map,
+                     int token_map_size, const std::uint64_t* mult, const std::uint32_t* primes,
+                     const std::uint32_t* offsets, std::int32_t pad, int shuffled,
+                     std::uint64_t seed, int slot, int rows, std::int32_t* out_rows,
+                     cudaStream_t stream);
+// GPU gather/dequant from the VRAM row cache into FP16 rows [rows][row_dim]; tag misses are
+// zeroed and appended to the miss list (count first) for host recovery.
+void engram_gather_gpu(const std::uint8_t* cache_data, const std::int32_t* cache_tags,
+                       std::uint32_t slots, const std::int32_t* row_ids, const float* keep,
+                       const float* lut, std::uint32_t n_rows, int rows, int n_cols, int head_dim,
+                       std::uint16_t* out_rows, std::uint32_t* miss_count, std::int32_t* miss_list,
+                       int miss_capacity, cudaStream_t stream);
+// Cache fill: staged raw rows (codes [count][head_dim], scales [count][head_dim/32]) -> cache.
+void engram_fill_gpu(const std::uint8_t* codes, const std::uint8_t* scales,
+                     const std::int32_t* row_ids, int count, int head_dim, std::uint8_t* cache_data,
+                     std::int32_t* cache_tags, std::uint32_t slots, cudaStream_t stream);
+// One cached table row dequantised to FP16 bits [head_dim] (cache verification surface).
+void engram_cache_row_gpu(const std::uint8_t* cache_data, const std::int32_t* cache_tags,
+                          std::uint32_t slots, std::int32_t row_id, const float* lut, int head_dim,
+                          std::uint16_t* out_bits, std::uint32_t* miss_count, cudaStream_t stream);
 
 } // namespace ninfer::models::mistral5

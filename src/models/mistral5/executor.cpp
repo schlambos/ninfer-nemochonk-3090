@@ -2042,10 +2042,19 @@ struct Executor::Impl {
                         .count()),
                 std::memory_order_relaxed);
         }
-        if (!graft && slot == 0 && !staged && !first && rows == input.size() &&
-            input.size() <= graphs.size() &&
-            (n == 1 || (verifies && !seq.trail_offset)) && seq.next_image == seq.items.size()) {
+        // Grafted decode/verify runs under the same captured graphs: prepare_graph stages the
+        // call's rows into the fixed buffers on the graft side stream (prep service thread,
+        // overlapped with this stream's in-flight work) and makes this stream wait only on an
+        // event - no host synchronisation - before the replay. Widths beyond the captured set
+        // (and packed calls) stay on the eager tile path in run()/apply.
+        const bool graph_call = slot == 0 && !staged && !first && rows == input.size() &&
+                                input.size() <= graphs.size() &&
+                                (n == 1 || (verifies && !seq.trail_offset)) &&
+                                seq.next_image == seq.items.size();
+        const bool graft_ready = graft && graph_call && graft->prepare_graph(stream);
+        if (graph_call && (!graft || graft_ready)) {
             graphs[n - 1].launch(stream);
+            if (graft) { graft->note_launch(stream); }
             if (time_decode) {
                 const auto t_launch1 = SteadyClock::now();
                 stat_graph_launch_ns.fetch_add(
@@ -2304,7 +2313,9 @@ void Executor::warm_up() {
                          p.stream);
     CUDA_CHECK(ninfer::wait_for_stream(p.stream));
     for (std::uint32_t i = 0; i < options().sequences; ++i) { reset(i); }
-    if (options().cuda_graphs && !p.graft) {
+    // With the graft the captured body includes its projection+injection over the fixed
+    // staging buffers (EngramGraft::apply detects capture); prepare_graph fills them per replay.
+    if (options().cuda_graphs) {
         CUDA_CHECK(ninfer::wait_for_stream(p.stream));
         const auto record = [&](auto&& body) {
             DecodeGraphDefinition definition;
@@ -2457,7 +2468,12 @@ void Executor::decode(Indices slots, Tokens input) {
 
 bool Executor::can_decode_chained(std::uint32_t slot) const noexcept {
     const auto& p = *impl_;
-    if (p.graft) { return false; } // grafted decode is eager: the rows are staged per token
+    if (p.graft) {
+        // Graft + device-chained decode do not compose: the bridge retokenises the sampled
+        // token on host, but a chained step never surfaces that token to the host. Grafted
+        // sequences take the host-token decode/verify paths instead (graphs included).
+        return false;
+    }
     if (slot != 0 || slot >= p.sequences.size() || p.model.rows != nullptr ||
         p.model.mtp.has_value() || p.graphs.empty() || p.verification_trail.p == nullptr ||
         p.verification_trail.lent_bytes != 0 || p.span_held) {
