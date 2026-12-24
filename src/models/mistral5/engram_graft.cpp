@@ -77,6 +77,54 @@ float e8m0_to_float(std::uint8_t u) {
     return std::ldexp(1.0F, static_cast<int>(u) - 127);
 }
 
+// A window assembled from recipient token pieces may begin or end inside a UTF-8 code point
+// when its first or current token is a byte fragment. Basalt's bridge_token_rows treats any
+// unencodable window as dead and moves on; validate here so only invalid UTF-8 is handled locally
+// and genuine donor-tokenizer failures still propagate.
+bool valid_utf8(std::string_view text) {
+    const auto continuation = [&](std::size_t i) {
+        return i < text.size() && (static_cast<unsigned char>(text[i]) & 0xC0U) == 0x80U;
+    };
+    for (std::size_t i = 0; i < text.size();) {
+        const auto c = static_cast<unsigned char>(text[i]);
+        if (c < 0x80U) {
+            ++i;
+            continue;
+        }
+        if (c >= 0xC2U && c <= 0xDFU) {
+            if (!continuation(i + 1)) { return false; }
+            i += 2;
+            continue;
+        }
+        if (c >= 0xE0U && c <= 0xEFU) {
+            if (i + 2 >= text.size() || !continuation(i + 2)) { return false; }
+            const auto c1 = static_cast<unsigned char>(text[i + 1]);
+            if ((c == 0xE0U && (c1 < 0xA0U || c1 > 0xBFU)) ||
+                (c == 0xEDU && (c1 < 0x80U || c1 > 0x9FU)) ||
+                (c != 0xE0U && c != 0xEDU && (c1 & 0xC0U) != 0x80U)) {
+                return false;
+            }
+            i += 3;
+            continue;
+        }
+        if (c >= 0xF0U && c <= 0xF4U) {
+            if (i + 3 >= text.size() || !continuation(i + 2) || !continuation(i + 3)) {
+                return false;
+            }
+            const auto c1 = static_cast<unsigned char>(text[i + 1]);
+            if ((c == 0xF0U && (c1 < 0x90U || c1 > 0xBFU)) ||
+                (c == 0xF4U && (c1 < 0x80U || c1 > 0x8FU)) ||
+                (c != 0xF0U && c != 0xF4U && (c1 & 0xC0U) != 0x80U)) {
+                return false;
+            }
+            i += 4;
+            continue;
+        }
+        return false;
+    }
+    return true;
+}
+
 std::uint16_t float_to_half(float value) {
     std::uint32_t x = 0;
     std::memcpy(&x, &value, sizeof(x));
@@ -509,6 +557,9 @@ bool EngramGraft::bridge(std::uint32_t sequence, std::int64_t position,
         ++count;
     }
     if (bytes.empty()) { return false; }
+    // Incomplete UTF-8 at either window boundary makes this position dead; the bytes stay in
+    // the recipient token history so the next token can complete the character.
+    if (!valid_utf8(bytes)) { return false; }
     qwen3_5::frontend::EncodeOptions options;
     options.parse_added_tokens = false;
     const auto ids              = donor_->encode(bytes, options);
