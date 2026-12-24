@@ -176,7 +176,9 @@ std::vector<std::string> read_new_lines(const std::filesystem::path& path, std::
     std::vector<std::string> lines;
     std::istringstream in(chunk);
     std::string line;
-    while (std::getline(in, line)) { lines.push_back(line); }
+    while (std::getline(in, line)) {
+        if (!line.empty() && line[0] != '#') { lines.push_back(line); }
+    }
     return lines;
 }
 
