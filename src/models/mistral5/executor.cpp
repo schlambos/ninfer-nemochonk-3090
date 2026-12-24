@@ -1862,7 +1862,12 @@ struct Executor::Impl {
             const Layer& l = model.layers[index];
             if (graft) {
                 const int slot = graft->slot_for_layer(int(index));
-                if (slot >= 0) { graft->apply(slot, residual, n, 1e-5F, stream); }
+                if (slot >= 0) {
+                    // Basalt flushes the previous layer's pending residual write before the graft.
+                    // Without this the gate reads s2 before the preceding MLP result lands.
+                    if (pending.connection) { connect(residual, {}, n); }
+                    graft->apply(slot, residual, n, 1e-5F, stream);
+                }
             }
             decoded.clear();
             decoded_end = 0;
