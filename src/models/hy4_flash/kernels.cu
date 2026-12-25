@@ -321,6 +321,37 @@ __global__ void ihc_pre_norm_kernel(const float* __restrict__ h, const float* __
     }
 }
 
+
+// Fused add(a, b) + RMSNorm(norm_w, eps) + iHC post update into h[T][S][H].
+// Adapted from chonk.cpp hy4-ops.cu (hy4_ihc_post_fused_f32_kernel, MIT).
+__global__ void moe_post_ihc_fused_kernel(float* __restrict__ h, const float* __restrict__ a,
+                                          const float* __restrict__ b,
+                                          const float* __restrict__ norm_w,
+                                          const float* __restrict__ post, int tokens, int streams,
+                                          int hidden, float eps) {
+    const int t = blockIdx.x;
+    if (t >= tokens) { return; }
+    const float* ra = a + std::int64_t(t) * hidden;
+    const float* rb = b ? (b + std::int64_t(t) * hidden) : nullptr;
+    float sq = 0.0F;
+    for (int i = threadIdx.x; i < hidden; i += blockDim.x) {
+        const float v = rb ? (ra[i] + rb[i]) : ra[i];
+        sq += v * v;
+    }
+    __shared__ float smem[8];
+    const float inv_rms = rsqrtf(block_sum(sq, smem) / float(hidden) + eps);
+    float ps[8];
+    for (int s = 0; s < streams; ++s) { ps[s] = post[t * streams + s]; }
+    float* ht = h + std::int64_t(t) * streams * hidden;
+    for (int i = threadIdx.x; i < hidden; i += blockDim.x) {
+        const float v = rb ? (ra[i] + rb[i]) : ra[i];
+        const float y = v * inv_rms * norm_w[i];
+        for (int s = 0; s < streams; ++s) {
+            ht[std::int64_t(s) * hidden + i] += ps[s] * y;
+        }
+    }
+}
+
 __global__ void ihc_post_kernel(float* __restrict__ h, const float* __restrict__ y,
                                 const float* __restrict__ post, int tokens, int streams,
                                 int hidden) {
@@ -1145,6 +1176,16 @@ void ihc_pre_norm(const float* h, const float* pre, const float* w, int tokens, 
         ihc_pre_norm_kernel<false><<<tokens, 256, 0, stream>>>(
             h, pre, w, tokens, streams, hidden, rms_eps, out, out_f32, nullptr);
     }
+    NINFER_CUDA_CHECK(cudaGetLastError());
+}
+
+
+void moe_post_ihc_fused(float* h, const float* a, const float* b, const float* norm_w,
+                        const float* post, int tokens, int streams, int hidden, float eps,
+                        cudaStream_t stream) {
+    if (tokens <= 0) { return; }
+    moe_post_ihc_fused_kernel<<<tokens, 256, 0, stream>>>(h, a, b, norm_w, post, tokens, streams,
+                                                          hidden, eps);
     NINFER_CUDA_CHECK(cudaGetLastError());
 }
 

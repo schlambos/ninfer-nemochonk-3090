@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <span>
 
@@ -18,6 +19,12 @@ struct QueuedFileRead {
     std::uint64_t offset = 0;
     std::span<std::uint8_t> destination;
     bool sector_aligned = false;
+    // Optional zero-copy O_DIRECT target: if non-null, `direct_buf` must be 4096-byte aligned
+    // with capacity >= align_up((offset & 4095) + destination.size(), 4096). In direct mode the
+    // queue reads straight into `direct_buf` with zero bounce allocation and zero memcpy; the
+    // logical bytes start at `direct_buf + (offset & 4095)`.
+    std::uint8_t* direct_buf = nullptr;
+    std::size_t direct_cap = 0;
 };
 
 // A bounded OS queue for positioned reads into host memory. Call read() from the owning
@@ -37,6 +44,10 @@ public:
     FileReadQueue& operator=(const FileReadQueue&) = delete;
 
     void read(std::span<const QueuedFileRead> reads);
+    // Streaming overload: sorts submissions by (file, offset), keeps up to `depth` reads
+    // concurrently in flight, and invokes `landed(orig_index)` immediately as each read completes.
+    void read(std::span<const QueuedFileRead> reads,
+              const std::function<void(std::size_t)>& landed);
     [[nodiscard]] const char* backend() const noexcept;
 
 private:

@@ -24,6 +24,7 @@
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <memory>
 #include <stdexcept>
@@ -234,57 +235,67 @@ struct Executor::Impl {
     DeviceBuffer d_pre, d_post; // [max_t][hc] F32
     DeviceBuffer d_norm_bf16;   // [max_t][H] BF16
     DeviceBuffer d_norm_f32;    // [max_t][H] F32
-    DeviceBuffer d_guard_bf16;  // [max_t][max_k] BF16 (scratch for f16-sum guarded inputs)
+    struct ScratchView {
+        void* p = nullptr;
+        std::size_t bytes = 0;
+    };
+    DeviceBuffer d_phase_scratch;
+    DeviceBuffer d_dec_sh_gate;
+    DeviceBuffer d_dec_sh_up;
+    DeviceBuffer d_dec_sh_mid;
+
     DeviceBuffer d_guard_scale; // [max_t] F32
     DeviceBuffer d_ones;        // [max_t] F32 filled with 1.0f once for unguarded CPU experts
     DeviceBuffer d_mat_act;     // GGUF vector/matrix activation scratch
     DeviceBuffer d_mat_fixup;   // GGUF MMQ stream-k fixup
     DeviceBuffer d_dequant;     // BF16 dequant scratch (also used for k_b / v_b)
-    // Attention buffers
-    DeviceBuffer d_q_a;         // [max_t][q_lora] F32
-    DeviceBuffer d_q_a_bf16;    // [max_t][q_lora] BF16
-    DeviceBuffer d_q_b;         // [max_t][max_nh * qk_dim] F32
-    DeviceBuffer d_q_nope_bf16; // [max_t][max_nh * qk_nope] BF16
-    DeviceBuffer d_q_pe;        // [max_t][max_nh * qk_rope] F32
-    DeviceBuffer d_q_abs;       // [max_t][max_nh * kv_lora] F32
-    DeviceBuffer d_q_packed;    // [max_t][max_nh * lat_dim] F16
-    DeviceBuffer d_kv_pe;       // [max_t][lat_dim] F32
-    DeviceBuffer d_attn_lat;    // [max_t][max_nh * kv_lora] BF16
     DeviceBuffer d_attn_partial;
-    DeviceBuffer d_attn_v;      // [max_t][max_nh * v_dim] F32
-    DeviceBuffer d_attn_gate;   // [max_t][max_nh * v_dim] F32
-    DeviceBuffer d_attn_gated;  // [max_t][max_nh * v_dim] BF16
     DeviceBuffer d_sub_out;     // [max_t][H] F32
-    // Indexer buffers
-    DeviceBuffer d_idx_q;       // [max_t][idx_heads * idx_dim] F32
-    DeviceBuffer d_idx_k;       // [max_t][idx_dim] F32
-    DeviceBuffer d_idx_iv;      // [max_t][idx_dim] F32
-    DeviceBuffer d_idx_ig;      // [max_t][idx_dim] F32
-    DeviceBuffer d_idx_w;       // [max_t][idx_heads] F32
-    DeviceBuffer d_idx_scores;  // [max_t][max_pools] F32
-    DeviceBuffer d_vis_pos;     // [max_t][top_k] I32
-    DeviceBuffer d_vis_count;   // [max_t] I32
-    // Engram buffers
-    DeviceBuffer d_eng_rows;    // [max_t][n_cols * head_dim] BF16
-    DeviceBuffer d_eng_kv;      // [max_t][(hc+1) * H] F32
-    // FFN / MoE buffers
-    DeviceBuffer d_mlp_gate;    // [max_t][max(intermediate, shared)] F32
-    DeviceBuffer d_mlp_up;      // [max_t][max(intermediate, shared)] F32
-    DeviceBuffer d_mlp_mid;     // [max_t][max(intermediate, shared)] BF16
-    DeviceBuffer d_router_lg;   // [max_t][num_experts] F32
-    DeviceBuffer d_exp_ids;     // [max_t][top_k] I32
-    DeviceBuffer d_exp_wt;      // [max_t][top_k] F32
-    DeviceBuffer d_routed_in;   // [max_t][exp_lat] F32
-    DeviceBuffer d_routed_bf16; // [max_t][exp_lat] BF16
-    DeviceBuffer d_moe_route;   // moe_sort_routes workspace
-    DeviceBuffer d_moe_gu_out;  // [max_t * top_k][2 * moe_inter] F32
-    DeviceBuffer d_moe_mid_bf16;// [max_t * top_k][moe_inter] BF16
-    DeviceBuffer d_moe_dn_out;  // [max_t * top_k][exp_lat] F32
-    DeviceBuffer d_moe_fixed;   // [max_t][exp_lat] U64
-    DeviceBuffer d_moe_lat_f32; // [max_t][exp_lat] F32
-    DeviceBuffer d_moe_lat_bf16;// [max_t][exp_lat] BF16
-    DeviceBuffer d_moe_up_f32;  // [max_t][H] F32
-    DeviceBuffer d_shared_f32;  // [max_t][H] F32
+
+    // Phase-aliased views into d_phase_scratch:
+    ScratchView d_guard_bf16;
+    ScratchView d_q_a;
+    ScratchView d_q_a_bf16;
+    ScratchView d_q_b;
+    ScratchView d_q_nope_bf16;
+    ScratchView d_q_pe;
+    ScratchView d_q_abs;
+    ScratchView d_q_packed;
+    ScratchView d_kv_pe;
+    ScratchView d_attn_lat;
+    ScratchView d_attn_v;
+    ScratchView d_attn_gate;
+    ScratchView d_attn_gated;
+    ScratchView d_idx_q;
+    ScratchView d_idx_k;
+    ScratchView d_idx_iv;
+    ScratchView d_idx_ig;
+    ScratchView d_idx_w;
+    ScratchView d_idx_scores;
+    ScratchView d_vis_pos;
+    ScratchView d_vis_count;
+    ScratchView d_eng_rows;
+    ScratchView d_eng_kv;
+    ScratchView d_mlp_gate;
+    ScratchView d_mlp_up;
+    ScratchView d_mlp_mid;
+    ScratchView d_sh_wide_gate;
+    ScratchView d_sh_wide_up;
+    ScratchView d_sh_wide_mid;
+    ScratchView d_router_lg;
+    ScratchView d_exp_ids;
+    ScratchView d_exp_wt;
+    ScratchView d_routed_in;
+    ScratchView d_routed_bf16;
+    ScratchView d_moe_route;
+    ScratchView d_moe_gu_out;
+    ScratchView d_moe_mid_bf16;
+    ScratchView d_moe_dn_out;
+    ScratchView d_moe_fixed;
+    ScratchView d_moe_lat_f32;
+    ScratchView d_moe_lat_bf16;
+    ScratchView d_moe_up_f32;
+    ScratchView d_shared_f32;
     // Expert-parallel scratch on all ranks (rank_ids[0] holds filtered rank-0 ids; rank_fixed_recv
     // lives on rank 0 so non-P2P cards still sum cleanly without peer memory reads)
     std::vector<DeviceBuffer> rank_ids, rank_wt, rank_x, rank_guard;
@@ -319,6 +330,10 @@ struct Executor::Impl {
         stream = device.rank(0).stream;
         if (options.sequences == 0 || options.sequences > ops::kMaximumDecodeRows) {
             throw std::invalid_argument("Hy4-Flash sequences must be in 1..64");
+        }
+        if (const char* env = std::getenv("NINFER_HY4_PREFILL_CHUNK"); env && env[0]) {
+            const long v = std::strtol(env, nullptr, 10);
+            if (v >= 64 && v <= 4096) { options.prefill_chunk = std::uint32_t(v); }
         }
         if (options.max_context == 0 || options.prefill_chunk == 0) {
             throw std::invalid_argument("Hy4-Flash max_context and prefill_chunk must be positive");
@@ -602,65 +617,111 @@ struct Executor::Impl {
 
         const int max_k = std::max({H, max_nh * v_dim, max_ff, int(cfg.expert_latent_size),
                                     int(cfg.moe_intermediate)});
-        d_guard_bf16 = alloc(std::size_t(max_t) * max_k * 2);
         const std::size_t act_b = std::max({
             gguf::matrix_activation_bytes(gguf::matrix_padded_k(max_k), max_t),
             gguf::moe_matrix_activation_bytes(int(std::max(cfg.expert_latent_size, cfg.moe_intermediate)),
                                               max_pairs),
             gguf::vector_activation_bytes(max_k, max_t),
         });
-        d_mat_act = alloc(act_b);
-        d_mat_fixup = alloc(gguf::matrix_fixup_capacity_bytes());
+        d_mat_act      = alloc(act_b);
+        d_mat_fixup    = alloc(gguf::matrix_fixup_capacity_bytes());
         const std::size_t max_head_w =
             std::size_t(max_nh) * std::max<std::size_t>(std::size_t(kv_l) * qk_n, std::size_t(v_dim) * kv_l) * 2;
-        d_dequant = alloc(std::max<std::size_t>(max_head_w, std::size_t(16) << 20));
-
-        d_q_a          = alloc(std::size_t(max_t) * cfg.q_lora_rank * 4);
-        d_q_a_bf16     = alloc(std::size_t(max_t) * cfg.q_lora_rank * 2);
-        d_q_b          = alloc(std::size_t(max_t) * max_nh * qk_dim * 4);
-        d_q_nope_bf16  = alloc(std::size_t(max_t) * max_nh * qk_n * 2);
-        d_q_pe         = alloc(std::size_t(max_t) * max_nh * qk_r * 4);
-        d_q_abs        = alloc(std::size_t(max_t) * max_nh * kv_l * 4);
-        d_q_packed     = alloc(std::size_t(max_t) * max_nh * lat_dim * 2);
-        d_kv_pe        = alloc(std::size_t(max_t) * lat_dim * 4);
-        d_attn_lat     = alloc(std::size_t(max_t) * max_nh * kv_l * 2);
+        d_dequant      = alloc(std::max<std::size_t>(max_head_w, std::size_t(16) << 20));
         d_attn_partial = alloc(kernels::mla_attention_workspace_floats(8, max_nh, kv_l, 8) * 4);
-        d_attn_v       = alloc(std::size_t(max_t) * max_nh * v_dim * 4);
-        d_attn_gate    = alloc(std::size_t(max_t) * max_nh * v_dim * 4);
-        d_attn_gated   = alloc(std::size_t(max_t) * max_nh * v_dim * 2);
         d_sub_out      = alloc(std::size_t(max_t) * H * 4);
 
-        d_idx_q      = alloc(std::size_t(max_t) * cfg.index_heads * cfg.index_dim * 4);
-        d_idx_k      = alloc(std::size_t(max_t) * cfg.index_dim * 4);
-        d_idx_iv     = alloc(std::size_t(max_t) * cfg.index_dim * 4);
-        d_idx_ig     = alloc(std::size_t(max_t) * cfg.index_dim * 4);
-        d_idx_w      = alloc(std::size_t(max_t) * cfg.index_heads * 4);
-        d_idx_scores = alloc(std::size_t(max_t) * std::max(max_pools, 1) * 4);
-        d_vis_pos    = alloc(std::size_t(max_t) * cfg.index_topk * 4);
-        d_vis_count  = alloc(std::size_t(max_t) * 4);
+        const int sh_inter = int(cfg.shared_intermediate());
+        d_dec_sh_gate = alloc(std::size_t(kMaxDecodeGraphT) * sh_inter * 4);
+        d_dec_sh_up   = alloc(std::size_t(kMaxDecodeGraphT) * sh_inter * 4);
+        d_dec_sh_mid  = alloc(std::size_t(kMaxDecodeGraphT) * sh_inter * 2);
 
-        if (cfg.engram.enabled()) {
-            d_eng_rows = alloc(std::size_t(max_t) * cfg.engram.columns() * cfg.engram.head_dim * 2);
-            d_eng_kv   = alloc(std::size_t(max_t) * (cfg.hc_mult + 1) * H * 4);
-        }
+        std::size_t phase_peak = 0;
+        std::byte* scratch_base = nullptr;
+        auto layout_phases = [&](bool bind) {
+            auto bump = [&](std::size_t& cur, ScratchView& view, std::size_t bytes) {
+                const std::size_t sz = round_up(std::max<std::size_t>(bytes, 256), kAlign);
+                if (bind) { view = {scratch_base + cur, sz}; }
+                cur += sz;
+            };
+            const std::size_t guard_sz = round_up(std::size_t(max_t) * max_k * 2, kAlign);
+            if (bind) { d_guard_bf16 = {scratch_base, guard_sz}; }
 
-        d_mlp_gate     = alloc(std::size_t(max_t) * max_ff * 4);
-        d_mlp_up       = alloc(std::size_t(max_t) * max_ff * 4);
-        d_mlp_mid      = alloc(std::size_t(max_t) * max_ff * 2);
-        d_router_lg    = alloc(std::size_t(max_t) * cfg.num_experts * 4);
-        d_exp_ids      = alloc(std::size_t(max_pairs) * 4);
-        d_exp_wt       = alloc(std::size_t(max_pairs) * 4);
-        d_routed_in    = alloc(std::size_t(max_t) * cfg.expert_latent_size * 4);
-        d_routed_bf16  = alloc(std::size_t(max_t) * cfg.expert_latent_size * 2);
-        d_moe_route    = alloc(gguf::moe_routing_bytes(int(cfg.num_experts), max_pairs));
-        d_moe_gu_out   = alloc(std::size_t(max_pairs) * 2 * cfg.moe_intermediate * 4);
-        d_moe_mid_bf16 = alloc(std::size_t(max_pairs) * cfg.moe_intermediate * 2);
-        d_moe_dn_out   = alloc(std::size_t(max_pairs) * cfg.expert_latent_size * 4);
-        d_moe_fixed    = alloc(std::size_t(max_t) * cfg.expert_latent_size * 8);
-        d_moe_lat_f32  = alloc(std::size_t(max_t) * cfg.expert_latent_size * 4);
-        d_moe_lat_bf16 = alloc(std::size_t(max_t) * cfg.expert_latent_size * 2);
-        d_moe_up_f32   = alloc(std::size_t(max_t) * H * 4);
-        d_shared_f32   = alloc(std::size_t(max_t) * H * 4);
+            // Phase 1: Engram
+            {
+                std::size_t c = guard_sz;
+                if (cfg.engram.enabled()) {
+                    bump(c, d_eng_rows, std::size_t(max_t) * cfg.engram.columns() * cfg.engram.head_dim * 2);
+                    bump(c, d_eng_kv, std::size_t(max_t) * (cfg.hc_mult + 1) * H * 4);
+                }
+                phase_peak = std::max(phase_peak, c);
+            }
+            // Phase 2: Attention + Indexer
+            {
+                std::size_t c = guard_sz;
+                bump(c, d_attn_lat, std::size_t(max_t) * max_nh * kv_l * 2);
+                const std::size_t after_lat = c;
+                bump(c, d_q_a, std::size_t(max_t) * cfg.q_lora_rank * 4);
+                bump(c, d_q_a_bf16, std::size_t(max_t) * cfg.q_lora_rank * 2);
+                bump(c, d_q_b, std::size_t(max_t) * max_nh * qk_dim * 4);
+                bump(c, d_q_nope_bf16, std::size_t(max_t) * max_nh * qk_n * 2);
+                bump(c, d_q_pe, std::size_t(max_t) * max_nh * qk_r * 4);
+                bump(c, d_q_abs, std::size_t(max_t) * max_nh * kv_l * 4);
+                bump(c, d_q_packed, std::size_t(max_t) * max_nh * lat_dim * 2);
+                bump(c, d_kv_pe, std::size_t(max_t) * lat_dim * 4);
+                bump(c, d_idx_q, std::size_t(max_t) * cfg.index_heads * cfg.index_dim * 4);
+                bump(c, d_idx_k, std::size_t(max_t) * cfg.index_dim * 4);
+                bump(c, d_idx_iv, std::size_t(max_t) * cfg.index_dim * 4);
+                bump(c, d_idx_ig, std::size_t(max_t) * cfg.index_dim * 4);
+                bump(c, d_idx_w, std::size_t(max_t) * cfg.index_heads * 4);
+                bump(c, d_idx_scores, std::size_t(max_t) * std::max(max_pools, 1) * 4);
+                bump(c, d_vis_pos, std::size_t(max_t) * cfg.index_topk * 4);
+                bump(c, d_vis_count, std::size_t(max_t) * 4);
+                phase_peak = std::max(phase_peak, c);
+                std::size_t c2 = after_lat;
+                bump(c2, d_attn_v, std::size_t(max_t) * max_nh * v_dim * 4);
+                bump(c2, d_attn_gate, std::size_t(max_t) * max_nh * v_dim * 4);
+                bump(c2, d_attn_gated, std::size_t(max_t) * max_nh * v_dim * 2);
+                phase_peak = std::max(phase_peak, c2);
+            }
+            // Phase 3: Dense MLP (layer 0)
+            {
+                std::size_t c = guard_sz;
+                bump(c, d_mlp_gate, std::size_t(max_t) * max_ff * 4);
+                bump(c, d_mlp_up, std::size_t(max_t) * max_ff * 4);
+                bump(c, d_mlp_mid, std::size_t(max_t) * max_ff * 2);
+                phase_peak = std::max(phase_peak, c);
+            }
+            // Phase 4: MoE (layers 1..N-1)
+            {
+                std::size_t c = guard_sz;
+                bump(c, d_moe_up_f32, std::size_t(max_t) * H * 4);
+                bump(c, d_shared_f32, std::size_t(max_t) * H * 4);
+                const std::size_t after_out = c;
+                bump(c, d_router_lg, std::size_t(max_t) * cfg.num_experts * 4);
+                bump(c, d_exp_ids, std::size_t(max_pairs) * 4);
+                bump(c, d_exp_wt, std::size_t(max_pairs) * 4);
+                bump(c, d_routed_in, std::size_t(max_t) * cfg.expert_latent_size * 4);
+                bump(c, d_routed_bf16, std::size_t(max_t) * cfg.expert_latent_size * 2);
+                bump(c, d_moe_route, gguf::moe_routing_bytes(int(cfg.num_experts), max_pairs));
+                bump(c, d_moe_gu_out, std::size_t(max_pairs) * 2 * cfg.moe_intermediate * 4);
+                bump(c, d_moe_mid_bf16, std::size_t(max_pairs) * cfg.moe_intermediate * 2);
+                bump(c, d_moe_dn_out, std::size_t(max_pairs) * cfg.expert_latent_size * 4);
+                bump(c, d_moe_fixed, std::size_t(max_t) * cfg.expert_latent_size * 8);
+                bump(c, d_moe_lat_f32, std::size_t(max_t) * cfg.expert_latent_size * 4);
+                bump(c, d_moe_lat_bf16, std::size_t(max_t) * cfg.expert_latent_size * 2);
+                phase_peak = std::max(phase_peak, c);
+                std::size_t c2 = after_out;
+                bump(c2, d_sh_wide_gate, std::size_t(max_t) * sh_inter * 4);
+                bump(c2, d_sh_wide_up, std::size_t(max_t) * sh_inter * 4);
+                bump(c2, d_sh_wide_mid, std::size_t(max_t) * sh_inter * 2);
+                phase_peak = std::max(phase_peak, c2);
+            }
+        };
+        layout_phases(false);
+        d_phase_scratch = alloc(phase_peak);
+        scratch_base = static_cast<std::byte*>(d_phase_scratch.p);
+        layout_phases(true);
 
         d_head_in     = alloc(std::size_t(kMaxLogitRows) * H * 2);
         d_logits_bf16 = alloc(std::size_t(kMaxLogitRows) * cfg.vocab_size * 2);
@@ -731,6 +792,16 @@ struct Executor::Impl {
             dopts.lock_primed   = options.lock_primed;
             // Mistral5 cost-aware tier (7aa706fe6). Hidden for the isolation control.
             dopts.tier.cost_aware = std::getenv("NINFER_COST_TIER") != nullptr;
+            if (const char* env = std::getenv("NINFER_HY4_BANKS"); env && env[0]) {
+                const long b = std::strtol(env, nullptr, 10);
+                if (b == 1 || b == 2) { dopts.banks = std::uint32_t(b); }
+            }
+            if (const char* env = std::getenv("NINFER_HY4_KEEP_FREE_MIB"); env && env[0]) {
+                const unsigned long long mib = std::strtoull(env, nullptr, 10);
+                if (mib >= 64 && mib <= 4096) { dopts.keep_free_bytes = std::uint64_t(mib) << 20; }
+            } else {
+                dopts.keep_free_bytes = 192ULL << 20;
+            }
             if (options.expert_fxs) {
                 if (!options.expert_profile || options.lock_primed) {
                     throw std::invalid_argument("Hy4 FXS requires an unlocked routing profile");
@@ -897,10 +968,11 @@ struct Executor::Impl {
     // accumulating weighted latent outputs into `fixed_sums` [T][exp_lat] (2^-32 fixed-point).
     void run_experts_gpu(const PreparedLayer& pl, const void* const* tables,
                          const std::int32_t* ids, const float* weights, const __nv_bfloat16* x_bf16,
-                         const float* x_guard, int T, bool is_wide, DeviceBuffer& route_buf,
-                         DeviceBuffer& act_buf, DeviceBuffer& gu_buf, DeviceBuffer& mid_buf,
-                         DeviceBuffer& dn_buf, unsigned long long* fixed_sums, cudaStream_t st,
-                         const ExpertDelivery::Call* split = nullptr) {
+                         const float* x_guard, int T, bool is_wide, void* route_buf_p,
+                         void* act_buf_p, void* gu_buf_p, void* mid_buf_p,
+                         void* dn_buf_p, unsigned long long* fixed_sums, cudaStream_t st,
+                         const ExpertDelivery::Call* split = nullptr,
+                         const std::function<void()>& before_await = {}) {
         const int E     = int(cfg.num_experts);
         const int K     = int(cfg.top_k_experts);
         const int lat   = int(cfg.expert_latent_size);
@@ -919,53 +991,53 @@ struct Executor::Impl {
             gguf::moe_matrix_supported(pl.exp_dn_ggml, lat, width, true, options.nvfp4_a4);
 
         const auto project = [&](const std::int32_t* active_ids) {
-            const auto routing = gguf::moe_sort_routes(active_ids, pairs, E, route_buf.p, st);
+            const auto routing = gguf::moe_sort_routes(active_ids, pairs, E, route_buf_p, st);
             if (use_mat_gu) {
                 const auto plan = gguf::moe_matrix_activation(pl.exp_gu_ggml, lat, options.nvfp4_a4);
-                gguf::quantize_moe_matrix_activation(plan, x_bf16, routing, pairs, K, act_buf.p, st);
-                gguf::moe_matrix_product(pl.exp_gu_ggml, t_gu, routing, max_a, pairs, true, act_buf.p,
-                                         static_cast<float*>(gu_buf.p), st);
+                gguf::quantize_moe_matrix_activation(plan, x_bf16, routing, pairs, K, act_buf_p, st);
+                gguf::moe_matrix_product(pl.exp_gu_ggml, t_gu, routing, max_a, pairs, true, act_buf_p,
+                                         static_cast<float*>(gu_buf_p), st);
             } else {
-                gguf::quantize_vector_activation(x_bf16, lat, T, nullptr, act_buf.p, st,
+                gguf::quantize_vector_activation(x_bf16, lat, T, nullptr, act_buf_p, st,
                                                  gguf::vector_activation_transposed(pl.exp_gu_ggml, T));
                 gguf::MoeOutput mo;
-                mo.f32 = static_cast<float*>(gu_buf.p);
+                mo.f32 = static_cast<float*>(gu_buf_p);
                 const int chunk = T <= 1 ? 1 : (T <= 2 ? 2 : (T <= 4 ? 4 : 8));
-                gguf::moe_vector_product(pl.exp_gu_ggml, t_gu, routing, max_a, K, K, act_buf.p, T, mo,
+                gguf::moe_vector_product(pl.exp_gu_ggml, t_gu, routing, max_a, K, K, act_buf_p, T, mo,
                                          chunk, st);
             }
 
             if (use_mat_dn) {
                 const auto plan = gguf::moe_matrix_activation(pl.exp_dn_ggml, width, options.nvfp4_a4);
-                kernels::clamped_swiglu_matrix(static_cast<const float*>(gu_buf.p), pairs, width,
-                                               cfg.swiglu_limit, x_guard, K, plan, routing, act_buf.p, st);
-                gguf::moe_matrix_product(pl.exp_dn_ggml, t_dn, routing, max_a, pairs, true, act_buf.p,
-                                         static_cast<float*>(dn_buf.p), st);
+                kernels::clamped_swiglu_matrix(static_cast<const float*>(gu_buf_p), pairs, width,
+                                               cfg.swiglu_limit, x_guard, K, plan, routing, act_buf_p, st);
+                gguf::moe_matrix_product(pl.exp_dn_ggml, t_dn, routing, max_a, pairs, true, act_buf_p,
+                                         static_cast<float*>(dn_buf_p), st);
             } else {
-                kernels::clamped_swiglu(static_cast<const float*>(gu_buf.p), std::int64_t(2) * width,
+                kernels::clamped_swiglu(static_cast<const float*>(gu_buf_p), std::int64_t(2) * width,
                                         pairs, width, cfg.swiglu_limit, x_guard, K,
-                                        static_cast<__nv_bfloat16*>(mid_buf.p), width, st);
+                                        static_cast<__nv_bfloat16*>(mid_buf_p), width, st);
                 gguf::quantize_vector_activation(
-                    static_cast<const __nv_bfloat16*>(mid_buf.p), width, pairs, nullptr, act_buf.p, st,
+                    static_cast<const __nv_bfloat16*>(mid_buf_p), width, pairs, nullptr, act_buf_p, st,
                     gguf::vector_activation_transposed(pl.exp_dn_ggml, pairs));
                 gguf::MoeOutput mo;
                 mo.weighted = fixed_sums;
                 mo.weights  = weights;
                 const int chunk = T <= 1 ? 1 : (T <= 2 ? 2 : (T <= 4 ? 4 : 8));
-                gguf::moe_vector_product(pl.exp_dn_ggml, t_dn, routing, max_a, 1, K, act_buf.p, pairs,
+                gguf::moe_vector_product(pl.exp_dn_ggml, t_dn, routing, max_a, 1, K, act_buf_p, pairs,
                                          mo, chunk, st);
             }
         };
         if (split) {
             project(split->cached_ids);
+            if (before_await) { before_await(); }
             delivery->await(st);
             project(split->missing_ids);
         } else {
             project(ids);
         }
-        // Matrix products write disjoint rows for the two sets. Weigh all routed pairs once.
         if (use_mat_dn) {
-            gguf::moe_weighted_rows(static_cast<const float*>(dn_buf.p), ids, weights, T, K, lat,
+            gguf::moe_weighted_rows(static_cast<const float*>(dn_buf_p), ids, weights, T, K, lat,
                                     fixed_sums, st);
         }
     }
@@ -1145,11 +1217,9 @@ struct Executor::Impl {
                                   static_cast<__nv_bfloat16*>(d_attn_gated.p), stream);
             project_f32(pl.output, static_cast<const __nv_bfloat16*>(d_attn_gated.p), T,
                         static_cast<float*>(d_sub_out.p));
-            kernels::rms_rows(static_cast<const float*>(d_sub_out.p), H, H, T,
-                              pl.post_attention_norm, cfg.rms_norm_eps, nullptr,
-                              static_cast<float*>(d_sub_out.p), stream);
-            kernels::ihc_post(h_ptr, static_cast<const float*>(d_sub_out.p),
-                              static_cast<const float*>(d_post.p), T, S, H, stream);
+            kernels::moe_post_ihc_fused(h_ptr, static_cast<const float*>(d_sub_out.p), nullptr,
+                                        pl.post_attention_norm, static_cast<const float*>(d_post.p),
+                                        T, S, H, cfg.rms_norm_eps, stream);
 
             // 2d. FFN iHC pre + ffn_norm
             kernels::ihc_mix_split(
@@ -1225,11 +1295,25 @@ struct Executor::Impl {
                                                 static_cast<const std::int32_t*>(d_exp_ids.p),
                                                 std::uint32_t(pairs), stream, cpu_in);
                     const auto* tables = delivery->tables(std::size_t(pl.moe_idx));
+                    const bool overlap_shared = (!wide && T <= kMaxDecodeGraphT);
+                    std::function<void()> run_shared_overlapped;
+                    if (overlap_shared) {
+                        run_shared_overlapped = [&]() {
+                            project_f32(pl.shared_gate, cur_bf16, T, static_cast<float*>(d_dec_sh_gate.p));
+                            project_f32(pl.shared_up, cur_bf16, T, static_cast<float*>(d_dec_sh_up.p));
+                            kernels::swiglu(static_cast<const float*>(d_dec_sh_gate.p),
+                                            static_cast<const float*>(d_dec_sh_up.p), T,
+                                            int(cfg.shared_intermediate()),
+                                            static_cast<__nv_bfloat16*>(d_dec_sh_mid.p), stream);
+                            project_f32(pl.shared_down, static_cast<const __nv_bfloat16*>(d_dec_sh_mid.p), T,
+                                        static_cast<float*>(d_shared_f32.p));
+                        };
+                    }
                     run_experts_gpu(pl, tables, static_cast<const std::int32_t*>(d_exp_ids.p),
                                     static_cast<const float*>(d_exp_wt.p),
                                     static_cast<const __nv_bfloat16*>(d_routed_bf16.p), exp_guard,
-                                    T, wide, d_moe_route, d_mat_act, d_moe_gu_out, d_moe_mid_bf16,
-                                    d_moe_dn_out, fixed_sums, stream, &call);
+                                    T, wide, d_moe_route.p, d_mat_act.p, d_moe_gu_out.p, d_moe_mid_bf16.p,
+                                    d_moe_dn_out.p, fixed_sums, stream, &call, run_shared_overlapped);
                     if (call.products != nullptr) {
                         kernels::add_fixed(fixed_sums, call.products, call.cpu,
                                            std::int64_t(T) * lat, stream);
@@ -1272,8 +1356,8 @@ struct Executor::Impl {
                             static_cast<const __nv_bfloat16*>(rank_x[r].p),
                             exp_guard != nullptr ? static_cast<const float*>(rank_guard[r].p)
                                                  : nullptr,
-                            T, wide, rank_route[r], rank_act[r], rank_gu[r], rank_mid[r],
-                            rank_dn[r], static_cast<unsigned long long*>(rank_fixed[r].p), rst);
+                            T, wide, rank_route[r].p, rank_act[r].p, rank_gu[r].p, rank_mid[r].p,
+                            rank_dn[r].p, static_cast<unsigned long long*>(rank_fixed[r].p), rst);
                         check_cuda(cudaMemcpyPeerAsync(rank_fixed_recv[r].p, dev0, rank_fixed[r].p,
                                                        devr, std::size_t(T) * lat * 8, rst),
                                    "ep recv");
@@ -1289,7 +1373,7 @@ struct Executor::Impl {
                         static_cast<const std::int32_t*>(rank_ids[0].p),
                         static_cast<const float*>(d_exp_wt.p),
                         static_cast<const __nv_bfloat16*>(d_routed_bf16.p), exp_guard, T, wide,
-                        d_moe_route, d_mat_act, d_moe_gu_out, d_moe_mid_bf16, d_moe_dn_out,
+                        d_moe_route.p, d_mat_act.p, d_moe_gu_out.p, d_moe_mid_bf16.p, d_moe_dn_out.p,
                         fixed_sums, stream);
                     for (std::size_t r = 1; r < nr; ++r) {
                         check_cuda(cudaStreamSynchronize(device.rank(r).stream), "ep peer sync");
@@ -1303,8 +1387,8 @@ struct Executor::Impl {
                                     static_cast<const std::int32_t*>(d_exp_ids.p),
                                     static_cast<const float*>(d_exp_wt.p),
                                     static_cast<const __nv_bfloat16*>(d_routed_bf16.p), exp_guard,
-                                    T, wide, d_moe_route, d_mat_act, d_moe_gu_out, d_moe_mid_bf16,
-                                    d_moe_dn_out, fixed_sums, stream);
+                                    T, wide, d_moe_route.p, d_mat_act.p, d_moe_gu_out.p, d_moe_mid_bf16.p,
+                                    d_moe_dn_out.p, fixed_sums, stream);
                 }
 
                 // Convert fixed sums -> FP32 -> BF16 -> routed_up
@@ -1316,30 +1400,27 @@ struct Executor::Impl {
                 project_f32(pl.routed_up, static_cast<const __nv_bfloat16*>(d_moe_lat_bf16.p), T,
                             static_cast<float*>(d_moe_up_f32.p));
 
-                // Shared expert (unclamped SwiGLU)
-                project_f32(pl.shared_gate, cur_bf16, T, static_cast<float*>(d_mlp_gate.p));
-                project_f32(pl.shared_up, cur_bf16, T, static_cast<float*>(d_mlp_up.p));
-                kernels::swiglu(static_cast<const float*>(d_mlp_gate.p),
-                                static_cast<const float*>(d_mlp_up.p), T,
-                                int(cfg.shared_intermediate()),
-                                static_cast<__nv_bfloat16*>(d_mlp_mid.p), stream);
-                project_f32(pl.shared_down, static_cast<const __nv_bfloat16*>(d_mlp_mid.p), T,
-                            static_cast<float*>(d_shared_f32.p));
+                if (!(offload && !wide && T <= kMaxDecodeGraphT)) {
+                    project_f32(pl.shared_gate, cur_bf16, T, static_cast<float*>(d_sh_wide_gate.p));
+                    project_f32(pl.shared_up, cur_bf16, T, static_cast<float*>(d_sh_wide_up.p));
+                    kernels::swiglu(static_cast<const float*>(d_sh_wide_gate.p),
+                                    static_cast<const float*>(d_sh_wide_up.p), T,
+                                    int(cfg.shared_intermediate()),
+                                    static_cast<__nv_bfloat16*>(d_sh_wide_mid.p), stream);
+                    project_f32(pl.shared_down, static_cast<const __nv_bfloat16*>(d_sh_wide_mid.p), T,
+                                static_cast<float*>(d_shared_f32.p));
+                }
 
-                kernels::add_f32(static_cast<float*>(d_moe_up_f32.p),
-                                 static_cast<const float*>(d_shared_f32.p), std::int64_t(T) * H,
-                                 stream);
-                check_cuda(cudaMemcpyAsync(d_sub_out.p, d_moe_up_f32.p,
-                                           std::size_t(T) * H * 4, cudaMemcpyDeviceToDevice,
-                                           stream),
-                           "copy moe out");
+                kernels::moe_post_ihc_fused(h_ptr, static_cast<const float*>(d_moe_up_f32.p),
+                                            static_cast<const float*>(d_shared_f32.p),
+                                            pl.post_ffw_norm, static_cast<const float*>(d_post.p),
+                                            T, S, H, cfg.rms_norm_eps, stream);
             }
-
-            // Sandwich post_ffw_norm + iHC post
-            kernels::rms_rows(static_cast<const float*>(d_sub_out.p), H, H, T, pl.post_ffw_norm,
-                              cfg.rms_norm_eps, nullptr, static_cast<float*>(d_sub_out.p), stream);
-            kernels::ihc_post(h_ptr, static_cast<const float*>(d_sub_out.p),
-                              static_cast<const float*>(d_post.p), T, S, H, stream);
+            if (pl.is_dense) {
+                kernels::moe_post_ihc_fused(h_ptr, static_cast<const float*>(d_sub_out.p), nullptr,
+                                            pl.post_ffw_norm, static_cast<const float*>(d_post.p),
+                                            T, S, H, cfg.rms_norm_eps, stream);
+            }
         }
 
         // 3. Output iHC collapse + final norm + output head for the last `logit_rows` tokens

@@ -251,6 +251,14 @@ void add_fixed(unsigned long long* sums, const void* products, const std::int32_
 // dst[i] += src[i] for FP32 arrays.
 void add_f32(float* dst, const float* src, std::int64_t n, cudaStream_t stream);
 
+// Fused residual addition + post_ffw RMSNorm + iHC post update:
+//   v = a[t][i] + b[t][i], y = rms_norm(v, norm_w, eps), h[t][s][i] += post[t][s] * y.
+// Adapted from chonk.cpp hy4-ops.cu (hy4_ihc_post_fused_f32_kernel, MIT).
+void moe_post_ihc_fused(float* h, const float* a, const float* b, const float* norm_w,
+                        const float* post, int tokens, int streams, int hidden, float eps,
+                        cudaStream_t stream);
+
+
 // F16-sum activation guard & unscale (matches deepseek_v41).
 inline constexpr float kF16SumLimit = 16384.0F;
 __host__ __device__ inline int f16_sum_exponent(float largest) {

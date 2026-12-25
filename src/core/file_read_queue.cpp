@@ -4,8 +4,10 @@
 #include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <exception>
 #include <limits>
 #include <new>
+#include <numeric>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -43,8 +45,11 @@ struct ReadSlot {
     std::uint8_t* data = nullptr;
     std::uint64_t offset = 0;
     std::size_t requested = 0, needed = 0, have = 0, prefix = 0;
+    std::size_t orig_index = 0;
+    std::size_t file = 0;
     int error = 0;
     bool done = false;
+    bool needs_copy = false;
 };
 
 #if defined(__linux__)
@@ -97,10 +102,6 @@ struct FileReadQueue::Impl {
 #ifdef _WIN32
         positions.resize(slots.size());
         files.reserve(paths.size());
-        // No concurrency limit: the owner serializes batches, but a batch may run on another thread
-        // than the one before it (startup priming, then the service worker). A thread that took a
-        // completion stays associated with the port while it runs, a spin on a handshake included,
-        // and with a limit of one it would keep the port from releasing the new caller's reads.
         port = CreateIoCompletionPort(INVALID_HANDLE_VALUE, nullptr, 0,
                                       static_cast<DWORD>(std::numeric_limits<LONG>::max()));
         if (port == nullptr) { throw std::runtime_error("file read queue: cannot create IOCP"); }
@@ -172,31 +173,51 @@ struct FileReadQueue::Impl {
 #endif
     }
 
-    // All allocation and validation precede submission. Completion handling cannot throw while
-    // another operation can still write to a caller's output or this queue's bounce buffers.
-    void prepare(std::span<const QueuedFileRead> group) {
-        for (std::size_t i = 0; i < group.size(); ++i) {
-            const auto& read = group[i];
-            auto& slot = slots[i];
-            // A cold MXFP4 blob starts at 512 modulo 4096. Submit exactly
-            // that range and reuse aligned pinned staging when possible.
-            const bool exact = direct && read.sector_aligned &&
-                               !(read.offset % 512) && !(read.destination.size() % 512);
-            const bool inplace = exact && !(reinterpret_cast<std::uintptr_t>(
-                                                    read.destination.data()) % 512);
-            slot.prefix = direct && !exact ? read.offset % kAlignment : 0;
+    void prepare_one(std::size_t slot_idx, std::size_t orig_idx, const QueuedFileRead& read) {
+        auto& slot = slots[slot_idx];
+        slot.orig_index = orig_idx;
+        slot.file = read.file;
+        slot.have = 0;
+        slot.error = 0;
+        slot.done = read.destination.empty();
+        slot.needs_copy = false;
+        if (slot.done) {
+            slot.prefix = 0;
+            slot.offset = read.offset;
+            slot.needed = 0;
+            slot.requested = 0;
+            slot.data = read.destination.data();
+            return;
+        }
+        if (direct && read.direct_buf != nullptr) {
+            // Zero-copy O_DIRECT straight into caller-provided 4096-aligned buffer.
+            slot.prefix = read.offset % kAlignment;
             slot.offset = read.offset - slot.prefix;
             slot.needed = slot.prefix + read.destination.size();
-            slot.requested = direct && !exact ? (slot.needed + kAlignment - 1) & ~(kAlignment - 1) : slot.needed;
-            if (direct && !inplace && slot.requested > slot.capacity) {
+            slot.requested = (slot.needed + kAlignment - 1) & ~(kAlignment - 1);
+            slot.data = read.direct_buf;
+            slot.needs_copy = false;
+            return;
+        }
+        const bool exact = direct && read.sector_aligned &&
+                           !(read.offset % 512) && !(read.destination.size() % 512);
+        const bool inplace = exact && !(reinterpret_cast<std::uintptr_t>(
+                                                read.destination.data()) % 512);
+        slot.prefix = direct && !exact ? read.offset % kAlignment : 0;
+        slot.offset = read.offset - slot.prefix;
+        slot.needed = slot.prefix + read.destination.size();
+        slot.requested = direct && !exact ? (slot.needed + kAlignment - 1) & ~(kAlignment - 1) : slot.needed;
+        if (direct && !inplace) {
+            if (slot.requested > slot.capacity) {
                 slot.bounce.reset(static_cast<std::uint8_t*>(
                     ::operator new(slot.requested, std::align_val_t{kAlignment})));
                 slot.capacity = slot.requested;
             }
-            slot.data = direct && !inplace ? slot.bounce.get() : read.destination.data();
-            slot.have = 0;
-            slot.error = 0;
-            slot.done = read.destination.empty();
+            slot.data = slot.bounce.get();
+            slot.needs_copy = true;
+        } else {
+            slot.data = read.destination.data();
+            slot.needs_copy = false;
         }
     }
 
@@ -242,8 +263,6 @@ struct FileReadQueue::Impl {
             const long result = ::syscall(__NR_io_uring_enter, ring, tail - head, 0, 0, nullptr, 0);
             if (result >= 0 || errno == EINTR) { continue; }
             const int error = errno;
-            // No SQPOLL: after enter returns, only another enter can consume pending SQEs.
-            // Withdraw unsubmitted reads; completions of consumed ones are still drained.
             const unsigned consumed = acquire(sq_head);
             for (unsigned item = consumed; item != tail; ++item) {
                 auto& slot = slots[entries[sq_array[item & *sq_mask]].user_data];
@@ -254,6 +273,21 @@ struct FileReadQueue::Impl {
             return;
         }
 #endif
+    }
+
+    bool try_complete(std::pair<std::size_t, std::int64_t>& out) noexcept {
+#if defined(__linux__)
+        const unsigned head = acquire(cq_head);
+        if (head != acquire(cq_tail)) {
+            const auto cqe = completions[head & *cq_mask];
+            release(cq_head, head + 1);
+            out = {static_cast<std::size_t>(cqe.user_data), cqe.res};
+            return true;
+        }
+#else
+        (void)out;
+#endif
+        return false;
     }
 
     std::pair<std::size_t, std::int64_t> complete() noexcept {
@@ -267,19 +301,13 @@ struct FileReadQueue::Impl {
                 return {static_cast<std::size_t>(position - positions.data()),
                         ok ? std::int64_t(bytes) : -std::int64_t(GetLastError())};
             }
-            // A port-level error must not free buffers with outstanding reads. Request
-            // cancellation and drain each corresponding completion before returning failure.
             for (const auto file : files) { CancelIoEx(file, nullptr); }
             std::this_thread::yield();
         }
 #elif defined(__linux__)
         for (;;) {
-            const unsigned head = acquire(cq_head);
-            if (head != acquire(cq_tail)) {
-                const auto cqe = completions[head & *cq_mask];
-                release(cq_head, head + 1);
-                return {static_cast<std::size_t>(cqe.user_data), cqe.res};
-            }
+            std::pair<std::size_t, std::int64_t> out;
+            if (try_complete(out)) { return out; }
             if (::syscall(__NR_io_uring_enter, ring, 0, 1, IORING_ENTER_GETEVENTS, nullptr, 0) < 0 &&
                 errno != EINTR) {
                 std::this_thread::yield();
@@ -290,64 +318,161 @@ struct FileReadQueue::Impl {
 #endif
     }
 
-    void read(std::span<const QueuedFileRead> reads) {
+    void read(std::span<const QueuedFileRead> reads,
+              const std::function<void(std::size_t)>& landed) {
+        if (reads.empty()) { return; }
+        // Validate everything and pre-size bounce buffers before any submission.
+        std::size_t max_bounce = 0;
         for (const auto& read : reads) {
             if (read.file >= paths.size() || read.destination.size() > (1U << 30) ||
                 read.offset > std::uint64_t(std::numeric_limits<std::int64_t>::max()) -
                                   read.destination.size() - kAlignment) {
                 throw std::invalid_argument("file read queue: invalid file, offset or range size");
             }
-        }
-        for (std::size_t first = 0; first < reads.size(); first += slots.size()) {
-            const auto group = reads.subspan(first, std::min(slots.size(), reads.size() - first));
-            prepare(group);
-            for (std::size_t i = 0; i < group.size(); ++i) {
-                if (!slots[i].done) { enqueue(i, group[i].file); }
+            if (direct && read.direct_buf != nullptr && !read.destination.empty()) {
+                const std::size_t pfx = read.offset % kAlignment;
+                const std::size_t req = (pfx + read.destination.size() + kAlignment - 1) & ~(kAlignment - 1);
+                if ((reinterpret_cast<std::uintptr_t>(read.direct_buf) % kAlignment) != 0 ||
+                    read.direct_cap < req) {
+                    throw std::invalid_argument("file read queue: direct_buf misaligned or too small");
+                }
+            } else if (direct && !read.destination.empty()) {
+                const bool exact = read.sector_aligned && !(read.offset % 512) &&
+                                   !(read.destination.size() % 512);
+                const bool inplace = exact && !(reinterpret_cast<std::uintptr_t>(
+                                                    read.destination.data()) % 512);
+                if (!inplace) {
+                    const std::size_t pfx = !exact ? read.offset % kAlignment : 0;
+                    const std::size_t req =
+                        !exact ? ((pfx + read.destination.size() + kAlignment - 1) & ~(kAlignment - 1))
+                               : read.destination.size();
+                    max_bounce = std::max(max_bounce, req);
+                }
             }
-            for (;;) {
-                flush();
-                if (std::all_of(slots.begin(), slots.begin() + group.size(),
-                                [](const auto& slot) { return slot.done; })) { break; }
-                const auto [index, result] = complete();
-                auto& slot = slots[index];
-                if (result <= 0) {
-                    // Zero means EOF. Use a platform-independent sentinel for a short range.
-                    slot.error = result < 0 ? static_cast<int>(-result) : -1;
+        }
+        if (max_bounce > 0) {
+            const std::size_t need_slots = std::min(slots.size(), reads.size());
+            for (std::size_t i = 0; i < need_slots; ++i) {
+                if (slots[i].capacity < max_bounce) {
+                    slots[i].bounce.reset(static_cast<std::uint8_t*>(
+                        ::operator new(max_bounce, std::align_val_t{kAlignment})));
+                    slots[i].capacity = max_bounce;
+                }
+            }
+        }
+
+        // Sort submission order by (file, offset) for NVMe locality while preserving orig index.
+        std::vector<std::size_t> order(reads.size());
+        std::iota(order.begin(), order.end(), 0);
+        if (reads.size() > 1) {
+            std::stable_sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
+                if (reads[a].file != reads[b].file) { return reads[a].file < reads[b].file; }
+                return reads[a].offset < reads[b].offset;
+            });
+        }
+
+        std::size_t next = 0;
+        std::size_t in_flight = 0;
+        int first_err = 0;
+        std::size_t err_file = 0;
+        std::exception_ptr callback_err;
+
+        auto submit_slot = [&](std::size_t s) {
+            while (next < order.size() && first_err == 0 && !callback_err) {
+                const std::size_t orig = order[next++];
+                prepare_one(s, orig, reads[orig]);
+                if (slots[s].done) {
+                    if (landed) {
+                        try { landed(orig); } catch (...) { callback_err = std::current_exception(); }
+                    }
+                    continue;
+                }
+                enqueue(s, reads[orig].file);
+                if (slots[s].done) {
+                    // Synchronous enqueue error (Windows)
+                    if (slots[s].error != 0 && first_err == 0) {
+                        first_err = slots[s].error;
+                        err_file = slots[s].file;
+                    }
+                    continue;
+                }
+                ++in_flight;
+                break;
+            }
+        };
+
+        const std::size_t initial = std::min(slots.size(), order.size());
+        for (std::size_t s = 0; s < initial; ++s) {
+            submit_slot(s);
+        }
+
+        auto handle_cqe = [&](std::size_t idx, std::int64_t result) {
+            auto& slot = slots[idx];
+            if (result <= 0) {
+                slot.error = result < 0 ? static_cast<int>(-result) : -1;
+                slot.done = true;
+            } else {
+                slot.have += static_cast<std::size_t>(result);
+                if (slot.have >= slot.needed) {
+                    slot.done = true;
+                } else if (direct && slot.have % kAlignment != 0) {
+                    slot.error = -1;
                     slot.done = true;
                 } else {
-                    slot.have += static_cast<std::size_t>(result);
-                    if (slot.have >= slot.needed) {
-                        slot.done = true;
-                    } else if (direct && slot.have % kAlignment != 0) {
-                        slot.error = -1;
-                        slot.done = true;
-                    } else {
-                        enqueue(index, group[index].file);
-                    }
+                    enqueue(idx, slot.file);
+                    return; // still in flight
                 }
             }
-            for (std::size_t i = 0; i < group.size(); ++i) {
-                const auto& slot = slots[i];
-#if defined(__linux__)
-                if (direct && (slot.error == EINVAL || slot.error == EOPNOTSUPP))
-                    throw DirectReadUnsupported("file read queue: unsupported direct I/O");
-#endif
-                if (slot.error != 0) {
-                    throw FileReadError("file read queue: " + paths[group[i].file].string() +
-                                        (slot.error == -1 ? " ends early"
-                                                          : " read failed (error " +
-                                                                std::to_string(slot.error) + ")"));
+            --in_flight;
+            if (slot.error != 0) {
+                if (first_err == 0) {
+                    first_err = slot.error;
+                    err_file = slot.file;
                 }
-            }
-            if (direct) {
-                for (std::size_t i = 0; i < group.size(); ++i) {
-                    if (!group[i].destination.empty() && group[i].destination.data() != slots[i].data) {
-                        std::memcpy(group[i].destination.data(), slots[i].data + slots[i].prefix,
-                                    group[i].destination.size());
+            } else if (first_err == 0 && !callback_err) {
+                if (slot.needs_copy) {
+                    const auto& r = reads[slot.orig_index];
+                    if (!r.destination.empty()) {
+                        std::memcpy(r.destination.data(), slot.data + slot.prefix,
+                                    r.destination.size());
                     }
                 }
+                if (landed) {
+                    try { landed(slot.orig_index); } catch (...) { callback_err = std::current_exception(); }
+                }
+            }
+            submit_slot(idx);
+        };
+
+        while (in_flight > 0) {
+            flush();
+            // Check for any slots marked done by flush() error
+            for (std::size_t s = 0; s < initial; ++s) {
+                if (slots[s].done && slots[s].error != 0 && first_err == 0) {
+                    first_err = slots[s].error;
+                    err_file = slots[s].file;
+                }
+            }
+            // Wait for at least one completion, then harvest all immediately ready CQEs
+            auto cqe = complete();
+            handle_cqe(cqe.first, cqe.second);
+            while (in_flight > 0 && try_complete(cqe)) {
+                handle_cqe(cqe.first, cqe.second);
             }
         }
+
+        if (first_err != 0) {
+#if defined(__linux__)
+            if (direct && (first_err == EINVAL || first_err == EOPNOTSUPP)) {
+                throw DirectReadUnsupported("file read queue: unsupported direct I/O");
+            }
+#endif
+            throw FileReadError("file read queue: " + paths[err_file].string() +
+                                (first_err == -1 ? " ends early"
+                                                 : " read failed (error " +
+                                                       std::to_string(first_err) + ")"));
+        }
+        if (callback_err) { std::rethrow_exception(callback_err); }
     }
 };
 
@@ -361,14 +486,19 @@ std::unique_ptr<FileReadQueue> FileReadQueue::open(
 
 FileReadQueue::FileReadQueue(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
 FileReadQueue::~FileReadQueue() = default;
-void FileReadQueue::read(std::span<const QueuedFileRead> reads) { impl_->read(reads); }
+void FileReadQueue::read(std::span<const QueuedFileRead> reads) { impl_->read(reads, {}); }
+void FileReadQueue::read(std::span<const QueuedFileRead> reads,
+                         const std::function<void(std::size_t)>& landed) {
+    impl_->read(reads, landed);
+}
 const char* FileReadQueue::backend() const noexcept {
 #ifdef _WIN32
     return "iocp";
 #elif defined(__linux__)
     return "io_uring";
 #else
-    return "unavailable";
+    return "none";
 #endif
 }
+
 } // namespace ninfer
