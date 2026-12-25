@@ -174,7 +174,7 @@ void FileReadPool::read(std::span<const FileRead> reads,
             const std::size_t room  = part_bytes - std::size_t((read.offset + at) % kPage);
             std::size_t bytes = std::min(room, whole - at);
             if (mirror_base_) {
-                const auto stripe_left = kExpertMirrorStripe - (read.offset + at) % kExpertMirrorStripe;
+                const auto stripe_left = expert_mirror_run_remaining(read.offset + at);
                 bytes = std::min<std::size_t>(bytes, stripe_left);
             }
             parts_.push_back({i, at, bytes});

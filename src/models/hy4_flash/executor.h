@@ -59,6 +59,8 @@ struct ExecutorOptions {
     std::optional<qwen4_exp::NgramTableLayout> engram_table;
     QType engram_format = QType::GGUF_Q4_0;
     qwen4_exp::NgramReadOptions engram_read;
+    std::filesystem::path dfly_model_path;
+    std::uint32_t dfly_max_draft = 0;
 };
 
 struct PromptPiece {
@@ -123,6 +125,11 @@ public:
     [[nodiscard]] Tensor logits(std::uint32_t rows) const;
 
     [[nodiscard]] std::uint32_t draft_tokens() const noexcept;
+    [[nodiscard]] bool has_dfly21() const noexcept;
+    [[nodiscard]] std::uint32_t dfly21_max_draft() const noexcept;
+    std::int32_t dfly21_draft(std::uint32_t sequence, std::int32_t anchor_token,
+                              std::uint32_t max_draft, std::int32_t* out_tokens,
+                              float* out_conf);
     void verify(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> tokens,
                 std::span<const std::uint32_t> widths = {});
     void commit(std::span<const std::uint32_t> sequences, std::span<const std::uint32_t> accepted);

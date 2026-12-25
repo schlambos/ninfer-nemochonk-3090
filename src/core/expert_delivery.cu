@@ -213,7 +213,7 @@ __global__ void split_routes(const std::int32_t* ids, std::uint32_t pairs, int e
         if (counts[e]) { atomicAdd(&routes, 1u); }
     }
     __syncthreads();
-    const bool wide = pairs >= wide_min_pairs && 2 * routes >= std::uint32_t(experts);
+    const bool wide = (pairs >= wide_min_pairs && 2 * routes >= std::uint32_t(experts)) || (wide_min_pairs > 0 && routes >= 450u);
     const std::uintptr_t lent_low[2]{lent[0], lent[2]}, lent_high[2]{lent[1], lent[3]};
     const auto hit = [&](const void* entry) {
         const auto address = reinterpret_cast<std::uintptr_t>(entry);
@@ -522,7 +522,21 @@ struct ExpertDelivery::Impl {
     bool cold_demand = false, cold_reported = false;
     bool cold_direct_all = false;
     bool cpu_ram_only = false;
+    bool cpu_overlap_en = true;
+    bool rounds_ram_only = false;
+    std::uint32_t wide_min_pairs = 0;
+    std::size_t cpu_max_experts = 0;
     std::unique_ptr<HostExpertCache> host_cache;
+    // Dedicated worker overlapping RAM-only CPU expert compute with NVMe O_DIRECT reads.
+    std::thread cpu_overlap_thread;
+    std::mutex cpu_overlap_mu;
+    std::condition_variable cpu_overlap_cv;
+    bool cpu_overlap_stop = false;
+    bool cpu_overlap_busy = false;
+    bool cpu_overlap_done = false;
+    const ExpertCpuProducts::Work* cpu_overlap_work = nullptr;
+    ExpertCpuProducts::Done cpu_overlap_res{};
+    std::exception_ptr cpu_overlap_err;
     std::vector<std::uint8_t*> batch_direct_bufs;
     std::vector<std::size_t> batch_direct_caps;
     std::vector<std::int32_t> batch_host_slots;
@@ -1034,7 +1048,7 @@ struct ExpertDelivery::Impl {
             allocation.metadata_bytes += layer.tables.backing_bytes();
         }
         if (disk) {
-            half_bytes = aligned(std::max<std::uint64_t>(options.staging_bytes / 2, 256));
+            half_bytes = (aligned(std::max<std::uint64_t>(options.staging_bytes / 2, 4096)) + 4095ULL) & ~4095ULL;
             const auto mirror = expert_mirror_files(paths, options.disk.mirror);
             artifact_files    = mirror.empty() ? 0 : paths.size();
             std::vector<std::filesystem::path> all = paths;
@@ -1059,14 +1073,24 @@ struct ExpertDelivery::Impl {
                     char* end = nullptr;
                     const unsigned long long mib = std::strtoull(env, &end, 10);
                     if (end != env && mib > 0) {
+                        std::vector<std::vector<std::uint64_t>> layer_blobs(layers.size());
+                        for (std::size_t li = 0; li < layers.size(); ++li) {
+                            std::vector<std::uint64_t> lb(largest.size(), 0);
+                            for (const auto& ex : layers[li].source.experts) {
+                                for (std::size_t b = 0; b < ex.size() && b < lb.size(); ++b) {
+                                    lb[b] = std::max(lb[b], ex[b].bytes);
+                                }
+                            }
+                            layer_blobs[li] = std::move(lb);
+                        }
                         host_cache = std::make_unique<HostExpertCache>(
-                            std::uint64_t(mib) << 20, layers.size(), max_experts, largest);
+                            std::uint64_t(mib) << 20, max_experts, layer_blobs);
                         allocation.pinned_bytes += host_cache->pinned_bytes();
                         std::fprintf(stderr,
                                      "expert delivery: dynamic HostTier %.1f MiB (%zu S3-FIFO slots, "
-                                     "4KiB zero-copy O_DIRECT)\n",
+                                     "%zu size classes, 4KiB zero-copy O_DIRECT)\n",
                                      double(host_cache->pinned_bytes()) / 1048576.0,
-                                     host_cache->capacity());
+                                     host_cache->capacity(), host_cache->pool_count());
                     }
                 }
             }
@@ -1075,12 +1099,29 @@ struct ExpertDelivery::Impl {
             } else {
                 cpu_ram_only = (host_cache != nullptr);
             }
+            if (const char* env = std::getenv("NINFER_NO_CPU_OVERLAP"); env && env[0] && env[0] != '0') {
+                cpu_overlap_en = false;
+            }
+            if (const char* env = std::getenv("NINFER_ROUNDS_RAM_ONLY"); env && env[0]) {
+                rounds_ram_only = (env[0] != '0');
+            } else {
+                rounds_ram_only = (host_cache != nullptr);
+            }
+            wide_min_pairs = options.fxs ? kFxsWideMinPairs : (host_cache != nullptr ? 1024u : 0u);
+            if (const char* env = std::getenv("NINFER_WIDE_MIN_PAIRS"); env && env[0]) {
+                const long v = std::strtol(env, nullptr, 10);
+                if (v >= 0 && v <= 65536) { wide_min_pairs = std::uint32_t(v); }
+            }
+            if (const char* env = std::getenv("NINFER_CPU_MAX_EXPERTS"); env && env[0]) {
+                const long v = std::strtol(env, nullptr, 10);
+                if (v >= 0 && v <= 512) { cpu_max_experts = std::size_t(v); }
+            }
 #if defined(__linux__)
             if (!direct && (options.disk.cold_direct || host_cache != nullptr)) {
-                std::size_t qd = 64;
+                std::size_t qd = artifact_files != 0 ? 128 : 64;
                 if (const char* env = std::getenv("NINFER_DIRECT_QD"); env && env[0]) {
                     const long v = std::strtol(env, nullptr, 10);
-                    if (v >= 1 && v <= 256) { qd = std::size_t(v); }
+                    if (v >= 1 && v <= 512) { qd = std::size_t(v); }
                 }
                 cold_queue = FileReadQueue::open(all, true, qd);
                 cold_direct_all = (cold_queue != nullptr);
@@ -1434,6 +1475,14 @@ struct ExpertDelivery::Impl {
         ninfer::wait_for_stream(rank.stream);
         stopping.store(true, std::memory_order_release);
         if (service.joinable()) { service.join(); }
+        if (cpu_overlap_thread.joinable()) {
+            {
+                std::lock_guard clock(cpu_overlap_mu);
+                cpu_overlap_stop = true;
+            }
+            cpu_overlap_cv.notify_all();
+            cpu_overlap_thread.join();
+        }
         if (fxs_rehyd_thread.joinable()) {
             {
                 std::lock_guard rlock(fxs_rehyd_mu);
@@ -3961,17 +4010,74 @@ struct ExpertDelivery::Impl {
         pieces.push_back(std::move(piece));
     }
 
+    // Zero-copy dual-NVMe stripe splitter for cold_queue (io_uring O_DIRECT):
+    // When a drive mirror is configured (`artifact_files != 0`), split every read at
+    // `kExpertMirrorStripe` (1 MiB, always 4 KiB-aligned) boundaries so even stripes hit
+    // the primary NVMe and odd stripes hit the mirror NVMe in parallel — achieving 2x
+    // bandwidth even for a single 4 MiB expert and supporting 46 GiB sparse odd-stripe mirrors.
+    void read_cold_striped(std::span<const QueuedFileRead> orig_reads,
+                           const std::function<void(std::size_t)>& landed = {}) {
+        if (artifact_files == 0) {
+            cold_queue->read(orig_reads, landed);
+            return;
+        }
+        std::vector<QueuedFileRead> sub_reads;
+        std::vector<std::size_t> parent_of;
+        std::vector<std::uint32_t> remaining(orig_reads.size(), 0);
+        sub_reads.reserve(orig_reads.size() * 5);
+        parent_of.reserve(orig_reads.size() * 5);
+        for (std::size_t i = 0; i < orig_reads.size(); ++i) {
+            const auto& r = orig_reads[i];
+            if (r.destination.empty()) {
+                if (landed) { landed(i); }
+                continue;
+            }
+            const std::size_t base_file = r.file % artifact_files;
+            const std::uint64_t orig_aligned = r.offset & ~4095ULL;
+            const std::size_t total = r.destination.size();
+            std::size_t done = 0;
+            while (done < total) {
+                const std::uint64_t c_off = r.offset + done;
+                const std::uint64_t stripe_rem = expert_mirror_run_remaining(c_off);
+                const std::size_t c_len = static_cast<std::size_t>(
+                    std::min<std::uint64_t>(total - done, stripe_rem));
+                const std::size_t c_file =
+                    base_file + artifact_files * expert_mirror_copy(c_off);
+                std::uint8_t* c_dbuf = nullptr;
+                std::size_t c_dcap = 0;
+                if (r.direct_buf != nullptr) {
+                    const std::uint64_t c_aligned = c_off & ~4095ULL;
+                    const std::uint64_t delta = c_aligned - orig_aligned;
+                    const std::size_t c_pfx = static_cast<std::size_t>(c_off & 4095ULL);
+                    const std::size_t need = (c_pfx + c_len + 4095ULL) & ~4095ULL;
+                    if (delta + need <= r.direct_cap) {
+                        c_dbuf = r.direct_buf + delta;
+                        c_dcap = need;
+                    }
+                }
+                sub_reads.push_back({c_file, c_off,
+                                     {r.destination.data() + done, c_len},
+                                     true, c_dbuf, c_dcap});
+                parent_of.push_back(i);
+                ++remaining[i];
+                done += c_len;
+            }
+        }
+        if (sub_reads.empty()) { return; }
+        if (landed) {
+            cold_queue->read(sub_reads, [&](std::size_t sub_idx) {
+                const std::size_t p = parent_of[sub_idx];
+                if (--remaining[p] == 0) { landed(p); }
+            });
+        } else {
+            cold_queue->read(sub_reads);
+        }
+    }
+
     // Several reads share one bounded half. `landed` runs for each in turn once its bytes are there.
-    // With a drive mirror, a read whose offset lies in an odd stripe goes to the mirror's copy.
+    // With a drive mirror, every read splits across 1 MiB stripes over both drives.
     void read_now(std::span<const FileRead> reads,
                   const std::function<void(std::size_t)>& landed = {}) {
-        if (artifact_files != 0) {
-            striped_reads.assign(reads.begin(), reads.end());
-            for (auto& read : striped_reads) {
-                if (expert_mirror_copy(read.offset) == 1) { read.file += artifact_files; }
-            }
-            reads = striped_reads;
-        }
         const bool use_cold_queue =
             cold_queue && !reads.empty() &&
             (cold_direct_all || (cold_demand && std::all_of(reads.begin(), reads.end(), [](const auto& r) {
@@ -3982,7 +4088,7 @@ struct ExpertDelivery::Impl {
             batch.reserve(reads.size());
             const bool have_direct_meta =
                 (batch_direct_bufs.size() >= reads.size() && batch_direct_caps.size() >= reads.size() &&
-                 reads.data() == (artifact_files != 0 ? striped_reads.data() : batch_reads.data()));
+                 reads.data() == batch_reads.data());
             for (std::size_t i = 0; i < reads.size(); ++i) {
                 const auto& r = reads[i];
                 QueuedFileRead q{r.file, r.offset, r.destination, true, nullptr, 0};
@@ -3993,7 +4099,7 @@ struct ExpertDelivery::Impl {
                 batch.push_back(q);
             }
             try {
-                cold_queue->read(batch, landed);
+                read_cold_striped(batch, landed);
             } catch (const DirectReadUnsupported&) {
                 cold_queue.reset();
                 cold_direct_all = false;
@@ -4001,13 +4107,16 @@ struct ExpertDelivery::Impl {
             }
             if (cold_queue) {
                 if (!cold_reported) {
-                    std::fprintf(stderr, "cold experts: %s O_DIRECT streaming read succeeded (zero-copy=%d)\n",
-                                 cold_queue->backend(), have_direct_meta ? 1 : 0);
+                    std::fprintf(stderr,
+                                 "cold experts: %s O_DIRECT streaming read succeeded (zero-copy=%d, dual-stripe=%d)\n",
+                                 cold_queue->backend(), have_direct_meta ? 1 : 0,
+                                 artifact_files != 0 ? 1 : 0);
                     cold_reported = true;
                 }
                 return;
             }
         }
+        // FileReadPool already splits reads across kExpertMirrorStripe via mirror_base_.
         files->read(reads, landed);
     }
 
@@ -4029,7 +4138,8 @@ struct ExpertDelivery::Impl {
     // their part of its time by bytes.
     void flush_reads(cudaStream_t stream, std::vector<FileRead>* share = nullptr) {
         if (batch_reads.empty() && direct_reads.empty()) { return; }
-        CUDA_CHECK(ninfer::wait_for_event(copied[half]));
+        const bool used_staging = (staging_cursor > 0 || direct != nullptr);
+        if (used_staging) { CUDA_CHECK(ninfer::wait_for_event(copied[half])); }
         if (direct) {
             direct->read(direct_reads);
             transfer_batch(stream, batch_copies, cudaMemcpyDefault);
@@ -4066,7 +4176,10 @@ struct ExpertDelivery::Impl {
                                 share_bytes / (staged_bytes + share_bytes);
             }
         }
-        record(copied[half], stream);
+        if (used_staging) {
+            record(copied[half], stream);
+            half = 1 - half;
+        }
         batch_reads.clear();
         batch_direct_bufs.clear();
         batch_direct_caps.clear();
@@ -4075,7 +4188,6 @@ struct ExpertDelivery::Impl {
         direct_reads.clear();
         batch_copies.clear();
         staging_cursor = 0;
-        half = 1 - half;
     }
 
     // Direct reads: each extent's cover in the half being filled (whole blocks, so the cursor
@@ -4109,7 +4221,7 @@ struct ExpertDelivery::Impl {
         if (piece.host_slot >= 0 && host_cache && piece.extents.size() == 1) {
             const auto& extent = piece.extents[0];
             auto* dbuf = host_cache->stage_buf(piece.host_slot, piece.host_blob);
-            const std::size_t dcap = host_cache->blob_cap(piece.host_blob);
+            const std::size_t dcap = host_cache->blob_cap(piece.host_slot, piece.host_blob);
             auto* logical = dbuf + piece.host_prefix;
             batch_reads.push_back({extent.file, extent.offset,
                                    {logical, std::size_t(extent.bytes)}});
@@ -4377,22 +4489,25 @@ struct ExpertDelivery::Impl {
     void flush_pieces(ExpertDeliveryStats& delta, cudaStream_t stream) {
         std::vector<StagedCopy> pinned;
         pinned.reserve(pieces.size());
+        // Issue all pinned (HostTier RAM hit) H2D copies first as one contiguous batch so the
+        // GPU copy engine is immediately saturated while dual-NVMe io_uring reads cold misses.
         for (const auto& piece : pieces) {
-            if (piece.stored) {
-                stage_rans(piece, delta, stream);
-            } else if (piece.pinned) {
+            if (!piece.stored && piece.pinned) {
                 const std::uint64_t copy_bytes = piece.pal2 ? piece.pal2 : piece.bytes;
                 pinned.push_back({piece.target, reinterpret_cast<const std::uint8_t*>(piece.pinned),
                                   static_cast<std::size_t>(copy_bytes),
                                   reinterpret_cast<const std::uint8_t*>(piece.pinned_device)});
-            } else {
-                transfer_batch(stream, pinned, cudaMemcpyHostToDevice);
-                pinned.clear();
-                stage(piece, delta, stream);
             }
             delta.copied_bytes += piece.stored ? piece.stored : (piece.pal2 ? piece.pal2 : piece.bytes);
         }
         transfer_batch(stream, pinned, cudaMemcpyHostToDevice);
+        for (const auto& piece : pieces) {
+            if (piece.stored) {
+                stage_rans(piece, delta, stream);
+            } else if (!piece.pinned) {
+                stage(piece, delta, stream);
+            }
+        }
         if (any_rans) { launch_decode(stream, rans_stage(stream), false); }
         flush_reads(stream, direct ? nullptr : share_reads);
         if (any_rans) { launch_decode(stream, rans_stage(stream)); }
@@ -4511,6 +4626,7 @@ struct ExpertDelivery::Impl {
                 slot.pending = false;
                 point_slot(it->layer, it->expert, it->slot);
                 tier->set(it->layer, it->expert, ExpertTier::State::Held);
+                if (host_cache) { host_cache->release_to_vram(it->layer, it->expert); }
             }
             it = deferred.erase(it);
         }
@@ -4533,6 +4649,7 @@ struct ExpertDelivery::Impl {
         for (const auto& swap : swaps) {
             auto& layer = layers[swap.layer];
             if (layer.slot_of[std::size_t(swap.in)] >= 0) { continue; }
+            if (rounds_ram_only && !expert_in_host_ram(swap.layer, swap.in)) { continue; }
             std::int32_t s = -1;
             if (swap.out < 0) {
                 auto& free = pools[layer.pool].free;
@@ -4581,6 +4698,8 @@ struct ExpertDelivery::Impl {
                                           : (blob.pal2_bytes ? blob.pal2_bytes : blob.bytes);
                 bytes += bsz;
                 if (blob.pinned) { continue; }
+                if (host_cache && !blob.stored_bytes && !blob.pal2_bytes &&
+                    host_cache->contains(d.layer, d.expert)) { continue; }
                 if (!direct) {
                     file_bytes += bsz;
                     continue;
@@ -4877,10 +4996,22 @@ struct ExpertDelivery::Impl {
             count = std::min(eligible,
                              std::size_t(std::lround(double(order.size()) * options.cpu.share)));
         }
+        if (cpu_max_experts > 0 && count > 0) {
+            std::size_t gpu_file_misses = 0;
+            for (int e = 0; e < int(layer.source.experts.size()); ++e) {
+                if ((needed[e] & kMiss) && !expert_in_host_ram(li, e)) { ++gpu_file_misses; }
+            }
+            if (gpu_file_misses < 2) { count = 0; }
+            else { count = std::min(count, cpu_max_experts); }
+        }
         share_out.clear();
         for (std::size_t i = order.size() - count; i < order.size(); ++i) {
-            share_out.push_back(order[i].second);
-            call_cpu[std::size_t(order[i].second)] = 1;
+            const auto e = order[i].second;
+            share_out.push_back(e);
+            call_cpu[std::size_t(e)] = 1;
+            if (host_cache && on_file(layer.source.experts[std::size_t(e)])) {
+                (void)host_cache->lookup(li, e, /*count_stats=*/false);
+            }
         }
         return share_out;
     }
@@ -5004,16 +5135,28 @@ struct ExpertDelivery::Impl {
             for (const auto& read : batch_reads) { staged_bytes += double(read.destination.size()); }
             for (const auto& read : reads) { share_bytes += double(read.destination.size()); }
             batch_reads.insert(batch_reads.end(), reads.begin(), reads.end());
+            batch_direct_bufs.resize(batch_reads.size(), nullptr);
+            batch_direct_caps.resize(batch_reads.size(), 0);
+            batch_host_slots.resize(batch_reads.size(), -1);
             const auto reading = std::chrono::steady_clock::now();
             try {
                 read_now(batch_reads, [&](std::size_t i) {
                     if (i < dma_count) {
+                        if (i < batch_host_slots.size() && batch_host_slots[i] >= 0) {
+                            complete_host_stage_blob(batch_host_slots[i]);
+                        }
                         const auto& copy = batch_copies[i];
                         transfer(copies, copy.target, copy.source, copy.bytes,
                                  cudaMemcpyHostToDevice);
                     }
                 });
             } catch (...) {
+                abort_host_stages();
+                batch_reads.clear();
+                batch_direct_bufs.clear();
+                batch_direct_caps.clear();
+                batch_host_slots.clear();
+                batch_copies.clear();
                 if (have_dma) { record(copied[half], copies); }
                 throw;
             }
@@ -5030,11 +5173,112 @@ struct ExpertDelivery::Impl {
                 half = 1 - half;
             }
             batch_reads.clear();
+            batch_direct_bufs.clear();
+            batch_direct_caps.clear();
+            batch_host_slots.clear();
+            host_stage_pending.clear();
             direct_reads.clear();
             pieces.clear();
             zeroes.clear();
             launch(copies);
             if (timed) { record(copies_done, copies); }
+        } else if (reads.empty() && !pieces.empty() && cpu_overlap_en) {
+            // All CPU experts are RAM-resident (pinned/HostTier) and GPU has misses to fetch:
+            // run CPU AVX2 compute concurrently with io_uring NVMe reads & H2D DMA.
+            const auto* ids_ov = static_cast<const std::int32_t*>(host_ids->data());
+            ExpertCpuProducts::Work work_ov;
+            work_ov.layer    = li;
+            work_ov.experts  = cpu;
+            work_ov.blobs    = blobs;
+            work_ov.rans     = rans;
+            work_ov.pal2     = pal2;
+            work_ov.ids      = {ids_ov, pairs};
+            work_ov.inputs   = static_cast<const std::byte*>(host_inputs->data());
+            work_ov.products = static_cast<std::byte*>(host_products->data());
+            work_ov.pool     = pool.get();
+            if (!cpu_overlap_thread.joinable()) {
+                cpu_overlap_thread = std::thread([this] {
+                    std::unique_lock lock(cpu_overlap_mu);
+                    for (;;) {
+                        cpu_overlap_cv.wait(lock, [&] { return cpu_overlap_stop || cpu_overlap_busy; });
+                        if (cpu_overlap_stop) { return; }
+                        const auto* w = cpu_overlap_work;
+                        lock.unlock();
+                        ExpertCpuProducts::Done res{};
+                        std::exception_ptr err;
+                        try {
+                            res = options.cpu.products->compute(*w);
+                        } catch (...) { err = std::current_exception(); }
+                        lock.lock();
+                        cpu_overlap_res  = res;
+                        cpu_overlap_err  = err;
+                        cpu_overlap_busy = false;
+                        cpu_overlap_done = true;
+                        cpu_overlap_cv.notify_one();
+                    }
+                });
+            }
+            {
+                std::lock_guard lock(cpu_overlap_mu);
+                cpu_overlap_work = &work_ov;
+                cpu_overlap_done = false;
+                cpu_overlap_err  = nullptr;
+                cpu_overlap_busy = true;
+            }
+            cpu_overlap_cv.notify_one();
+            std::exception_ptr issue_err;
+            try {
+                issue();
+            } catch (...) { issue_err = std::current_exception(); }
+            ExpertCpuProducts::Done ov_res{};
+            std::exception_ptr ov_err;
+            {
+                std::unique_lock lock(cpu_overlap_mu);
+                cpu_overlap_cv.wait(lock, [&] { return cpu_overlap_done; });
+                ov_res = cpu_overlap_res;
+                ov_err = cpu_overlap_err;
+            }
+            if (issue_err) { std::rethrow_exception(issue_err); }
+            if (ov_err) { std::rethrow_exception(ov_err); }
+            const auto [used, microseconds] = ov_res;
+            if (used > options.cpu.product_bytes) {
+                throw std::logic_error("expert delivery: CPU products exceed their buffer");
+            }
+            auto* missing = static_cast<std::int32_t*>(host_missing->data());
+            auto* listed  = missing + options.pair_capacity;
+            const int experts = int(layer.source.experts.size());
+            const auto left   = [&](std::int32_t e) {
+                return e >= 0 && e < experts && (needed[e] & kMiss) && !call_cpu[std::size_t(e)];
+            };
+            for (std::uint32_t p = 0; p < pairs; ++p) { missing[p] = left(ids_ov[p]) ? ids_ov[p] : -1; }
+            listed[0] = 0;
+            for (int e = 0; e < experts; ++e) {
+                if (left(e)) { listed[1 + listed[0]++] = e; }
+            }
+            std::vector<StagedCopy> result_copies;
+            result_copies.reserve(used != 0 ? 4 : 3);
+            result_copies.push_back({missing_ids.p, reinterpret_cast<const std::uint8_t*>(missing),
+                                     std::size_t(pairs) * 4});
+            result_copies.push_back({missing_experts, reinterpret_cast<const std::uint8_t*>(listed),
+                                     std::size_t(1 + listed[0]) * 4});
+            if (used != 0) {
+                result_copies.push_back({products.p,
+                                         static_cast<const std::uint8_t*>(host_products->data()), used});
+            }
+            *flag = 1;
+            result_copies.push_back({cpu_flag.p, reinterpret_cast<const std::uint8_t*>(flag), 4});
+            transfer_batch(copies, result_copies, cudaMemcpyHostToDevice);
+            double work_done = 0;
+            for (const auto e : cpu) {
+                const int n = int(needed[e] & kCountMask);
+                delta.cpu_pairs += std::uint64_t(n);
+                work_done += ExpertSplit::cpu_work(megabytes(li), n);
+            }
+            tier->observe(ExpertTier::Service::Cpu, microseconds / double(cpu.size()));
+            delta.cpu_experts += cpu.size();
+            delta.read_bytes += file_bytes;
+            if (options.cpu.balance) { split.computed(work_done, microseconds); }
+            return;
         } else {
             share_reads   = reads.empty() ? nullptr : &reads;
             share_read_us = -1;
@@ -5159,8 +5403,8 @@ struct ExpertDelivery::Impl {
             }
         }
         const bool wide =
-            request.width >= (options.fxs ? kFxsWideMinPairs : 0u) &&
-            2 * routes >= std::uint32_t(experts);
+            ((request.width >= wide_min_pairs && 2 * routes >= std::uint32_t(experts)) ||
+             (wide_min_pairs > 0 && routes >= 450u));
         if (options.fxs) {
             fxs_commit_d2h(/*wait_all=*/wide, wide ? std::nullopt : std::optional<std::size_t>(li));
         }
@@ -6394,7 +6638,7 @@ ExpertDelivery::Call ExpertDelivery::begin(std::size_t index, const std::int32_t
         copies.bytes[0] = pairs * 4;
     }
     split_routes<<<1, pairs <= 256 ? 256 : 1024, std::size_t(experts) * 4, stream>>>(
-        ids, pairs, experts, p.options.fxs ? Impl::kFxsWideMinPairs : 0u,
+        ids, pairs, experts, p.wide_min_pairs,
         static_cast<const void* const*>(layer.tables.p), low,
         low + p.cache_span, static_cast<const std::uintptr_t*>(p.lent_ranges.p),
         static_cast<std::int32_t*>(p.cached_ids.p), static_cast<std::int32_t*>(p.missing_ids.p),
@@ -7004,8 +7248,8 @@ void ExpertDelivery::prime(const std::vector<std::vector<std::uint64_t>>* profil
             p.host_cache->begin_epoch();
             std::vector<std::pair<std::size_t, std::int32_t>> seed_list;
             seed_list.reserve(p.host_cache->capacity());
+            // Seed up to each pool's exact capacity by scanning ranked candidates.
             for (const auto& [cnt, li, e] : ranked) {
-                if (seed_list.size() >= p.host_cache->capacity()) { break; }
                 if (p.layers[li].slot_of[std::size_t(e)] >= 0) { continue; }
                 const auto& blobs = p.layers[li].source.experts[std::size_t(e)];
                 bool ok = !blobs.empty() && blobs.size() <= HostExpertCache::kMaxBlobs;
@@ -7030,6 +7274,7 @@ void ExpertDelivery::prime(const std::vector<std::vector<std::uint64_t>>* profil
                 staged_slots.reserve(end - off);
                 for (std::size_t j = off; j < end; ++j) {
                     const auto [li, e] = seed_list[j];
+                    if (!p.host_cache->has_free(li)) { continue; }
                     const auto& blobs = p.layers[li].source.experts[std::size_t(e)];
                     std::uint32_t prefixes[HostExpertCache::kMaxBlobs]{};
                     for (std::size_t b = 0; b < blobs.size(); ++b) {
@@ -7038,12 +7283,12 @@ void ExpertDelivery::prime(const std::vector<std::vector<std::uint64_t>>* profil
                     }
                     const std::int32_t st = p.host_cache->stage_begin(
                         li, e, std::span<const std::uint32_t>(prefixes, blobs.size()));
-                    if (st < 0) { break; }
+                    if (st < 0) { continue; }
                     staged_slots.push_back(st);
                     for (std::size_t b = 0; b < blobs.size(); ++b) {
                         const auto& ex = blobs[b].extents[0];
                         auto* dbuf = p.host_cache->stage_buf(st, b);
-                        const std::size_t dcap = p.host_cache->blob_cap(b);
+                        const std::size_t dcap = p.host_cache->blob_cap(st, b);
                         auto* logical = dbuf + prefixes[b];
                         qreads.push_back({ex.file, ex.offset, {logical, std::size_t(ex.bytes)},
                                           true, dbuf, dcap});
@@ -7052,7 +7297,7 @@ void ExpertDelivery::prime(const std::vector<std::vector<std::uint64_t>>* profil
                 }
                 if (p.cold_queue && !qreads.empty()) {
                     try {
-                        p.cold_queue->read(qreads);
+                        p.read_cold_striped(qreads);
                     } catch (const DirectReadUnsupported&) {
                         p.cold_queue.reset();
                         p.cold_direct_all = false;

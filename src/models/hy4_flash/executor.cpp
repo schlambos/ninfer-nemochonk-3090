@@ -10,6 +10,7 @@
 #include "core/qtype.h"
 #include "core/weight_view.h"
 #include "models/hy4_flash/cpu_experts.h"
+#include "models/hy4_flash/dfly21.h"
 #include "models/hy4_flash/kernels.h"
 #include "ninfer/ops/batch_rows.h"
 #include "ninfer/ops/linear_policy.h"
@@ -122,6 +123,7 @@ struct PreparedLayer {
     int swa_idx    = -1;
     int engram_idx = -1;
     int moe_idx    = -1;
+    int dfly_idx   = -1;
 
     PreparedIhc hc_attn, hc_ffn;
     const float* input_norm          = nullptr;
@@ -220,6 +222,17 @@ struct Executor::Impl {
     std::unique_ptr<PinnedHostBuffer> h_slots;
     DeviceBuffer d_slots_map, d_cache_data, d_fetch;
     std::uint64_t cache_hits = 0, cache_misses = 0;
+
+    // Native DFly2.1 block drafter + per-sequence target capture state
+    std::unique_ptr<Dfly21Drafter> dfly21;
+    std::vector<int> dfly_sparse_idx;
+    DeviceBuffer d_dfly_h_cand;                        // [kMaxLogitRows][H] F32
+    DeviceBuffer d_dfly_seq_h;                         // [S][H] F32
+    std::vector<DeviceBuffer> d_dfly_vis_pos;          // [n_dfly] of [kMaxDecodeGraphT][topk] I32
+    std::vector<DeviceBuffer> d_dfly_vis_count;        // [n_dfly] of [kMaxDecodeGraphT] I32
+    std::vector<DeviceBuffer> d_dfly_seq_vis_pos;      // [n_dfly] of [S][topk] I32
+    std::vector<DeviceBuffer> d_dfly_seq_vis_count;    // [n_dfly] of [S] I32
+    std::vector<std::uint32_t> dfly_state_pos;         // [S], UINT32_MAX when invalid
 
     // Host/Disk ExpertDelivery + CPU experts
     std::unique_ptr<CpuExperts> cpu_experts;
@@ -320,6 +333,7 @@ struct Executor::Impl {
         DecodeGraphExecutable exec;
     };
     std::map<int, GraphEntry> decode_graphs;
+    std::map<int, bool> graph_oom_t;
 
     std::uint64_t kv_bytes_total        = 0;
     std::uint64_t workspace_bytes_total = 0;
@@ -767,6 +781,41 @@ struct Executor::Impl {
             d_ep_parts_ptrs.copy_from_host(part_ptrs.data(), part_ptrs.size() * sizeof(void*));
         }
 
+        // Native DFly2.1 drafter (allocated before ExpertDelivery so cache reserves remaining VRAM)
+        if (!options.dfly_model_path.empty()) {
+            dfly21 = std::make_unique<Dfly21Drafter>(options.dfly_model_path, stream);
+            if (const char* st = std::getenv("NINFER_DFLY_SELFTEST");
+                st && st[0] && std::strcmp(st, "0") != 0) {
+                dfly21->run_selftest(stream);
+            }
+            const auto& dhp = dfly21->hparams();
+            const std::size_t nl = dhp.target_kv_layers.size();
+            dfly_sparse_idx.resize(nl, -1);
+            for (std::size_t dl = 0; dl < nl; ++dl) {
+                const int il = dhp.target_kv_layers[dl];
+                if (il < 0 || il >= int(cfg.num_hidden_layers) || layers[il].is_swa ||
+                    layers[il].sparse_idx < 0) {
+                    throw std::runtime_error("dfly21: target_kv_layer " + std::to_string(il) +
+                                             " is not a sparse target layer");
+                }
+                layers[il].dfly_idx = int(dl);
+                dfly_sparse_idx[dl] = layers[il].sparse_idx;
+            }
+            d_dfly_h_cand = alloc(std::size_t(Executor::kMaxLogitRows) * H * 4);
+            d_dfly_seq_h  = alloc(S * H * 4);
+            d_dfly_vis_pos.resize(nl);
+            d_dfly_vis_count.resize(nl);
+            d_dfly_seq_vis_pos.resize(nl);
+            d_dfly_seq_vis_count.resize(nl);
+            for (std::size_t dl = 0; dl < nl; ++dl) {
+                d_dfly_vis_pos[dl]       = alloc(std::size_t(kMaxDecodeGraphT) * cfg.index_topk * 4);
+                d_dfly_vis_count[dl]     = alloc(std::size_t(kMaxDecodeGraphT) * 4);
+                d_dfly_seq_vis_pos[dl]   = alloc(S * cfg.index_topk * 4);
+                d_dfly_seq_vis_count[dl] = alloc(S * 4);
+            }
+            dfly_state_pos.assign(S, UINT32_MAX);
+        }
+
         // Host / Disk ExpertDelivery + CPU experts
         if (offload) {
             std::vector<ExpertDeliveryLayer> del_layers;
@@ -800,7 +849,7 @@ struct Executor::Impl {
                 const unsigned long long mib = std::strtoull(env, nullptr, 10);
                 if (mib >= 64 && mib <= 4096) { dopts.keep_free_bytes = std::uint64_t(mib) << 20; }
             } else {
-                dopts.keep_free_bytes = 192ULL << 20;
+                dopts.keep_free_bytes = dfly21 ? (224ULL << 20) : (160ULL << 20);
             }
             if (options.expert_fxs) {
                 if (!options.expert_profile || options.lock_primed) {
@@ -1189,6 +1238,34 @@ struct Executor::Impl {
                     int(cfg.index_topk), cfg.index_select_tail,
                     static_cast<std::int32_t*>(d_vis_pos.p),
                     static_cast<std::int32_t*>(d_vis_count.p), stream);
+                if (dfly21 && pl.dfly_idx >= 0) {
+                    const int dl = pl.dfly_idx;
+                    if (!is_prefill && T <= kMaxDecodeGraphT) {
+                        check_cuda(cudaMemcpyAsync(d_dfly_vis_pos[dl].p, d_vis_pos.p,
+                                                   std::size_t(T) * cfg.index_topk * 4,
+                                                   cudaMemcpyDeviceToDevice, stream),
+                                   "dfly vis_pos");
+                        check_cuda(cudaMemcpyAsync(d_dfly_vis_count[dl].p, d_vis_count.p,
+                                                   std::size_t(T) * 4, cudaMemcpyDeviceToDevice,
+                                                   stream),
+                                   "dfly vis_count");
+                    } else if (is_prefill && T > 0) {
+                        check_cuda(cudaMemcpyAsync(
+                                       static_cast<std::int32_t*>(d_dfly_seq_vis_pos[dl].p) +
+                                           std::size_t(single_seq) * cfg.index_topk,
+                                       static_cast<const std::int32_t*>(d_vis_pos.p) +
+                                           std::size_t(T - 1) * cfg.index_topk,
+                                       std::size_t(cfg.index_topk) * 4, cudaMemcpyDeviceToDevice,
+                                       stream),
+                                   "dfly prefill vis_pos");
+                        check_cuda(cudaMemcpyAsync(
+                                       static_cast<std::int32_t*>(d_dfly_seq_vis_count[dl].p) +
+                                           single_seq,
+                                       static_cast<const std::int32_t*>(d_vis_count.p) + (T - 1),
+                                       4, cudaMemcpyDeviceToDevice, stream),
+                                   "dfly prefill vis_count");
+                    }
+                }
             }
 
             // Absorbed MLA attention
@@ -1427,10 +1504,11 @@ struct Executor::Impl {
         if (logit_rows > 0) {
             const int first_row = T - logit_rows;
             const float* h_tail = h_ptr + std::int64_t(first_row) * S * H;
+            float* head_f32 = dfly21 ? static_cast<float*>(d_dfly_h_cand.p) : nullptr;
             kernels::ihc_head_norm(h_tail, hc_head_fn, hc_head_scale, hc_head_base, final_norm,
                                    static_cast<float*>(d_hc_scratch.p), logit_rows, S, H,
                                    cfg.rms_norm_eps, cfg.hc_eps,
-                                   static_cast<__nv_bfloat16*>(d_head_in.p), nullptr, stream);
+                                   static_cast<__nv_bfloat16*>(d_head_in.p), head_f32, stream);
             project_bf16(output_head, static_cast<const __nv_bfloat16*>(d_head_in.p), logit_rows,
                          static_cast<__nv_bfloat16*>(d_logits_bf16.p) +
                              std::int64_t(logit_dst_row) * cfg.vocab_size);
@@ -1534,6 +1612,46 @@ struct Executor::Impl {
         execute_body(T, int(sequence), false, int(logit_rows), nullptr, true, logit_dst_row);
         positions[sequence]     = pos0 + std::uint32_t(T);
         rewind_floors[sequence] = positions[sequence];
+        if (dfly21) {
+            if (logit_rows > 0) {
+                const std::size_t H = cfg.hidden_size;
+                check_cuda(cudaMemcpyAsync(
+                               static_cast<float*>(d_dfly_seq_h.p) + std::size_t(sequence) * H,
+                               static_cast<const float*>(d_dfly_h_cand.p) +
+                                   std::size_t(logit_rows - 1) * H,
+                               H * 4, cudaMemcpyDeviceToDevice, stream),
+                           "dfly prefill h_prev");
+                dfly_state_pos[sequence] = positions[sequence];
+            } else {
+                dfly_state_pos[sequence] = UINT32_MAX;
+            }
+        }
+    }
+
+    void capture_dfly_seq_row(std::uint32_t seq, int row) {
+        if (!dfly21) { return; }
+        const std::size_t H = cfg.hidden_size;
+        check_cuda(cudaMemcpyAsync(
+                       static_cast<float*>(d_dfly_seq_h.p) + std::size_t(seq) * H,
+                       static_cast<const float*>(d_dfly_h_cand.p) + std::size_t(row) * H, H * 4,
+                       cudaMemcpyDeviceToDevice, stream),
+                   "dfly capture h_prev");
+        const std::size_t nl = d_dfly_vis_pos.size();
+        for (std::size_t dl = 0; dl < nl; ++dl) {
+            check_cuda(cudaMemcpyAsync(
+                           static_cast<std::int32_t*>(d_dfly_seq_vis_pos[dl].p) +
+                               std::size_t(seq) * cfg.index_topk,
+                           static_cast<const std::int32_t*>(d_dfly_vis_pos[dl].p) +
+                               std::size_t(row) * cfg.index_topk,
+                           std::size_t(cfg.index_topk) * 4, cudaMemcpyDeviceToDevice, stream),
+                       "dfly capture vis_pos");
+            check_cuda(cudaMemcpyAsync(
+                           static_cast<std::int32_t*>(d_dfly_seq_vis_count[dl].p) + seq,
+                           static_cast<const std::int32_t*>(d_dfly_vis_count[dl].p) + row, 4,
+                           cudaMemcpyDeviceToDevice, stream),
+                       "dfly capture vis_count");
+        }
+        dfly_state_pos[seq] = positions[seq];
     }
 
     // The blocks an image at `position` starts with: none where a block would end inside a pool.
@@ -1628,6 +1746,7 @@ void Executor::reset(std::uint32_t sequence) {
     impl_->image_floors.lower(sequence, 0);
     impl_->histories.at(sequence)     = {};
     impl_->compressed_ledger.at(sequence).clear();
+    if (impl_->dfly21) { impl_->dfly_state_pos.at(sequence) = UINT32_MAX; }
 }
 
 std::uint32_t Executor::position(std::uint32_t sequence) const {
@@ -1769,7 +1888,17 @@ void Executor::decode(std::span<const std::uint32_t> sequences,
     } else {
         impl_->execute_body(T, 0, true, T, nullptr, false);
     }
-    for (int i = 0; i < T; ++i) { ++impl_->positions[sequences[i]]; }
+    for (int i = 0; i < T; ++i) {
+        const std::uint32_t s = sequences[i];
+        ++impl_->positions[s];
+        if (impl_->dfly21) {
+            if (T <= kMaxDecodeGraphT) {
+                impl_->capture_dfly_seq_row(s, i);
+            } else {
+                impl_->dfly_state_pos[s] = UINT32_MAX;
+            }
+        }
+    }
 }
 
 Tensor Executor::logits(std::uint32_t rows) const {
@@ -1778,6 +1907,63 @@ Tensor Executor::logits(std::uint32_t rows) const {
 }
 
 std::uint32_t Executor::draft_tokens() const noexcept { return impl_->options.draft_tokens; }
+
+bool Executor::has_dfly21() const noexcept { return impl_->dfly21 != nullptr; }
+
+std::uint32_t Executor::dfly21_max_draft() const noexcept {
+    if (!impl_->dfly21) { return 0; }
+    const std::uint32_t dm = impl_->dfly21->max_draft_tokens();
+    return impl_->options.dfly_max_draft > 0 ? std::min(dm, impl_->options.dfly_max_draft) : dm;
+}
+
+std::int32_t Executor::dfly21_draft(std::uint32_t sequence, std::int32_t anchor_token,
+                                    std::uint32_t max_draft, std::int32_t* out_tokens,
+                                    float* out_conf) {
+    if (!impl_->dfly21 || max_draft == 0 || !out_tokens) { return 0; }
+    const std::uint32_t pos = impl_->positions.at(sequence);
+    if (pos < 1 || impl_->dfly_state_pos.at(sequence) != pos) { return 0; }
+    impl_->device.activate_rank(0);
+    const std::size_t nl = impl_->dfly_sparse_idx.size();
+    std::vector<const __half*> hist(nl);
+    std::vector<const std::int32_t*> vpos(nl);
+    std::vector<const std::int32_t*> vcnt(nl);
+    const std::size_t seq_kv_off =
+        std::size_t(sequence) * impl_->options.max_context * impl_->lat_dim;
+    for (std::size_t dl = 0; dl < nl; ++dl) {
+        const int si = impl_->dfly_sparse_idx[dl];
+        hist[dl]     = static_cast<const __half*>(impl_->sparse_caches[si].p) + seq_kv_off;
+        vpos[dl]     = static_cast<const std::int32_t*>(impl_->d_dfly_seq_vis_pos[dl].p) +
+                       std::size_t(sequence) * impl_->cfg.index_topk;
+        vcnt[dl]     = static_cast<const std::int32_t*>(impl_->d_dfly_seq_vis_count[dl].p) + sequence;
+    }
+    auto make_ref = [](const LinearMatrix& m) {
+        return Dfly21TargetMatrix{
+            .is_bf16   = m.is_bf16,
+            .ggml      = m.ggml,
+            .data      = m.is_bf16 ? static_cast<const void*>(m.bf16) : static_cast<const void*>(m.w.qdata),
+            .rows      = m.rows,
+            .k         = m.k,
+            .row_bytes = m.row_bytes,
+        };
+    };
+    Dfly21DraftRequest req{
+        .token_embedding = make_ref(impl_->token_embedding),
+        .output_head     = make_ref(impl_->output_head),
+        .freq_sparse     = static_cast<const float*>(impl_->freq_sparse.p),
+        .hist_caches     = hist,
+        .vis_pos         = vpos,
+        .vis_count       = vcnt,
+        .d_h_prev        = static_cast<const float*>(impl_->d_dfly_seq_h.p) +
+                           std::size_t(sequence) * impl_->cfg.hidden_size,
+        .anchor_token    = anchor_token,
+        .anchor_pos      = std::int32_t(pos),
+        .max_draft       = std::int32_t(std::min(max_draft, dfly21_max_draft())),
+        .out_tokens      = out_tokens,
+        .out_conf        = out_conf,
+        .stream          = impl_->stream,
+    };
+    return impl_->dfly21->draft(req);
+}
 
 void Executor::verify(std::span<const std::uint32_t> sequences,
                       std::span<const std::int32_t> tokens,
@@ -1834,7 +2020,38 @@ void Executor::verify(std::span<const std::uint32_t> sequences,
     }
     impl_->prepare_engram(seqs_u32, tokens, true);
     impl_->staged->record(impl_->stream);
-    impl_->execute_body(T, 0, true, T, nullptr, false);
+    const bool can_graph = impl_->options.cuda_graphs && !std::getenv("NINFER_NO_GRAPH") &&
+                           !std::getenv("NINFER_NO_VERIFY_GRAPH") &&
+                           !impl_->model.expert_parallel() && T <= kMaxDecodeGraphT &&
+                           !impl_->graph_oom_t[T];
+    if (can_graph) {
+        auto it = impl_->decode_graphs.find(T);
+        if (it == impl_->decode_graphs.end()) {
+            bool ok = false;
+            try {
+                auto& entry = impl_->decode_graphs[T];
+                entry.def.capture(impl_->stream, [&]() {
+                    impl_->execute_body(T, 0, true, T, nullptr, false);
+                });
+                entry.exec.instantiate(entry.def);
+                std::fprintf(stderr, "Hy4 graph captured T=%d delivery=%d (verify)\n", T,
+                             int(bool(impl_->delivery)));
+                entry.exec.launch(impl_->stream);
+                ok = true;
+            } catch (const std::exception& e) {
+                impl_->decode_graphs.erase(T);
+                impl_->graph_oom_t[T] = true;
+                (void)cudaGetLastError();
+                std::fprintf(stderr, "Hy4 graph capture T=%d skipped (%s); falling back to eager\n",
+                             T, e.what());
+            }
+            if (!ok) { impl_->execute_body(T, 0, true, T, nullptr, false); }
+        } else {
+            it->second.exec.launch(impl_->stream);
+        }
+    } else {
+        impl_->execute_body(T, 0, true, T, nullptr, false);
+    }
     // Restore histories & ledgers to pre-verify; commit() will finalize.
     for (std::size_t j = 0; j < sequences.size(); ++j) {
         impl_->histories[sequences[j]] = impl_->verify_histories[j];
@@ -1858,8 +2075,16 @@ void Executor::commit(std::span<const std::uint32_t> sequences,
                 impl_->histories.at(seq).push(cid, keep);
                 impl_->compressed_ledger.at(seq).push_back(cid);
             }
-            off += impl_->verify_widths[i];
         }
+        if (impl_->dfly21) {
+            if (accepted[i] > 0 && i < impl_->verify_widths.size() &&
+                int(off + accepted[i] - 1) < kMaxDecodeGraphT) {
+                impl_->capture_dfly_seq_row(seq, int(off + accepted[i] - 1));
+            } else {
+                impl_->dfly_state_pos.at(seq) = UINT32_MAX;
+            }
+        }
+        if (i < impl_->verify_widths.size()) { off += impl_->verify_widths[i]; }
     }
 }
 
@@ -1934,6 +2159,7 @@ void Executor::restore(std::uint32_t sequence, const SequenceSnapshot& snap) {
     if (impl_->compressed_ledger[sequence].size() > snap.position) {
         impl_->compressed_ledger[sequence].resize(snap.position);
     }
+    if (impl_->dfly21) { impl_->dfly_state_pos.at(sequence) = UINT32_MAX; }
 }
 
 std::uint32_t Executor::rewind_reach(std::uint32_t sequence, std::uint32_t position) const {
@@ -1970,6 +2196,7 @@ bool Executor::rewind(std::uint32_t sequence, std::uint32_t tokens) {
     }
     impl_->positions.at(sequence) = target;
     impl_->image_floors.lower(sequence, target);
+    if (impl_->dfly21) { impl_->dfly_state_pos.at(sequence) = UINT32_MAX; }
     return true;
 }
 

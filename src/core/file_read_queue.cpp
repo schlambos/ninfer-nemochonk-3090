@@ -361,13 +361,15 @@ struct FileReadQueue::Impl {
             }
         }
 
-        // Sort submission order by (file, offset) for NVMe locality while preserving orig index.
+        // Sort submission order by (offset, file) so multi-drive striped chunks interleave
+        // across NVMe drives while keeping ascending LBA order on each drive and keeping
+        // each expert's chunks contiguous for immediate landed() H2D overlap.
         std::vector<std::size_t> order(reads.size());
         std::iota(order.begin(), order.end(), 0);
         if (reads.size() > 1) {
             std::stable_sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
-                if (reads[a].file != reads[b].file) { return reads[a].file < reads[b].file; }
-                return reads[a].offset < reads[b].offset;
+                if (reads[a].offset != reads[b].offset) { return reads[a].offset < reads[b].offset; }
+                return reads[a].file < reads[b].file;
             });
         }
 

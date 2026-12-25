@@ -272,4 +272,54 @@ void unscale_columns(float* out, std::int64_t out_stride, int out_rows, int colu
                      const float* scale, cudaStream_t stream);
 void f32_to_bf16(const float* in, __nv_bfloat16* out, std::int64_t n, cudaStream_t stream);
 
+
+// ---- DFly2.1 native speculative drafter kernels (ported/adapted from chonk.cpp dfly21.{h,cpp}, MIT) ----
+
+// Split dequantized BF16 attn_kv_b [heads][qk_nope + v_dim][kv_lora] into
+// k_b [heads][kv_lora][qk_nope] (transposed) and v_b [heads][v_dim][kv_lora].
+void dfly21_split_kv_b_bf16(const __nv_bfloat16* raw, int heads, int qk_nope, int v_dim,
+                            int kv_lora, __nv_bfloat16* k_b, __nv_bfloat16* v_b,
+                            cudaStream_t stream);
+
+// RMS-norm `a` with `wa` into out_2d[0..d-1] and `b` with `wb` into out_2d[d..2*d-1].
+void dfly21_rmsnorm_concat_f32(const float* a, const float* wa, const float* b, const float* wb,
+                               int d, float eps, float* out_2d, cudaStream_t stream);
+
+// Add gate0 * fused to h[0], gate1 * fused to h[1] (if K>=2 && gate1), gate2 * fused to h[2].
+void dfly21_mtp_add_gates(float* h, const float* fused, const float* gate0, const float* gate1,
+                          const float* gate2, int K, int d, cudaStream_t stream);
+
+// Stateless DFly2.1 MLA attention over target sparse_caches history + current draft block keys.
+struct Dfly21MlaArgs {
+    const __half* q              = nullptr; // [K][heads][kv_lora + qk_rope]
+    int K = 0, heads = 32, kv_lora = 512, qk_rope = 64;
+    const __half* hist_cache     = nullptr; // target sparse_caches[si][seq * max_ctx * lat_dim]
+    int anchor_pos               = 0;       // dense history length when *vis_count == 0
+    const std::int32_t* vis_pos  = nullptr; // [top_k] target indexer picks at anchor_pos - 1
+    const std::int32_t* vis_count = nullptr; // [1] (0 => dense 0..anchor_pos-1, >0 => sparse)
+    const __half* draft_k        = nullptr; // [K][kv_lora + qk_rope]
+    bool causal                  = true;
+    const float* sinks           = nullptr; // [heads], nullable
+    float scale                  = 0.0625F;
+    __nv_bfloat16* out           = nullptr; // [K][heads][kv_lora]
+};
+void dfly21_mla_attention(const Dfly21MlaArgs& args, cudaStream_t stream);
+
+// If norm_w != nullptr: h[t] += rms_norm(sub[t], norm_w, eps); else h[t] += sub[t].
+void dfly21_residual_norm_add(float* h, const float* sub, const float* norm_w, int K, int d,
+                              float eps, cudaStream_t stream);
+
+// In-place scalar multiply x[i] *= *scale_ptr for i < n.
+void dfly21_scale_f32(float* x, int n, const float* scale_ptr, cudaStream_t stream);
+
+// Two-stage FP32 argmax over `vocab` with lowest-index tie-breaking.
+// tmp_val and tmp_idx must hold at least 64 elements.
+void dfly21_argmax_f32(const float* logits, int vocab, float* tmp_val, std::int32_t* tmp_idx,
+                       std::int32_t* out_tok, cudaStream_t stream);
+
+// Confidence head: *out_prob = sigmoid(dot([h_s; lc_low], conf_w) + *conf_b).
+void dfly21_confidence_head(const float* h_s, const float* lc_low, const float* conf_w,
+                            const float* conf_b, int d, int rank, bool with_lc, float* out_prob,
+                            cudaStream_t stream);
+
 } // namespace ninfer::models::hy4_flash::kernels

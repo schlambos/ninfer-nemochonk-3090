@@ -13,13 +13,22 @@
 
 namespace ninfer {
 
-// Bytes of one stripe: a read starting in an even stripe goes to the artifact's copy, in an odd
-// one to the mirror's.
-inline constexpr std::uint64_t kExpertMirrorStripe = 1ULL << 20;
+// Asymmetric dual-NVMe weighted striping cycle (4 MiB period = 2.5 MiB primary + 1.5 MiB mirror).
+// Both boundaries are 4 KiB-aligned for zero-copy O_DIRECT, giving 62.5% / 37.5% split on every
+// ~4 MiB expert (matching SN850 ~6.3 GB/s + DRAM-less BG6 ~3.7 GB/s -> ~9.85 GB/s combined).
+inline constexpr std::uint64_t kExpertMirrorStripe  = 4ULL << 20;
+inline constexpr std::uint64_t kExpertMirrorPrimary = 2560ULL << 10;
 
 // 0: the artifact's copy, 1: the mirror's.
 [[nodiscard]] constexpr std::size_t expert_mirror_copy(std::uint64_t offset) noexcept {
-    return static_cast<std::size_t>((offset / kExpertMirrorStripe) & 1U);
+    return (offset % kExpertMirrorStripe) < kExpertMirrorPrimary ? 0U : 1U;
+}
+
+// Bytes from `offset` until the next primary <-> mirror switch boundary.
+[[nodiscard]] constexpr std::uint64_t expert_mirror_run_remaining(std::uint64_t offset) noexcept {
+    const std::uint64_t pos = offset % kExpertMirrorStripe;
+    return pos < kExpertMirrorPrimary ? (kExpertMirrorPrimary - pos)
+                                      : (kExpertMirrorStripe - pos);
 }
 
 // The mirror copies of `files` in `directory`: each the same file name, a regular file of the same

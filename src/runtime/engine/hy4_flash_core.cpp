@@ -1,4 +1,5 @@
 #include "runtime/engine/hy4_flash_core.h"
+#include "models/hy4_flash/dfly21.h"
 #include "runtime/engine/prefill_policy.h"
 
 #include "artifact/formats.h"
@@ -118,9 +119,21 @@ ConstructedHy4Flash construct_hy4_flash(const EngineOptions& options, DeviceCont
     // wider default is unmeasured.
     const std::uint32_t lookup_drafts = runtime::lookup_round_width(
         speculative, 7, SpeculativeOptions::kNarrowLookupDraftTokens, "Hy4-Flash");
-    if (speculative.draft_tokens != 0) {
-        throw std::invalid_argument("Hy4-Flash has no drafter for --draft-tokens; a context "
-                                    "lookup's rounds take --lookup-draft-tokens");
+    std::filesystem::path dfly_model_path;
+    std::uint32_t dfly_drafts = 0;
+    if (const char* env = std::getenv("NINFER_HY4_DFLY_MODEL"); env && env[0]) {
+        dfly_model_path = env;
+        dfly_drafts     = speculative.draft_tokens != 0 ? speculative.draft_tokens : 7U;
+        if (const char* de = std::getenv("NINFER_HY4_DFLY_DRAFT"); de && de[0]) {
+            const long v = std::strtol(de, nullptr, 10);
+            if (v >= 1 && v <= 7) { dfly_drafts = std::uint32_t(v); }
+        }
+        if (dfly_drafts > 7) {
+            throw std::invalid_argument("Hy4-Flash DFly2.1 supports at most 7 draft tokens");
+        }
+    } else if (speculative.draft_tokens != 0) {
+        throw std::invalid_argument("Hy4-Flash has no drafter for --draft-tokens; set "
+                                    "NINFER_HY4_DFLY_MODEL or use --lookup-draft-tokens");
     }
     if (speculative.draft_min_p.value_or(0.0F) != 0 ||
         speculative.mtp_attention_window.value_or(0) != 0 || speculative.ngram_draft_tokens != 0 ||
@@ -254,7 +267,9 @@ ConstructedHy4Flash construct_hy4_flash(const EngineOptions& options, DeviceCont
     executor.max_context               = options.max_context;
     executor.sequences                 = std::clamp<std::uint32_t>(options.max_concurrency, 1, kMaximumConcurrency);
     executor.cuda_graphs               = resolve_cuda_graphs(options, !model->expert_banks().empty());
-    executor.draft_tokens              = lookup_drafts;
+    executor.dfly_model_path           = dfly_model_path;
+    executor.dfly_max_draft            = dfly_drafts;
+    executor.draft_tokens              = std::max(lookup_drafts, dfly_drafts);
     executor.expert_cache_bytes        = options.expert_cache_bytes;
     executor.expert_dma_share          = hybrid.dma_share;
     executor.expert_fxs                = hybrid.expert_fxs;
@@ -322,7 +337,7 @@ ConstructedHy4Flash construct_hy4_flash(const EngineOptions& options, DeviceCont
     publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
                        "Hy4-Flash: %u sequence(s), prompt chunks of %u tokens, F16 MLA+indexer KV "
                        "%.0f MiB, workspace %.0f MiB, Engram %s",
-                       executor.sequences, executor.prefill_chunk,
+                       executor.sequences, instance->executor->prompt_step(),
                        double(instance->executor->memory().kv_bytes) / 1048576.0,
                        double(instance->executor->memory().workspace_bytes) / 1048576.0,
                        instance->executor->engram_description().c_str());
@@ -361,6 +376,15 @@ ConstructedHy4Flash construct_hy4_flash(const EngineOptions& options, DeviceCont
                            "Hy4-Flash: context-lookup speculative decoding, %u-token match, up to %u "
                            "drafts a round",
                            speculative.lookup_ngram, lookup_drafts);
+    }
+    if (instance->executor->has_dfly21()) {
+        const auto dcfg = models::hy4_flash::dfly21_adaptive_config_from_env();
+        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+                           "Hy4-Flash: DFly2.1 speculative drafter (%s), up to %u drafts/round "
+                           "(adaptive=%d, alpha=%.2f, beta=%.2f, conf_thresh=%.2f)",
+                           dfly_model_path.filename().c_str(),
+                           instance->executor->dfly21_max_draft(), int(dcfg.enabled),
+                           dcfg.alpha_miss, dcfg.beta, dcfg.conf_thresh);
     }
     ConstructedHy4Flash out;
     const auto& stats              = model->storage_stats();
@@ -553,6 +577,11 @@ struct Hy4FlashCore::Impl {
     const bool reuse_prefixes;
     const std::uint32_t drafts;       // drafts a round; 0 without speculation
     const std::uint32_t lookup_ngram; // --lookup-ngram: tokens a context lookup matches; 0 is off
+    const bool has_dfly21;
+    const std::uint32_t dfly_max_draft;
+    const bool no_batch_gate;
+    models::hy4_flash::Dfly21AdaptiveConfig dfly_adaptive;
+    models::hy4_flash::Dfly21VramHitTracker dfly_hit_tracker;
     const DiagnosticObserver diagnostics;
 
     mutable std::mutex queue_mutex;
@@ -634,6 +663,10 @@ struct Hy4FlashCore::Impl {
           structured_output(options.structured_output),
           reuse_prefixes(i.executor->options().checkpoints), drafts(i.executor->draft_tokens()),
           lookup_ngram(options.speculative.lookup_ngram),
+          has_dfly21(i.executor->has_dfly21()),
+          dfly_max_draft(i.executor->dfly21_max_draft()),
+          no_batch_gate(std::getenv("NINFER_HY4_NO_BATCH_GATE") != nullptr),
+          dfly_adaptive(models::hy4_flash::dfly21_adaptive_config_from_env()),
           diagnostics(options.diagnostic_observer),
           slots(i.executor->options().sequences),
           decode_rounds_per_prefill(
@@ -2465,6 +2498,39 @@ struct Hy4FlashCore::Impl {
                     looked_up.push_back(1);
                     continue;
                 }
+                if (has_dfly21) {
+                    const auto rem = request->output.model_token_budget_remaining(
+                        request->budget->remaining());
+                    const std::uint32_t cap = std::uint32_t(std::min<std::size_t>(
+                        {steps, dfly_max_draft, rem > 1 ? rem - 1 : std::size_t(0)}));
+                    if (cap > 0) {
+                        float conf[8]{};
+                        const bool need_conf = dfly_adaptive.enabled ||
+                                               dfly_adaptive.conf_thresh > 0.0F ||
+                                               dfly_adaptive.cum_conf_min > 0.0F;
+                        const std::int32_t n = instance.executor->dfly21_draft(
+                            request->slot, request->feed.front(), cap, proposal.data(),
+                            need_conf ? conf : nullptr);
+                        int take = n;
+                        if (take > 0 && need_conf) {
+                            float vram_hit = 1.0F;
+                            if (dfly_adaptive.enabled) {
+                                const auto es = instance.executor->expert_stats();
+                                vram_hit      = dfly_hit_tracker.update(
+                                    es.hits, es.misses, (es.hits + es.misses) > 0);
+                            }
+                            take = models::hy4_flash::dfly21_choose_verify_len(
+                                conf, take, dfly_adaptive, vram_hit);
+                        }
+                        if (take > 0) {
+                            proposal.resize(std::size_t(take));
+                            proposals.push_back(std::move(proposal));
+                            speculative.push_back(request);
+                            looked_up.push_back(0);
+                            continue;
+                        }
+                    }
+                }
             }
             batch.push_back(request);
         }
@@ -2473,8 +2539,8 @@ struct Hy4FlashCore::Impl {
         }
         // The decoding requests alone, every one drafting: a step the batch gate times, plain while
         // plain steps of that many requests commit tokens faster than rounds.
-        const bool batch_gated = deferred.empty() && alone.empty() && batch.empty() &&
-                                 speculative.size() == decoding;
+        const bool batch_gated = !no_batch_gate && deferred.empty() && alone.empty() &&
+                                 batch.empty() && speculative.size() == decoding;
         if (batch_gated && decoding == 1) { batch_gate.lone(speculative.front()->id); }
         if (batch_gated && !batch_gate.speculates(decoding)) {
             batch.insert(batch.end(), speculative.begin(), speculative.end());
