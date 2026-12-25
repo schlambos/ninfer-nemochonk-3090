@@ -14,6 +14,7 @@
 #include "product/prompt_input/prompt_input.h"
 #include "models/deepseek_v41/config.h"
 #include "models/deepseek_v41/engram.h"
+#include "models/hy4_flash/engram.h"
 #include "models/qwen4_exp/config.h"
 #include "models/qwen4_exp/ngram_hash.h"
 #include "models/qwen4_exp/ngram_profile.h"
@@ -23,6 +24,7 @@
 #include <algorithm>
 #include <charconv>
 #include <chrono>
+#include <cstring>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
@@ -50,7 +52,7 @@ constexpr const char* kUsage =
     "usage: ninfer-ngram-profile <model.ninfer> --out PROFILE [--max-rows N] TEXT...\n"
     "       ninfer-ngram-profile <model.ninfer> --evaluate PROFILE [--row-bytes B] TEXT...\n"
     "\n"
-    "Counts the n-gram table rows (Qwen3.8-Flash-Next) or Engram table rows (DeepSeek-V4.1) a\n"
+    "Counts the n-gram table rows (Qwen3.8-Flash-Next) or Engram table rows (DeepSeek-V4.1/Hy4-Flash) a\n"
     "corpus addresses, from its tokens alone (no model runs), and writes them, the most frequent\n"
     "first, as a hot-row profile for --ngram-residency ram-hot.\n"
     "<model.ninfer> may also be OWNER/REPO or OWNER/REPO:FILE, a Hugging Face repository's\n"
@@ -145,6 +147,7 @@ struct Hash {
     std::vector<std::byte> tokenizer_json, tokenizer_config, generation_config, chat_template;
     std::shared_ptr<const models::qwen3_5::frontend::Tokenizer> tokenizer;
     std::optional<models::qwen3_5::Frontend> frontend;
+    std::optional<models::hy4_flash::EngramHasher> hy;
     std::optional<NgramHashConstants> constants;              // Flash-Next
     std::optional<models::deepseek_v41::EngramHasher> engram; // DeepSeek-V4.1
     std::int32_t eos            = 0;
@@ -157,6 +160,7 @@ struct Hash {
     explicit Hash(const std::filesystem::path& model) {
         const artifact::Reader reader(model);
         const auto& text    = reader.directory().component("text");
+        const bool hy4 = text.config.value("model_type", "") == "hy4_flash";
         const bool deepseek = reader.directory().components.contains("engram");
         const auto object   = [&](const char* role) {
             const auto found = text.resources.find(role);
@@ -183,11 +187,21 @@ struct Hash {
             .tokenizer = tokenizer,
             .public_token_count = static_cast<std::uint32_t>(tokenizer->vocab_size())};
         frontend.emplace(models::qwen3_5::make_frontend(resources,
-            {.architecture = deepseek ? models::Architecture::DeepSeekV41
+            {.architecture = hy4 ? models::Architecture::Hy4Flash : deepseek ? models::Architecture::DeepSeekV41
                                       : models::Architecture::Qwen4Exp,
              .vision_enabled = false,
              .max_context = std::numeric_limits<std::uint32_t>::max()}));
-        if (deepseek) {
+        if (hy4) {
+            const auto config = models::hy4_flash::parse_text_config(text.config);
+            const auto token_map = models::hy4_flash::engram_token_map(reader, config);
+            table_rows = config.engram.total_rows;
+            hy.emplace(config.engram, token_map);
+            per_token = hy->rows_per_token();
+            iq4_row_bytes = config.engram.head_dim / 32 * 18;
+            if (!per_token || !table_rows) { throw std::runtime_error("Hy4: no Engram rows"); }
+            // Scope the generated profile to this artifact.
+            std::memcpy(&fingerprint, reader.artifact_id().data(), sizeof(fingerprint));
+        } else if (deepseek) {
             const auto config    = models::deepseek_v41::parse_text_config(text.config);
             const auto token_map = models::deepseek_v41::engram_token_map(reader, config);
             fingerprint = models::deepseek_v41::engram_hash_fingerprint(config.engram, token_map);
@@ -214,6 +228,11 @@ struct Hash {
     void rows(std::span<const TokenId> ids, std::vector<std::uint64_t>& out) const {
         std::vector<std::int32_t> tokens(ids.begin(), ids.end());
         out.resize(tokens.size() * per_token);
+        if (hy) {
+            models::hy4_flash::EngramHasher::History history;
+            hy->rows(history, tokens, out.data(), nullptr);
+            return;
+        }
         if (engram) {
             models::deepseek_v41::EngramHasher::History history;
             engram->rows(history, tokens, out.data());

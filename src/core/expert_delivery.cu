@@ -1028,7 +1028,7 @@ struct ExpertDelivery::Impl {
             artifact_files    = mirror.empty() ? 0 : paths.size();
             std::vector<std::filesystem::path> all = paths;
             all.insert(all.end(), mirror.begin(), mirror.end());
-            files = std::make_unique<FileReadPool>(all);
+            files = std::make_unique<FileReadPool>(all, artifact_files);
             if (options.fxs) { fxs_rehyd_files = std::make_unique<FileReadPool>(all); }
             // Direct reads fill halves of whole blocks and a round area that holds the largest
             // expert's covers; host staging is then unused.
@@ -1838,23 +1838,32 @@ struct ExpertDelivery::Impl {
         if (!fxs_host) { return -1; }
         const int cls = (need <= fxs_host->normal_bytes) ? 0 : 1;
         if (need > fxs_host->large_bytes) { return -1; }
-        if (fxs_host->free_slots[cls].size() > min_keep) {
-            const auto h = fxs_host->free_slots[cls].back();
-            fxs_host->free_slots[cls].pop_back();
-            return h;
-        }
-        if (cls == 0 && fxs_host->free_slots[1].size() > std::max<std::size_t>(8, min_keep)) {
-            const auto h = fxs_host->free_slots[1].back();
-            fxs_host->free_slots[1].pop_back();
-            return h;
-        }
-        return -1;
+        const auto take = [&](int c, std::size_t keep) -> std::int32_t {
+            auto& free = fxs_host->free_slots[c];
+            if (free.size() <= keep) { return -1; }
+            for (auto i = free.size(); i > 0; --i) {
+                const auto h = free[i - 1];
+                if (fxs_host->slots[std::size_t(h)].capacity < need) { continue; }
+                free[i - 1] = free.back();
+                free.pop_back();
+                return h;
+            }
+            return -1;
+        };
+        const auto h = take(cls, min_keep);
+        if (h >= 0 || cls != 0) { return h; }
+        return take(1, std::max<std::size_t>(8, min_keep));
     }
     [[nodiscard]] bool fxs_has_host_slot(std::uint64_t need, std::size_t min_keep = 0) const {
         if (!fxs_host || need > fxs_host->large_bytes) { return false; }
         const int cls = (need <= fxs_host->normal_bytes) ? 0 : 1;
-        if (fxs_host->free_slots[cls].size() > min_keep) { return true; }
-        return cls == 0 && fxs_host->free_slots[1].size() > std::max<std::size_t>(8, min_keep);
+        const auto fits = [&](int c, std::size_t keep) {
+            const auto& free = fxs_host->free_slots[c];
+            return free.size() > keep && std::any_of(free.rbegin(), free.rend(), [&](auto h) {
+                return fxs_host->slots[std::size_t(h)].capacity >= need;
+            });
+        };
+        return fits(cls, min_keep) || (cls == 0 && fits(1, std::max<std::size_t>(8, min_keep)));
     }
     [[nodiscard]] bool fxs_expert_in_host(std::size_t li, std::int32_t e) const noexcept {
         const auto& layer = layers[li];

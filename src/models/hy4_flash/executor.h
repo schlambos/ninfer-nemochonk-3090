@@ -45,6 +45,8 @@ struct ExecutorOptions {
     std::uint32_t prefill_chunk = 2048;
     std::uint32_t sequences     = 1;
     bool cuda_graphs            = true;
+    bool expert_fxs             = false;
+    bool lock_primed            = false;
     std::uint32_t draft_tokens  = 0;
     bool checkpoints            = true;
     std::optional<std::uint64_t> expert_cache_bytes;

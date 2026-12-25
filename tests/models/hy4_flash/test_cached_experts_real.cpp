@@ -24,19 +24,24 @@ int main() {
     DeviceContext device(0);
     device.bind_to_current_thread();
     const artifact::Reader reader(path);
-    auto model = hy4::load_model(reader, {.artifact = path, .experts = ExpertResidency::Disk}, device);
+    const char* table_path = std::getenv("NINFER_HY4_ENGRAM");
+    hy4::LoadOptions load{.artifact = path, .experts = ExpertResidency::Disk,
+                          .engram_table = table_path ? table_path : ""};
+    auto model = hy4::load_model(reader, load, device);
     constexpr std::array<std::int32_t, 9> prompt{1, 7, 3, 5, 2, 8, 6, 4, 9};
     hy4::ExecutorOptions options;
     options.max_context = options.prefill_chunk = 32;
     options.expert_dma_share = 1.0F;
     if (model->config().engram.enabled()) {
-        const auto table = hy4::engram_table_source(reader, path, model->config(), {}, false);
+        const auto table = hy4::engram_table_source(reader, path, model->config(), load.engram_table, false);
         options.engram_table = table.layout;
         options.engram_format = table.row_format;
     }
     std::vector<std::uint16_t> reference;
+    std::vector<std::uint16_t> decoded[3];
     for (const std::uint64_t cache : {0ULL, 512ULL << 20}) {
         options.expert_cache_bytes = cache;
+        options.cuda_graphs = cache != 0;
         hy4::Executor executor(*model, device, options);
         executor.warm_up();
         for (int repeat = 0; repeat < 3; ++repeat) {
@@ -51,6 +56,21 @@ int main() {
             if (values != reference) {
                 std::cerr << "FAIL Hy4-Flash expert sum at cache " << cache
                           << " bytes on pass " << repeat + 1 << '\n';
+                return 1;
+            }
+        }
+        for (int step = 0; step < 3; ++step) {
+            const std::uint32_t seq = 0;
+            executor.decode({&seq, 1}, {&prompt[step], 1});
+            const auto logits = executor.logits(1);
+            std::vector<std::uint16_t> values(logits.ne[0]);
+            CUDA_CHECK(cudaMemcpyAsync(values.data(), logits.data, values.size() * sizeof(values[0]),
+                                       cudaMemcpyDeviceToHost, executor.head_stream()));
+            CUDA_CHECK(cudaStreamSynchronize(executor.head_stream()));
+            executor.check_experts();
+            if (!cache) { decoded[step] = values; }
+            if (values != decoded[step]) {
+                std::cerr << "FAIL Hy4-Flash graph logits step " << step << std::endl;
                 return 1;
             }
         }

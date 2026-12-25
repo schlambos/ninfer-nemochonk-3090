@@ -21,6 +21,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
+#include <cstdio>
 #include <cstring>
 #include <map>
 #include <memory>
@@ -213,10 +215,14 @@ struct Executor::Impl {
     std::unique_ptr<PinnedHostBuffer> h_engram_valid;
     DeviceBuffer d_engram_raw;
     DeviceBuffer d_engram_valid;
-    std::vector<std::uint64_t> h_engram_ids;
+    std::vector<std::uint64_t> h_engram_ids, cache_tags, fetch_ids;
+    std::unique_ptr<PinnedHostBuffer> h_slots;
+    DeviceBuffer d_slots_map, d_cache_data, d_fetch;
+    std::uint64_t cache_hits = 0, cache_misses = 0;
 
     // Host/Disk ExpertDelivery + CPU experts
     std::unique_ptr<CpuExperts> cpu_experts;
+    FxsHostPool fxs_pool;
     std::unique_ptr<ExpertDelivery> delivery;
     DeviceBuffer d_cpu_input_buf;
 
@@ -545,6 +551,16 @@ struct Executor::Impl {
             engram_row_bytes = options.engram_table->row_bytes;
             const std::size_t max_rows = std::size_t(max_t) * hasher->rows_per_token();
             h_engram_ids.resize(max_rows);
+            if (const auto* enabled = std::getenv("NINFER_HY4_VRAM_ROWS");
+                enabled && std::strcmp(enabled, "1") == 0) {
+                const auto count = hasher->rows_per_token();
+                cache_tags.assign(1u << 18, UINT64_MAX);
+                h_slots = std::make_unique<PinnedHostBuffer>(count * sizeof(int2));
+                d_slots_map = DeviceBuffer(count * sizeof(int2));
+                d_cache_data = DeviceBuffer(cache_tags.size() * engram_row_bytes);
+                d_fetch = DeviceBuffer(count * engram_row_bytes);
+                fetch_ids.reserve(count);
+            }
             h_engram_raw   = std::make_unique<PinnedHostBuffer>(max_rows * engram_row_bytes);
             h_engram_valid = std::make_unique<PinnedHostBuffer>(std::size_t(max_t));
             d_engram_raw   = DeviceBuffer(max_rows * engram_row_bytes);
@@ -711,6 +727,52 @@ struct Executor::Impl {
             dopts.top_k         = cfg.top_k_experts;
             dopts.cache_bytes   = options.expert_cache_bytes;
             dopts.disk          = options.expert_disk;
+            dopts.device_waits  = options.cuda_graphs;
+            dopts.lock_primed   = options.lock_primed;
+            // Mistral5 cost-aware tier (7aa706fe6). Hidden for the isolation control.
+            dopts.tier.cost_aware = std::getenv("NINFER_COST_TIER") != nullptr;
+            if (options.expert_fxs) {
+                if (!options.expert_profile || options.lock_primed) {
+                    throw std::invalid_argument("Hy4 FXS requires an unlocked routing profile");
+                }
+                // d80fe3067, mistral5/pal2_experts.cpp: existing pinned regions
+                // become exchange slots in place. Raw GGUF uses exact capacities,
+                // with the two down formats sharing the normal free list.
+                auto* fxs = &fxs_pool;
+                for (const auto& bank : del_layers) {
+                    for (const auto& blobs : bank.experts) {
+                        if (blobs.size() != 2 || blobs[0].bytes > UINT32_MAX ||
+                            blobs[1].bytes > UINT32_MAX || blobs[0].bytes <= blobs[1].bytes) {
+                            throw std::invalid_argument("Hy4 FXS requires two raw GGUF blobs");
+                        }
+                        fxs->normal_bytes = std::max(fxs->normal_bytes, std::uint32_t(blobs[1].bytes));
+                        fxs->large_bytes = std::max(fxs->large_bytes, std::uint32_t(blobs[0].bytes));
+                    }
+                }
+                for (std::uint32_t l = 0; l < del_layers.size(); ++l) {
+                    auto& exps = del_layers[l].experts;
+                    for (std::uint32_t e = 0; e < exps.size(); ++e) {
+                        // The pin cutoff may split an expert between the two blobs.
+                        // FXS swaps whole experts, so leave all such experts on disk.
+                        bool complete = exps[e].size() == 2;
+                        for (const auto& blob : exps[e]) { complete &= blob.pinned != nullptr; }
+                        if (!complete) { continue; }
+                        for (std::uint8_t b = 0; b < exps[e].size(); ++b) {
+                            auto& blob = exps[e][b];
+                            if (blob.origin.empty() || blob.stored_bytes || blob.pal2_bytes) {
+                                throw std::invalid_argument("Hy4 FXS requires raw file origins");
+                            }
+                            auto* at = const_cast<std::byte*>(static_cast<const std::byte*>(blob.pinned));
+                            fxs->slots.push_back(FxsHostSlot{at, blob.pinned_device, blob.pinned_region,
+                                std::uint32_t(blob.bytes), std::uint8_t(blob.bytes > fxs->normal_bytes),
+                                std::int32_t(l), std::int32_t(e), std::int8_t(b)});
+                        }
+                    }
+                }
+                if (fxs->slots.empty()) { throw std::invalid_argument("Hy4 FXS needs pinned memory"); }
+                dopts.fxs = true;
+                dopts.fxs_host = fxs;
+            }
             if (any_cpu && (!options.expert_dma_share || *options.expert_dma_share < 1.0F)) {
                 cpu_experts = std::make_unique<CpuExperts>(
                     std::move(cpu_layers), int(cfg.expert_latent_size), int(cfg.moe_intermediate),
@@ -1313,12 +1375,49 @@ struct Executor::Impl {
             }
         }
         const std::size_t total_rows = n_e * T * n_cols;
+        if (T == 1 && h_slots) {
+            auto* map = static_cast<int2*>(h_slots->data());
+            fetch_ids.clear();
+            for (std::size_t i = 0; i < total_rows; ++i) {
+                const auto row = h_engram_ids[i];
+                const std::uint32_t h = std::uint32_t(row) * 2654435761U;
+                const int at = int((std::uint64_t(h) * cache_tags.size()) >> 32);
+                bool collision = false;
+                for (std::size_t j = 0; j < i; ++j) { collision |= map[j].x == at; }
+                if (!collision && cache_tags[at] == row) {
+                    map[i] = {at, -1};
+                    ++cache_hits;
+                } else {
+                    map[i] = {collision ? -1 : at, int(fetch_ids.size())};
+                    fetch_ids.push_back(row);
+                    ++cache_misses;
+                }
+            }
+            const auto bytes = fetch_ids.size() * engram_row_bytes;
+            if (bytes) {
+                engram_reader->read_rows(fetch_ids,
+                    {static_cast<std::uint8_t*>(h_engram_raw->data()), bytes});
+                check_cuda(cudaMemcpyAsync(d_fetch.p, h_engram_raw->data(), bytes,
+                           cudaMemcpyHostToDevice, stream), "Engram cache fill");
+            }
+            check_cuda(cudaMemcpyAsync(d_slots_map.p, map, total_rows * sizeof(int2),
+                       cudaMemcpyHostToDevice, stream), "Engram cache slots");
+            kernels::engram_gather(static_cast<const int2*>(d_slots_map.p),
+                static_cast<const std::uint8_t*>(d_fetch.p),
+                static_cast<std::uint8_t*>(d_cache_data.p),
+                static_cast<std::uint8_t*>(d_engram_raw.p),
+                int(total_rows), int(engram_row_bytes), stream);
+            for (std::size_t i = 0; i < total_rows; ++i) {
+                if (map[i].x >= 0) { cache_tags[map[i].x] = h_engram_ids[i]; }
+            }
+        } else {
         engram_reader->read_rows(std::span<const std::uint64_t>(h_engram_ids.data(), total_rows),
                                  std::span<std::uint8_t>(static_cast<std::uint8_t*>(h_engram_raw->data()),
                                                          total_rows * engram_row_bytes));
         check_cuda(cudaMemcpyAsync(d_engram_raw.p, h_engram_raw->data(),
                                    total_rows * engram_row_bytes, cudaMemcpyHostToDevice, stream),
                    "engram raw H2D");
+        }
         check_cuda(cudaMemcpyAsync(d_engram_valid.p, h_engram_valid->data(), T,
                                    cudaMemcpyHostToDevice, stream),
                    "engram valid H2D");
@@ -1424,7 +1523,12 @@ struct Executor::Impl {
 Executor::Executor(const Model& model, DeviceContext& device, ExecutorOptions options)
     : impl_(std::make_unique<Impl>(model, device, std::move(options))) {}
 
-Executor::~Executor() = default;
+Executor::~Executor() {
+    if (impl_->h_slots) {
+        std::fprintf(stderr, "Hy4 Engram VRAM hits=%llu misses=%llu\n",
+            (unsigned long long)impl_->cache_hits, (unsigned long long)impl_->cache_misses);
+    }
+}
 
 const ExecutorOptions& Executor::options() const noexcept { return impl_->options; }
 
@@ -1566,7 +1670,7 @@ void Executor::decode(std::span<const std::uint32_t> sequences,
     impl_->prepare_engram(sequences, tokens, true);
     impl_->staged->record(impl_->stream);
 
-    const bool can_graph = impl_->options.cuda_graphs && impl_->delivery == nullptr &&
+    const bool can_graph = impl_->options.cuda_graphs && !std::getenv("NINFER_NO_GRAPH") &&
                            !impl_->model.expert_parallel() && T <= kMaxDecodeGraphT;
     if (can_graph) {
         auto it = impl_->decode_graphs.find(T);
@@ -1576,6 +1680,7 @@ void Executor::decode(std::span<const std::uint32_t> sequences,
                 impl_->execute_body(T, 0, true, T, nullptr, false);
             });
             entry.exec.instantiate(entry.def);
+            std::fprintf(stderr, "Hy4 graph captured T=%d delivery=%d\n", T, int(bool(impl_->delivery)));
             entry.exec.launch(impl_->stream);
         } else {
             it->second.exec.launch(impl_->stream);

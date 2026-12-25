@@ -1,6 +1,10 @@
 #include "core/file_read_pool.h"
 
 #include "core/file_read_error.h"
+#include "core/expert_mirror.h"
+#include <cstdlib>
+#include <charconv>
+#include <cstring>
 
 #include <algorithm>
 #include <limits>
@@ -28,6 +32,21 @@ namespace {
 
 constexpr std::size_t kThreads = 8, kPart = 512ULL << 10, kPage = 4096;
 
+std::size_t reader_threads() {
+    const char* value = std::getenv("NINFER_READ_THREADS");
+    if (value == nullptr) { return kThreads; }
+    const char* const end = value + std::strlen(value);
+    std::size_t threads = 0;
+    const auto [last, error] = std::from_chars(value, end, threads);
+    if (error != std::errc{} || last != end || threads < 1 || threads > 24) {
+        throw std::invalid_argument("NINFER_READ_THREADS must be 1..24");
+    }
+    return threads;
+}
+bool enabled(const char* name) {
+    const char* value = std::getenv(name);
+    return value != nullptr && value[0] == '1' && value[1] == '\0';
+}
 } // namespace
 
 struct FileReadPool::File {
@@ -55,6 +74,12 @@ struct FileReadPool::File {
             throw std::runtime_error("file read pool: cannot open " + path.string() + ": " +
                                      std::strerror(errno));
         }
+#    ifdef POSIX_FADV_RANDOM
+        // Same per-handle hint as artifact/file_io.cpp; never change system readahead.
+        if (enabled("NINFER_READ_RANDOM")) {
+            (void)::posix_fadvise(handle, 0, 0, POSIX_FADV_RANDOM);
+        }
+#    endif
     }
     ~File() { ::close(handle); }
 #endif
@@ -117,8 +142,12 @@ private:
 #endif
 };
 
-FileReadPool::FileReadPool(std::span<const std::filesystem::path> paths)
-    : pool_(kThreads, "file reads") {
+FileReadPool::FileReadPool(std::span<const std::filesystem::path> paths, std::size_t mirror_base)
+    : mirror_base_(enabled("NINFER_READ_STRIPES") ? mirror_base : 0),
+      pool_(reader_threads(), "file reads") {
+    if (mirror_base_ && (paths.size() % 2 || mirror_base_ != paths.size() / 2)) {
+        throw std::invalid_argument("file read pool: missing mirror files");
+    }
     for (const auto& path : paths) { files_.push_back(std::make_unique<File>(path)); }
 }
 
@@ -131,6 +160,7 @@ void FileReadPool::read(std::span<const FileRead> reads,
         capacity_ = reads.size();
     }
     parts_.clear();
+    const auto part_bytes = enabled("NINFER_READ_128K") ? (128ULL << 10) : kPart;
     for (std::size_t i = 0; i < reads.size(); ++i) {
         const auto& read        = reads[i];
         const std::size_t whole = read.destination.size();
@@ -141,8 +171,12 @@ void FileReadPool::read(std::span<const FileRead> reads,
         std::uint32_t count = 0;
         for (std::size_t at = 0; at < whole; ++count) {
             // Parts end on a page of the file, so no two threads read the same one.
-            const std::size_t room  = kPart - std::size_t((read.offset + at) % kPage);
-            const std::size_t bytes = std::min(room, whole - at);
+            const std::size_t room  = part_bytes - std::size_t((read.offset + at) % kPage);
+            std::size_t bytes = std::min(room, whole - at);
+            if (mirror_base_) {
+                const auto stripe_left = kExpertMirrorStripe - (read.offset + at) % kExpertMirrorStripe;
+                bytes = std::min<std::size_t>(bytes, stripe_left);
+            }
             parts_.push_back({i, at, bytes});
             at += bytes;
         }
@@ -159,7 +193,11 @@ void FileReadPool::read(std::span<const FileRead> reads,
         };
         try {
             if (!failed.load(std::memory_order_relaxed)) {
-                files_[read.file]->read(read.offset + part.begin,
+                auto file = read.file;
+                if (mirror_base_) {
+                    file = file % mirror_base_ + mirror_base_ * expert_mirror_copy(read.offset + part.begin);
+                }
+                files_[file]->read(read.offset + part.begin,
                                         read.destination.data() + part.begin, part.bytes);
             }
         } catch (...) {

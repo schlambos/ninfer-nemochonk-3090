@@ -15,6 +15,25 @@
 #include <string>
 
 namespace ninfer::models::hy4_flash::kernels {
+// Adapted from d0d20224e engram_gather_kernel / engram_fill_kernel.
+// Keep GGUF bytes intact for the native engram_decode_norm kernel.
+__global__ void engram_gather_kernel(const int2* slots, const std::uint8_t* fetched,
+                                     std::uint8_t* cache, std::uint8_t* out, int bytes) {
+    const int i = int(blockIdx.x);
+    const int2 m = slots[i];
+    for (int j = int(threadIdx.x); j < bytes; j += blockDim.x) {
+        const auto value = m.y < 0 ? cache[std::size_t(m.x) * bytes + j]
+                                   : fetched[std::size_t(m.y) * bytes + j];
+        if (m.x >= 0 && m.y >= 0) { cache[std::size_t(m.x) * bytes + j] = value; }
+        out[std::size_t(i) * bytes + j] = value;
+    }
+}
+void engram_gather(const int2* slots, const std::uint8_t* fetched, std::uint8_t* cache,
+                   std::uint8_t* out, int rows, int bytes, cudaStream_t stream) {
+    engram_gather_kernel<<<rows, 64, 0, stream>>>(slots, fetched, cache, out, bytes);
+    if (cudaGetLastError() != cudaSuccess) { throw std::runtime_error("Engram gather failed"); }
+}
+
 namespace {
 
 void check_cuda(cudaError_t err, const char* what) {

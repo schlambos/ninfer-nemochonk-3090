@@ -18,6 +18,8 @@
 #include <cstdint>
 
 namespace ninfer::models::hy4_flash::kernels {
+void engram_gather(const int2* slots, const std::uint8_t* fetched, std::uint8_t* cache,
+                   std::uint8_t* out, int rows, int bytes, cudaStream_t stream);
 
 // Reference Engram RMS epsilon (FP32 machine epsilon, matching llama.cpp HY_V4_FLASH_ENGRAM_EPS).
 inline constexpr float kEngramEps = 1.1920929e-07F;

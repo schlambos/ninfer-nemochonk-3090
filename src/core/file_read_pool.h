@@ -26,7 +26,7 @@ struct FileRead {
 
 class FileReadPool {
 public:
-    explicit FileReadPool(std::span<const std::filesystem::path> paths);
+    explicit FileReadPool(std::span<const std::filesystem::path> paths, std::size_t mirror_base = 0);
     ~FileReadPool();
     FileReadPool(const FileReadPool&)            = delete;
     FileReadPool& operator=(const FileReadPool&) = delete;
@@ -47,6 +47,7 @@ private:
     std::vector<Part> parts_;
     std::unique_ptr<std::atomic<std::uint32_t>[]> left_; // of each read, the parts under way
     std::size_t capacity_ = 0;
+    std::size_t mirror_base_ = 0;
     ReadPool pool_;
 };
 

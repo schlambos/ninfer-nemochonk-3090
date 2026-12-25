@@ -176,9 +176,11 @@ EngineOptions with_expert_options(EngineOptions options) {
                                     "MoE without --expert-route-bias");
     }
     if ((!hybrid.mirror.empty() || hybrid.direct == ExpertDirect::On) &&
-        options.expert_residency != ExpertResidency::Disk) {
+        options.expert_residency != ExpertResidency::Disk &&
+        !(options.expert_residency == ExpertResidency::Host && hybrid.host_bytes &&
+          hybrid.direct != ExpertDirect::On && runtime::is_hy4_flash_artifact(options.artifact_path))) {
         throw std::invalid_argument(
-            "--expert-mirror and --expert-direct on require --expert-residency disk");
+            "--expert-direct on needs disk; --expert-mirror needs disk or capped Hy4-Flash host experts");
     }
     if (hybrid.host_bytes && options.expert_residency != ExpertResidency::Host) {
         throw std::invalid_argument("--expert-host-mib requires --expert-residency host");

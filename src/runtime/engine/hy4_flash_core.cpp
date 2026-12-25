@@ -136,6 +136,10 @@ ConstructedHy4Flash construct_hy4_flash(const EngineOptions& options, DeviceCont
                                     "(--kv-dtype bf16 or fp16 only)");
     }
     const auto& hybrid = options.hybrid_experts;
+    if (hybrid.expert_fxs && (options.expert_residency != ExpertResidency::Host ||
+            hybrid.lock_cache || hybrid.routing_profile.empty() || options.tensor_parallel)) {
+        throw std::invalid_argument("Hy4-Flash FXS requires single-GPU host experts, --expert-profile and no lock");
+    }
     if (hybrid.mapped_misses || hybrid.tail_skip_rank != 0 || hybrid.prefill_buffers != 0 ||
         hybrid.adaptive_cache) {
         throw std::invalid_argument("Hy4-Flash has no mapped misses, tail skip, prefill buffers or "
@@ -253,11 +257,14 @@ ConstructedHy4Flash construct_hy4_flash(const EngineOptions& options, DeviceCont
     executor.draft_tokens              = lookup_drafts;
     executor.expert_cache_bytes        = options.expert_cache_bytes;
     executor.expert_dma_share          = hybrid.dma_share;
+    executor.expert_fxs                = hybrid.expert_fxs;
+    executor.lock_primed               = hybrid.lock_cache;
     executor.nvfp4_a4                  = !options.nvfp4_w4a16 && !options.nvfp4_w4a8_int;
     executor.expert_cpu_threads        = hybrid.cpu_threads;
     executor.expert_route_bias         = hybrid.route_bias;
     executor.expert_route_bias_prompts = hybrid.route_bias_prompts;
     executor.expert_disk               = {hybrid.mirror, hybrid.direct};
+    executor.expert_disk.cold_direct   = hybrid.expert_direct_io;
     if (engram_src) {
         executor.engram_table  = engram_src->layout;
         executor.engram_format = engram_src->row_format;
@@ -291,7 +298,9 @@ ConstructedHy4Flash construct_hy4_flash(const EngineOptions& options, DeviceCont
     }
     executor.checkpoints = (options.context_cache.enabled || options.structured_output) &&
                            options.purpose == EnginePurpose::Generation;
+    // Mistral 5's workspace ceiling, retaining Hy4's supported fallback sizes.
     for (const std::uint32_t chunk : {2048u, 1024u, 512u}) {
+        if (options.prefill_chunk && chunk > std::max(512u, options.prefill_chunk)) { continue; }
         executor.prefill_chunk = chunk;
         try {
             instance->executor =
@@ -3351,10 +3360,58 @@ RuntimeStats Hy4FlashCore::runtime_stats() const {
     stats.experts.routes = experts.pairs;
     stats.experts.hits = experts.pair_hits;
     stats.experts.cpu_routes = experts.cpu_pairs;
+    stats.experts.miss_read_bytes = experts.miss_read_bytes;
+    stats.experts.cache_read_bytes = experts.read_bytes - experts.miss_read_bytes;
+    stats.experts.ram_miss_count = experts.ram_miss_count;
+    stats.experts.file_miss_count = experts.file_miss_count;
+    stats.experts.fxs_swaps = experts.fxs_swaps;
+    stats.experts.fxs_d2h_bytes = experts.fxs_d2h_bytes;
+    stats.experts.tier_cost_ratio = experts.tier_cost_ratio;
     stats.experts.admitted = experts.admissions + experts.lent_admissions;
     const auto memory = impl_->instance.executor->memory().experts;
     stats.experts.slots = memory.cache_slots + memory.lent_slots;
     stats.experts.transferred_bytes = experts.copied_bytes;
+    stats.experts.prefetched_layers = experts.prefetched_layers;
+    stats.experts.ahead_asked = experts.ahead_asked;
+    stats.experts.ahead_same_layer = experts.ahead_same_layer;
+    stats.experts.ahead_completed = experts.ahead_completed;
+    stats.experts.ahead_empty = experts.ahead_empty;
+    stats.experts.ahead_needed = experts.ahead_needed;
+    stats.experts.ahead_issued = experts.ahead_issued;
+    stats.experts.ahead_landed = experts.ahead_landed;
+    stats.experts.bank_wait_ns = experts.bank_wait_ns;
+    stats.experts.cpu_promotions          = experts.cpu_promotions;
+    stats.experts.serve_ns                = static_cast<std::uint64_t>(experts.serve_seconds * 1e9);
+    stats.experts.post_ns                 = static_cast<std::uint64_t>(experts.post_seconds * 1e9);
+    stats.experts.split_copy_a_us         = experts.split_copy_a_us;
+    stats.experts.split_copy_b_us_per_mb  = experts.split_copy_b_us_per_mb;
+    stats.experts.split_cpu_a_us          = experts.split_cpu_a_us;
+    stats.experts.split_cpu_b_us_per_mb   = experts.split_cpu_b_us_per_mb;
+    stats.experts.split_copy_1exp_us      = experts.split_copy_1exp_us;
+    stats.experts.split_cpu_1exp_us       = experts.split_cpu_1exp_us;
+    stats.experts.eot_gap_us              = experts.eot_gap_us;
+    stats.experts.fxs_bg_nominations      = experts.fxs_bg_nominations;
+    stats.experts.fxs_bg_candidates       = experts.fxs_bg_candidates;
+    stats.experts.fxs_bg_issued           = experts.fxs_bg_issued;
+    stats.experts.fxs_bg_completed        = experts.fxs_bg_completed;
+    stats.experts.fxs_bg_cancelled        = experts.fxs_bg_cancelled;
+    stats.experts.fxs_bg_copied_bytes     = experts.fxs_bg_copied_bytes;
+    stats.experts.fxs_bg_useful_hits      = experts.fxs_bg_useful_hits;
+    stats.experts.fxs_bg_useful_fills     = experts.fxs_bg_useful_fills;
+    stats.experts.fxs_bg_unused_evictions = experts.fxs_bg_unused_evictions;
+    stats.experts.fxs_bg_skip_one_off     = experts.fxs_bg_skip_one_off;
+    stats.experts.fxs_bg_skip_resident    = experts.fxs_bg_skip_resident;
+    stats.experts.fxs_bg_skip_pending     = experts.fxs_bg_skip_pending;
+    stats.experts.fxs_bg_skip_duplicate   = experts.fxs_bg_skip_duplicate;
+    stats.experts.fxs_bg_skip_unprofitable = experts.fxs_bg_skip_unprofitable;
+    stats.experts.fxs_bg_skip_busy_victim = experts.fxs_bg_skip_busy_victim;
+    stats.experts.fxs_bg_skip_rounds_busy = experts.fxs_bg_skip_rounds_busy;
+    stats.experts.fxs_bg_skip_no_slack    = experts.fxs_bg_skip_no_slack;
+    stats.experts.fxs_bg_skip_budget      = experts.fxs_bg_skip_budget;
+    stats.experts.fxs_bg_skip_no_host_slot = experts.fxs_bg_skip_no_host_slot;
+    stats.experts.fxs_bg_pending          = memory.fxs_bg_pending;
+    const auto engram = impl_->instance.executor->engram_stats();
+    if (engram) { stats.ngram_table = *engram; }
     return stats;
 }
 
