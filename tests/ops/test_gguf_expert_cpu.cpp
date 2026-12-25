@@ -710,7 +710,7 @@ void check(const Matrix& m, int tokens, std::mt19937& rng) {
             magnitude[std::size_t(t) * m.rows + r] = size;
         }
     }
-    GgufCpuActivation a(16, m.k);
+    GgufCpuActivation a(std::max(16, tokens), m.k);
     a.prepare_bf16(m.format, x.data(), m.k, tokens);
     const GgufCpuMatrix w{m.format, m.bytes.data(), m.row_bytes, m.rows, m.k};
     std::vector<float> scalar(oracle.size());
@@ -733,7 +733,7 @@ void check(const Matrix& m, int tokens, std::mt19937& rng) {
         }
         std::vector<int> columns(tokens);
         for (int t = 0; t < tokens; ++t) { columns[t] = tokens - 1 - t; }
-        GgufCpuActivation loaded(16, m.k);
+        GgufCpuActivation loaded(std::max(16, tokens), m.k);
         loaded.load_q8_1(m.format, planar.data(), ds.data(), columns);
         std::vector<float> y(oracle.size());
         gguf_cpu_rows(w, loaded, 0, m.rows, y.data(), m.rows, GgufCpuBackend::Automatic);
@@ -906,31 +906,42 @@ void check_silu(std::mt19937& rng) {
         require(y == geglu, "a vector backend's GeGLU middle differs from the scalar one");
         std::cout << gguf_cpu_backend_name(backend) << " GeGLU middle: " << y.size() << " words equal\n";
     }
-    // DeepSeek-V4.1's clamped middle: g and u times the guard's power of two, rounded to BF16, g at
-    // most 10 and u within +-10; FP64's silu(g) u within one BF16 unit.
-    for (const float factor : {1.0F, 4.0F}) {
-        std::vector<float> g(gate.begin(), gate.begin() + 20011), u(g.size());
-        for (std::size_t i = 0; i < g.size(); ++i) {
-            g[i] /= factor;
-            u[i] = 3.0F * up[i];
-        }
-        std::vector<std::uint16_t> clamped(g.size());
-        gguf_cpu_clamped_swiglu_bf16(g.data(), u.data(), g.size(), factor, 10.0F, clamped.data(),
-                                     GgufCpuBackend::Scalar);
-        for (std::size_t i = 0; i < g.size(); ++i) {
-            const double gr = std::min(double(std::bit_cast<float>(std::uint32_t(bf16(g[i] * factor)) << 16)), 10.0);
-            const double ur = std::clamp(double(std::bit_cast<float>(std::uint32_t(bf16(u[i] * factor)) << 16)), -10.0, 10.0);
-            const double exact = silu64(gr) * ur;
-            const double got   = double(std::bit_cast<float>(std::uint32_t(clamped[i]) << 16));
-            const double step  = std::ldexp(1.0, std::ilogb(std::max(std::abs(exact), 1e-38)) - 7);
-            require(std::abs(got - exact) <= step, "the clamped BF16 middle strays from FP64");
-        }
-        for (const auto backend : {GgufCpuBackend::Avx2}) {
-            if (!gguf_cpu_backend_available(backend)) { continue; }
-            std::vector<std::uint16_t> y(g.size());
-            gguf_cpu_clamped_swiglu_bf16(g.data(), u.data(), g.size(), factor, 10.0F, y.data(), backend);
-            require(y == clamped, "a vector backend's clamped middle differs from the scalar one");
-            std::cout << gguf_cpu_backend_name(backend) << " clamped middle: " << y.size() << " words equal\n";
+    // The clamped middle: g and u times the guard's power of two, rounded to BF16 (DeepSeek-V4.1's)
+    // or kept in FP32 (Hy4-Flash's), g at most 10 and u within +-10; FP64's silu(g) u within one
+    // BF16 unit.
+    for (const bool bf16_inputs : {true, false}) {
+        const auto in = [bf16_inputs](float v) {
+            return double(bf16_inputs ? std::bit_cast<float>(std::uint32_t(bf16(v)) << 16) : v);
+        };
+        for (const float factor : {1.0F, 4.0F}) {
+            std::vector<float> g(gate.begin(), gate.begin() + 20011), u(g.size());
+            for (std::size_t i = 0; i < g.size(); ++i) {
+                g[i] /= factor;
+                u[i] = 3.0F * up[i];
+            }
+            std::vector<std::uint16_t> clamped(g.size());
+            gguf_cpu_clamped_swiglu_bf16(g.data(), u.data(), g.size(), factor, 10.0F, bf16_inputs,
+                                         clamped.data(), GgufCpuBackend::Scalar);
+            for (std::size_t i = 0; i < g.size(); ++i) {
+                const double gr    = std::min(in(g[i] * factor), 10.0);
+                // Past e^-g's range silu is a zero of g's sign; the backends' agreement covers it.
+                if (gr <= -88.0) { continue; }
+                const double ur    = std::clamp(in(u[i] * factor), -10.0, 10.0);
+                const double exact = silu64(gr) * ur;
+                const double got   = double(std::bit_cast<float>(std::uint32_t(clamped[i]) << 16));
+                const double step  = std::ldexp(1.0, std::ilogb(std::max(std::abs(exact), 1e-38)) - 7);
+                require(std::abs(got - exact) <= step, "the clamped BF16 middle strays from FP64");
+            }
+            for (const auto backend : {GgufCpuBackend::Avx2}) {
+                if (!gguf_cpu_backend_available(backend)) { continue; }
+                std::vector<std::uint16_t> y(g.size());
+                gguf_cpu_clamped_swiglu_bf16(g.data(), u.data(), g.size(), factor, 10.0F, bf16_inputs,
+                                             y.data(), backend);
+                require(y == clamped, "a vector backend's clamped middle differs from the scalar one");
+                std::cout << gguf_cpu_backend_name(backend) << " clamped middle"
+                          << (bf16_inputs ? " (BF16 inputs)" : " (FP32 inputs)") << ": " << y.size()
+                          << " words equal\n";
+            }
         }
     }
 }
@@ -947,7 +958,7 @@ int main() {
         for (const QType format : {QType::GGUF_Q2_0, QType::GGUF_Q8_0, QType::GGUF_IQ4_NL}) {
             const Matrix gate = make(format, 640, 2560, rng);
             const Matrix down = make(format, 2560, 640, rng);
-            for (const int tokens : {1, 2, 3, 4, 5, 8, 9}) {
+            for (const int tokens : {1, 2, 3, 4, 5, 8, 9, 17, 33, 64}) {
                 check(gate, tokens, rng);
                 check(down, tokens, rng);
             }
@@ -964,14 +975,14 @@ int main() {
         for (const QType format : {QType::GGUF_Q2_K, QType::GGUF_Q4_K, QType::GGUF_Q5_K,
                                    QType::GGUF_Q6_K}) {
             const Matrix gate_up = make(format, 1408, 2816, rng);
-            for (const int tokens : {1, 2, 3, 8, 9}) { check(gate_up, tokens, rng); }
+            for (const int tokens : {1, 2, 3, 8, 9, 17, 33}) { check(gate_up, tokens, rng); }
             require(gguf_cpu_supported(format), "a K-quant is not supported");
         }
         // The i-quants hold the gate and up projections (k = 2560, ten 256-value blocks).
         for (const QType format : {QType::GGUF_IQ2_S, QType::GGUF_IQ3_XXS, QType::GGUF_IQ3_S,
                                    QType::GGUF_IQ4_XS}) {
             const Matrix gate = make(format, 640, 2560, rng);
-            for (const int tokens : {1, 2, 3, 4, 5, 8, 9}) { check(gate, tokens, rng); }
+            for (const int tokens : {1, 2, 3, 4, 5, 8, 9, 17, 33}) { check(gate, tokens, rng); }
             require(gguf_cpu_supported(format), "an i-quant is not supported");
         }
         // DeepSeek-V4.1-Flash: [gate; up] rows of 5120 values (20 blocks), down rows of 2304 (9).
@@ -979,7 +990,7 @@ int main() {
                                    QType::GGUF_IQ2_XS, QType::GGUF_IQ2_S}) {
             const Matrix gate_up = make(format, 512, 5120, rng);
             const Matrix down    = make(format, 640, 2304, rng);
-            for (const int tokens : {1, 2, 3, 6, 8, 9}) {
+            for (const int tokens : {1, 2, 3, 6, 8, 9, 17, 33}) {
                 check(gate_up, tokens, rng);
                 check(down, tokens, rng);
             }
@@ -1012,7 +1023,7 @@ int main() {
         // rows of 2048 and DeepSeek-V4.1's and Inkling 2's odd block counts.
         for (const auto& [rows, k] : {std::pair{2048, 512}, {512, 2048}, {640, 2560}, {256, 2304}}) {
             const Matrix m = make(QType::GGUF_Q2_K, rows, k, rng);
-            for (const int tokens : {1, 2, 3, 4, 5, 8, 9}) { check(m, tokens, rng); }
+            for (const int tokens : {1, 2, 3, 4, 5, 8, 9, 17, 33, 64}) { check(m, tokens, rng); }
         }
         require(!gguf_cpu_supported(QType::GGUF_MXFP4), "an unimplemented format is supported");
         bool refused = false;

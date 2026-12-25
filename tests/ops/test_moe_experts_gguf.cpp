@@ -36,6 +36,7 @@
 #include "ops/common/device_route.h"
 #include "ops/linear/gguf/ggml_bridge.h"
 #include "ops/linear/gguf/gguf_linear.h"
+#include "ops/moe_experts/expert_sum.h"
 #include "ops/moe_experts/gguf_expert_cpu.h"
 
 #include <cuda_bf16.h>
@@ -988,6 +989,70 @@ int wide_call(const char* name, QType gate_up, QType down_format, std::uint32_t 
     return same ? 0 : 1;
 }
 
+// A span of a lone request holds 65,536 tokens: its last tokens' sums are those of their own call.
+int long_sum() {
+    constexpr int kTokens = 65'536, kLast = 64, kRows = 516, kPairs = 2;
+    std::mt19937 rng(77);
+    std::uniform_real_distribution<float> value(-2.0f, 2.0f);
+    const auto draw = [&](std::size_t count) {
+        std::vector<float> values(count);
+        for (float& v : values) { v = value(rng); }
+        return values;
+    };
+    const auto upload = [](DeviceBuffer& buffer, const auto& host, const char* what) {
+        check(cudaMemcpy(buffer.p, host.data(), buffer.bytes, cudaMemcpyHostToDevice), what);
+    };
+    // Only the last tokens' planes hold values.
+    const std::size_t skip    = std::size_t(kTokens - kLast);
+    const std::size_t element = sizeof(float);
+    DeviceBuffer products(std::size_t(kTokens) * kPairs * kRows * element);
+    DeviceBuffer shared(std::size_t(kTokens) * kRows * element);
+    DeviceBuffer weights(std::size_t(kTokens) * kPairs * element);
+    DeviceBuffer shared_weights(std::size_t(kTokens) * element);
+    DeviceBuffer ids(std::size_t(kTokens) * kPairs * sizeof(std::int32_t));
+    DeviceBuffer whole(std::size_t(kTokens) * kRows * element);
+    DeviceBuffer part(std::size_t(kLast) * kRows * element);
+    check(cudaMemset(products.p, 0, products.bytes), "long sum products");
+    check(cudaMemset(shared.p, 0, shared.bytes), "long sum shared");
+    check(cudaMemset(ids.p, 0, ids.bytes), "long sum ids");
+    upload(weights, draw(std::size_t(kTokens) * kPairs), "long sum weights");
+    upload(shared_weights, draw(kTokens), "long sum shared weights");
+    auto* const last_products = static_cast<float*>(products.p) + skip * kPairs * kRows;
+    auto* const last_shared   = static_cast<float*>(shared.p) + skip * kRows;
+    const auto routed = draw(std::size_t(kLast) * kPairs * kRows), own = draw(kLast * kRows);
+    check(cudaMemcpy(last_products, routed.data(), routed.size() * element, cudaMemcpyHostToDevice),
+          "long sum last products");
+    check(cudaMemcpy(last_shared, own.data(), own.size() * element, cudaMemcpyHostToDevice),
+          "long sum last shared");
+    ops::detail::ExpertSum sum;
+    sum.products       = static_cast<const float*>(products.p);
+    sum.weights        = static_cast<const float*>(weights.p);
+    sum.ids            = static_cast<const std::int32_t*>(ids.p);
+    sum.shared         = static_cast<const float*>(shared.p);
+    sum.shared_weights = static_cast<const float*>(shared_weights.p);
+    sum.per_token      = kPairs;
+    sum.rows           = kRows;
+    sum.tokens         = kTokens;
+    sum.out            = whole.p;
+    ops::detail::launch_expert_sum(sum, nullptr);
+    sum.products       = last_products;
+    sum.weights += skip * kPairs;
+    sum.ids += skip * kPairs;
+    sum.shared         = last_shared;
+    sum.shared_weights += skip;
+    sum.tokens         = kLast;
+    sum.out            = part.p;
+    ops::detail::launch_expert_sum(sum, nullptr);
+    std::vector<float> a(std::size_t(kLast) * kRows), b(a.size());
+    check(cudaMemcpy(a.data(), static_cast<float*>(whole.p) + skip * kRows, part.bytes,
+                     cudaMemcpyDeviceToHost), "long sum whole");
+    check(cudaMemcpy(b.data(), part.p, part.bytes, cudaMemcpyDeviceToHost), "long sum part");
+    const bool sums   = std::any_of(b.begin(), b.end(), [](float v) { return v != 0.0f; });
+    const bool failed = !sums || std::memcmp(a.data(), b.data(), part.bytes) != 0;
+    std::cout << "expert sum over " << kTokens << " tokens" << (failed ? " FAIL" : " ok") << '\n';
+    return failed ? 1 : 0;
+}
+
 } // namespace
 
 // moe_experts_add_scaled: y += shared * expert against FP64, one FP32 rounding of each sum.
@@ -1210,12 +1275,6 @@ int main() {
         int failures       = 0;
         std::uint32_t seed = 4242;
         for (const auto& c : cases) { failures += run_case(c, seed++); }
-        {
-            Case prompt = cases.front();
-            prompt.tokens = {9, 33};
-            const ops::DeviceRouteForce force("gguf_moe_reduce/2560/10/unscaled", "vec4");
-            failures += run_case(prompt, seed++);
-        }
         failures += wide_call("iq3_xxs/iq4_nl", QType::GGUF_IQ3_XXS, QType::GGUF_IQ4_NL, seed++);
         failures += wide_call("mxfp4", QType::GGUF_MXFP4, QType::GGUF_MXFP4, seed++);
         failures += add_scaled(2560, 1, seed++);
@@ -1299,16 +1358,32 @@ int main() {
              {1, 3, 8, 9, 65},
              30,
              true},
+            // The down kernel copies these grids' 8 KiB to shared memory: beside them Pascal's
+            // 48 KiB hold the quantized middles of 48 pairs and not of 56.
+            {"a3b iq3_s/iq2_s",
+             Q::GGUF_IQ3_S,
+             Q::GGUF_IQ3_S,
+             Q::GGUF_IQ2_S,
+             Q::GGUF_Q8_0,
+             Q::GGUF_Q8_0,
+             Q::GGUF_Q8_0,
+             4,
+             {1, 6, 7, 8},
+             kExperts},
+            {"a3b iq1_m",
+             Q::GGUF_IQ1_M,
+             Q::GGUF_IQ1_M,
+             Q::GGUF_IQ1_M,
+             Q::GGUF_Q8_0,
+             Q::GGUF_Q8_0,
+             Q::GGUF_Q8_0,
+             4,
+             {6, 7},
+             kExperts},
         };
         {
             ops::DeviceRouteForce prepared("gguf_shared_middle/q8_0/2048", "prepared");
             for (const auto& c : a3b) { failures += run_case(c, seed++); }
-        }
-        {
-            Case prompt = a3b.back();
-            prompt.tokens = {9, 17};
-            const ops::DeviceRouteForce force("gguf_moe_reduce/2048/8/scaled", "vec2");
-            failures += run_case(prompt, seed++);
         }
         failures +=
             wide_call("a3b iq3_xxs/iq4_nl", QType::GGUF_IQ3_XXS, QType::GGUF_IQ4_NL, seed++);
@@ -1335,6 +1410,7 @@ int main() {
         // that takes it alone, equals its own call beside a 1,024-token chunk.
         failures += wide_call("iq1_m/iq4_nl span", QType::GGUF_IQ1_M, QType::GGUF_IQ4_NL, seed++,
                               1024 + 820, 1024);
+        failures += long_sum();
         std::cout << (failures == 0 ? "OK" : "FAIL") << " MoE experts GGUF\n";
         return failures == 0 ? 0 : 1;
     } catch (const std::exception& error) {

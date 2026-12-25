@@ -53,6 +53,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <numeric>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -307,6 +308,7 @@ struct Family {
     // Restores any state a run accumulates into (a residual) before a checked run.
     std::function<void()> reset;
     bool exact_f32 = false;
+    bool exact_bf16 = false;
 };
 
 std::vector<float> checked_output(const Family& family, std::int32_t width) {
@@ -346,81 +348,111 @@ void report(const CalibrationOptions& options, const std::string& line) {
     if (options.log) { options.log(line); }
 }
 
+void run_once(const Family& family, std::int32_t width) {
+    if (family.reset) { family.reset(); }
+    family.run(width, nullptr);
+    CUDA_CHECK(ninfer::wait_for_device());
+}
+
+// Whether the forced `candidate` runs and computes what the compiled route did.
+bool computes_reference(const Family& family, std::int32_t width, const std::string& candidate,
+                        const std::vector<float>& reference, const CalibrationOptions& options) {
+    if (!family.output) { return true; }
+    try {
+        run_once(family, width);
+    } catch (const std::exception&) {
+        cudaGetLastError();
+        return false;
+    }
+    const auto result = checked_output(family, width);
+    if ((family.exact_f32 || family.exact_bf16) &&
+        std::memcmp(reference.data(), result.data(), reference.size() * sizeof(float)) != 0) {
+        report(options, family.key + " " + candidate + " rejected on " +
+                            (family.exact_f32 ? "FP32" : "BF16") + " mismatch");
+        return false;
+    }
+    const double difference = relative_difference(reference, result);
+    if (!(difference <= 0.05)) {
+        char line[256];
+        std::snprintf(line, sizeof(line), "%s w=%d %s rejected: output differs by %.3g",
+                      family.key.c_str(), width, candidate.c_str(), difference);
+        report(options, line);
+        return false;
+    }
+    return true;
+}
+
 // Times the compiled choice and every catalog candidate at each width and turns the winners into
-// bands. An empty schedule is the compiled route; a candidate replaces it only when faster by
-// `margin`. A key whose every width keeps the compiled route is still returned (one compiled band):
-// the stored entry then records that this device measured the compiled route best, which overrides
-// a built-in profile's choice for the key. Empty only when `only` excludes the key.
-std::vector<ops::DeviceRouteBand> sweep(const Family& family, Timer& timer,
-                                        const CalibrationOptions& options) {
+// bands. An empty schedule is the compiled route; a candidate replaces it where replaces_compiled()
+// says so of the products the key steers, one family each. A key whose every width keeps the
+// compiled route is still returned (one compiled band): the stored entry then records that this
+// device measured the compiled route best, which overrides a built-in profile's choice for the key.
+// Empty only when `only` excludes the key.
+std::vector<ops::DeviceRouteBand> sweep_together(const std::vector<const Family*>& families,
+                                                 Timer& timer, const CalibrationOptions& options) {
+    const std::string& key = families.front()->key;
     std::vector<ops::DeviceRouteBand> bands;
-    if (!options.only.empty() && family.key.rfind(options.only, 0) != 0) { return bands; }
-    for (const std::int32_t width : family.widths) {
-        const double compiled = timer.median_us([&](cudaStream_t stream) { family.run(width, stream); });
-        std::vector<float> reference;
-        if (family.output) {
-            if (family.reset) { family.reset(); }
-            family.run(width, nullptr);
-            CUDA_CHECK(ninfer::wait_for_device());
-            reference = checked_output(family, width);
+    if (!options.only.empty() && key.rfind(options.only, 0) != 0) { return bands; }
+    const auto time_all = [&](std::int32_t width, std::vector<double>& us) {
+        for (std::size_t i = 0; i < families.size(); ++i) {
+            us[i] += timer.median_us([&](cudaStream_t stream) { families[i]->run(width, stream); });
         }
-        double best_us = compiled;
+    };
+    const auto total = [](const std::vector<double>& us) {
+        return std::accumulate(us.begin(), us.end(), 0.0);
+    };
+    for (const std::int32_t width : families.front()->widths) {
+        std::vector<double> compiled(families.size());
+        time_all(width, compiled);
+        std::vector<std::vector<float>> references(families.size());
+        for (std::size_t i = 0; i < families.size(); ++i) {
+            if (!families[i]->output) { continue; }
+            run_once(*families[i], width);
+            references[i] = checked_output(*families[i], width);
+        }
+        std::vector<double> best_us = compiled;
         std::string best;
         for (const std::string& candidate :
-             calibration_candidates(family.key, ops::current_device_tier())) {
-            const ops::DeviceRouteForce force(family.key, candidate);
-            if (family.output) {
-                try {
-                    if (family.reset) { family.reset(); }
-                    family.run(width, nullptr);
-                    CUDA_CHECK(ninfer::wait_for_device());
-                } catch (const std::exception&) {
-                    cudaGetLastError();
-                    continue;
-                }
-                const auto result = checked_output(family, width);
-                if (family.exact_f32 && std::memcmp(reference.data(), result.data(),
-                                                    reference.size() * sizeof(float)) != 0) {
-                    report(options, family.key + " " + candidate + " rejected on FP32 mismatch");
-                    continue;
-                }
-                const double difference = relative_difference(reference, result);
-                if (!(difference <= 0.05)) {
-                    char line[256];
-                    std::snprintf(line, sizeof(line), "%s w=%d %s rejected: output differs by %.3g",
-                                  family.key.c_str(), width, candidate.c_str(), difference);
-                    report(options, line);
-                    continue;
-                }
+             calibration_candidates(key, ops::current_device_tier())) {
+            const ops::DeviceRouteForce force(key, candidate);
+            bool valid = true;
+            for (std::size_t i = 0; valid && i < families.size(); ++i) {
+                valid = computes_reference(*families[i], width, candidate, references[i], options);
             }
-            const double us = timer.median_us([&](cudaStream_t stream) { family.run(width, stream); });
-            if (options.detail) {
+            if (!valid) { continue; }
+            std::vector<double> us(families.size());
+            time_all(width, us);
+            for (std::size_t i = 0; options.detail && i < families.size(); ++i) {
                 char line[256];
                 std::snprintf(line, sizeof(line), "%s w=%d %s %.1f us (compiled %.1f us)",
-                              family.key.c_str(), width, candidate.c_str(), us, compiled);
+                              key.c_str(), width, candidate.c_str(), us[i], compiled[i]);
                 report(options, line);
             }
-            if (std::isfinite(us) && us < compiled * (1.0 - options.margin) && us < best_us) {
+            if (replaces_compiled(compiled, us, options.margin) && total(us) < total(best_us)) {
                 best_us = us;
                 best    = candidate;
             }
         }
         // A win must survive a second, interleaved measurement of both routes.
         if (!best.empty()) {
-            double again_compiled = 0.0;
-            double again_best     = 0.0;
+            std::vector<double> again_compiled(families.size());
+            std::vector<double> again_best(families.size());
             for (int round = 0; round < 2; ++round) {
-                again_compiled += timer.median_us([&](cudaStream_t stream) { family.run(width, stream); });
-                const ops::DeviceRouteForce force(family.key, best);
-                again_best += timer.median_us([&](cudaStream_t stream) { family.run(width, stream); });
+                time_all(width, again_compiled);
+                const ops::DeviceRouteForce force(key, best);
+                time_all(width, again_best);
             }
-            if (!(again_best < again_compiled * (1.0 - options.margin / 2))) { best.clear(); }
+            if (!replaces_compiled(again_compiled, again_best, options.margin / 2)) {
+                best.clear();
+                best_us = compiled;
+            }
         }
-        char line[256];
-        std::snprintf(line, sizeof(line), "%s w=%d compiled %.1f us -> %s %.1f us", family.key.c_str(),
-                      width, compiled, best.empty() ? "compiled" : best.c_str(),
-                      best.empty() ? compiled : best_us);
-        report(options, line);
+        for (std::size_t i = 0; i < families.size(); ++i) {
+            char line[256];
+            std::snprintf(line, sizeof(line), "%s w=%d compiled %.1f us -> %s %.1f us", key.c_str(),
+                          width, compiled[i], best.empty() ? "compiled" : best.c_str(), best_us[i]);
+            report(options, line);
+        }
         if (!bands.empty() && bands.back().schedule == best) {
             bands.back().last = width;
         } else {
@@ -428,6 +460,11 @@ std::vector<ops::DeviceRouteBand> sweep(const Family& family, Timer& timer,
         }
     }
     return bands;
+}
+
+std::vector<ops::DeviceRouteBand> sweep(const Family& family, Timer& timer,
+                                        const CalibrationOptions& options) {
+    return sweep_together({&family}, timer, options);
 }
 
 // The bands where both sweeps chose `schedule`, compiled elsewhere.
@@ -687,6 +724,108 @@ void calibrate_q8_vector(ops::DeviceRouteProfile& profile, Timer& timer,
     }
 }
 
+void calibrate_q8_vector_fused(ops::DeviceRouteProfile& profile, Timer& timer,
+                               const CalibrationOptions& options) {
+    namespace g           = ops::gguf;
+    const std::string key = "gguf_vector_fused/q8_0";
+    if (!key.starts_with(options.only)) { return; }
+
+    struct Probe {
+        int rows, k;
+        DeviceBuffer activation;
+    };
+
+    constexpr int kMaxRows = 17408;
+    const auto weight      = gguf_vector_weight(QType::GGUF_Q8_0, kMaxRows * 2, 5120);
+    std::vector<Probe> probes;
+    constexpr std::pair<int, int> shapes[] = {
+        {6144, 2048}, {11008, 4096}, {14336, 5120}, {kMaxRows, 5120}};
+    for (const auto& [rows, k] : shapes) {
+        probes.push_back({rows, k, DeviceBuffer(g::vector_activation_bytes(k, 8))});
+    }
+    auto input = bf16_buffer(5120 * 8);
+    DeviceBuffer output(static_cast<std::size_t>(kMaxRows) * 8 * sizeof(std::uint16_t));
+    auto& bands = profile.routes[key];
+    for (int t = 1; t <= 8; ++t) {
+        for (auto& p : probes) {
+            g::quantize_vector_activation(static_cast<const __nv_bfloat16*>(input.p), p.k, t,
+                                          nullptr, p.activation.p, nullptr);
+        }
+        const auto run = [&](const Probe& p, cudaStream_t stream) {
+            g::vector_swiglu(g::GgmlType::Q8_0, weight.weight.qdata, p.k / 32 * 34, p.rows, p.k,
+                             p.activation.p, t, static_cast<__nv_bfloat16*>(output.p), p.rows,
+                             stream);
+        };
+        const auto measure = [&](const std::string& name, const auto& launch) {
+            const ops::DeviceRouteForce force(key, name);
+            return timer.median_us(launch);
+        };
+        const auto all = [&](cudaStream_t stream) {
+            for (const auto& p : probes) { run(p, stream); }
+        };
+        const double base = measure("", all);
+        std::string best;
+        double fastest = base;
+        for (const auto& candidate : calibration_candidates(key, ops::current_device_tier())) {
+            const double us = measure(candidate, all);
+            if (options.detail) {
+                char line[160];
+                std::snprintf(line, sizeof(line), "%s w=%d %s %.2f us (compiled %.2f us)",
+                              key.c_str(), t, candidate.c_str(), us, base);
+                report(options, line);
+            }
+            if (!std::isfinite(base) || !(us < base * (1.0 - options.margin) && us < fastest)) {
+                continue;
+            }
+            double compiled = 0, trial = 0;
+            bool valid = true;
+            for (const auto& p : probes) {
+                const auto single = [&](cudaStream_t stream) { run(p, stream); };
+                const auto result = [&](const std::string& name) {
+                    const ops::DeviceRouteForce force(key, name);
+                    single(nullptr);
+                    std::vector<std::uint16_t> values(static_cast<std::size_t>(t) * p.rows);
+                    CUDA_CHECK(ninfer::copy_and_wait(values.data(), output.p,
+                                                     values.size() * sizeof(std::uint16_t),
+                                                     cudaMemcpyDeviceToHost));
+                    return values;
+                };
+                const auto reference = result("");
+                const auto actual    = result(candidate);
+                if (std::memcmp(reference.data(), actual.data(),
+                                reference.size() * sizeof(std::uint16_t)) != 0) {
+                    report(options, key + " " + candidate + " rejected on BF16 mismatch");
+                    valid = false;
+                    break;
+                }
+                const double a0 = measure("", single);
+                const double b0 = measure(candidate, single);
+                const double b1 = measure(candidate, single);
+                const double a1 = measure("", single);
+                if (!std::isfinite(a0 + a1 + b0 + b1) || b0 + b1 > (a0 + a1) * 1.03) {
+                    valid = false;
+                    break;
+                }
+                compiled += a0 + a1;
+                trial += b0 + b1;
+            }
+            if (valid && trial < compiled * (1.0 - options.margin / 2)) {
+                best    = candidate;
+                fastest = us;
+            }
+        }
+        char line[160];
+        std::snprintf(line, sizeof(line), "%s w=%d compiled %.2f us -> %s %.2f us", key.c_str(), t,
+                      base, best.empty() ? "compiled" : best.c_str(), fastest);
+        report(options, line);
+        if (!bands.empty() && bands.back().schedule == best) {
+            bands.back().last = t;
+        } else {
+            bands.push_back({t, best});
+        }
+    }
+}
+
 void calibrate_gguf_vector(ops::DeviceRouteProfile& profile, Timer& timer,
                            const CalibrationOptions& options) {
     constexpr std::int32_t max_tokens = 8;
@@ -754,8 +893,8 @@ void calibrate_gguf_vector(ops::DeviceRouteProfile& profile, Timer& timer,
                     fused_output.p, static_cast<std::size_t>(17408) * tokens};
             },
             {}};
-        auto bands = common_bands(widths, sweep(family, timer, options),
-                                              sweep(fused_family, timer, options));
+        // A dense model runs both forms under one route, so their summed time decides.
+        auto bands = sweep_together({&family, &fused_family}, timer, options);
         if (!bands.empty()) {
             profile.routes[family.key] = std::move(bands);
             ops::install_device_route_profile(std::make_shared<const ops::DeviceRouteProfile>(profile));
@@ -2672,6 +2811,7 @@ ops::DeviceRouteProfile calibrate_device_routes(const CalibrationOptions& option
         }
         if (properties.major < 9 && ops::current_device_tier() != ops::DeviceTier::Blackwell) {
             calibrate_q8_vector(profile, timer, options);
+            calibrate_q8_vector_fused(profile, timer, options);
         }
         calibrate_gguf_vector(profile, timer, options);
         calibrate_gguf_moe_vector(profile, timer, options);

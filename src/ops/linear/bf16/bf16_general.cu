@@ -3,61 +3,36 @@
 #include "ops/linear/bf16/bf16_dispatch.h"
 #include "ops/linear/bf16/bf16_vector.h"
 #include "ops/common/bf16_lt.h"
+#include "ops/common/cublas_call.h"
 
 #include <cublas_v2.h>
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
-#include <mutex>
+#include <new>
 #include <span>
 #include <stdexcept>
 
 namespace ninfer::ops::detail {
 namespace {
 
-// From this width a runtime-shape product takes cuBLAS's tensor-core BF16 GEMM (FP32 accumulator)
-// instead of the SIMT tile below; narrower ones, the widths decode graphs capture, keep the kernels
-// of this file.
-constexpr std::int32_t kCublasMinTokens = 64;
-
-cublasHandle_t blas_handle() {
-    static std::array<cublasHandle_t, 16> handles{};
-    static std::array<std::once_flag, 16> once;
-    int device = 0;
-    CUDA_CHECK(cudaGetDevice(&device));
-    if (device < 0 || device >= int(handles.size())) {
-        throw std::invalid_argument("bf16 linear: device ordinal out of range");
-    }
-    std::call_once(once[device], [&] {
-        // The first product may come inside a stream capture: a DSpine drafter's bridge at eight
-        // rows of eight or more columns. The handle allocates its workspace as it is created,
-        // which the capture's global mode forbids, so this thread relaxes the mode for the call;
-        // captured products then use that workspace and allocate nothing.
-        cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
-        CUDA_CHECK(cudaThreadExchangeStreamCaptureMode(&mode));
-        const cublasStatus_t created = cublasCreate(&handles[device]);
-        CUDA_CHECK(cudaThreadExchangeStreamCaptureMode(&mode));
-        if (created != CUBLAS_STATUS_SUCCESS) {
-            // Degrade instead of dying: the SIMT tile path below covers the same shapes, just
-            // slower. The null handle is sticky (call_once will not retry), which is right:
-            // the headroom that failed the workspace will not reappear mid-run.
-            handles[device] = nullptr;
-            std::fprintf(stderr,
-                         "ninfer: bf16 linear: cublasCreate failed (device %d, %d: %s); wide "
-                         "prefill GEMMs fall back to the SIMT tile path - a smaller "
-                         "CUBLAS_WORKSPACE_CONFIG or more free VRAM would restore cuBLAS\n",
-                         device, int(created), cublasGetStatusString(created));
-        }
-    });
-    return handles[device];
+// From this width a runtime-shape product takes cuBLAS's BF16 GEMM (FP32 accumulator) instead of the
+// kernels of this file: every width the GEMV form leaves on the cards with BF16 tensor cores (a
+// [1664, 6656] matrix by 32 columns: 16 us on an RTX 5090, 19 on an RTX 4090, 44 on an RTX 3090 and
+// 20 on an A100, against 71, 68, 168 and 83 in the GEMV form). cuBLAS has none for earlier cards,
+// where the same product takes it 951 us at any width up to 128 on a Quadro RTX 6000.
+std::int32_t cublas_min_tokens() {
+    const DeviceTier tier = current_device_tier();
+    return tier == DeviceTier::Ampere || tier == DeviceTier::Blackwell ? kGemvMaxTokens + 1 : 64;
 }
 
 // out[T, N] = x[T, K] * weight[N, K]^T: column-major, the weight is a K x N matrix read
 // transposed, x a K x T one and out an N x T one, BF16 or FP32.
-// True when the product ran through cuBLASLt or cuBLAS; false when blas_handle could not
-// create one (VRAM headroom exhausted at first use), leaving the caller the SIMT tile path.
+// True when the product ran through cuBLASLt or cuBLAS; false when cuBLAS could not start (VRAM
+// headroom exhausted at first use), leaving the caller the SIMT tile path.
 bool bf16_cublas_gemm(const Tensor& x, const Weight& weight, Tensor& out, cudaStream_t stream) {
     if (bf16_lt::try_projection(x.data, weight.qdata, out.data, x.ne[1], weight.n,
                                     weight.k, weight.n,
@@ -65,14 +40,11 @@ bool bf16_cublas_gemm(const Tensor& x, const Weight& weight, Tensor& out, cudaSt
                                     stream)) {
         return true;
     }
-    const cublasHandle_t blas = blas_handle();
-    if (blas == nullptr) { return false; }
-    if (cublasSetStream(blas, stream) != CUBLAS_STATUS_SUCCESS) {
-        throw std::runtime_error("bf16 linear: cublasSetStream failed");
-    }
+    const CublasCall blas(stream, std::nothrow);
+    if (!blas) { return false; }
     const float alpha = 1.0f, beta = 0.0f;
     const cublasStatus_t status = cublasGemmEx(
-        blas, CUBLAS_OP_T, CUBLAS_OP_N, weight.n, x.ne[1], weight.k, &alpha, weight.qdata,
+        blas.handle(), CUBLAS_OP_T, CUBLAS_OP_N, weight.n, x.ne[1], weight.k, &alpha, weight.qdata,
         CUDA_R_16BF, weight.k, x.data, CUDA_R_16BF, weight.k, &beta, out.data,
         out.dtype == DType::FP32 ? CUDA_R_32F : CUDA_R_16BF, weight.n, CUBLAS_COMPUTE_32F,
         CUBLAS_GEMM_DEFAULT);
@@ -128,16 +100,26 @@ bool aligned16(const void* pointer) { return reinterpret_cast<std::uintptr_t>(po
 
 // Runtime-shape bf16 GEMM used for every linear projection the specialised bf16 kernels do not
 // tile and every FP32 result. x is [tokens, k], weight is [n, k] row-major, and out is [tokens, n]
-// token-major, matching the contiguous layout the specialised kernels produce.
+// token-major, matching the contiguous layout the specialised kernels produce. The GEMV form takes
+// kGemvMaxTokens tokens a launch, more of them where cuBLAS does not run: launches that read the
+// weights again still take a fraction of the SIMT tile's time, which stays for rows of other sizes.
 template <class Out>
 void bf16_general_gemm_as(const Tensor& x, const Weight& weight, Tensor& out, cudaStream_t stream) {
     const std::int32_t N = weight.n;
     const std::int32_t K = weight.k;
     const std::int32_t T = x.ne[1];
-    // cuBLAS while a handle exists; without one, fall through to the SIMT tile kernel below.
-    if (T >= kCublasMinTokens && bf16_cublas_gemm(x, weight, out, stream)) { return; }
-    if (T <= kGemvMaxTokens && K % 8 == 0 && aligned16(x.data) && aligned16(weight.qdata)) {
-        return launch_gemv_width<Out>(T, x, weight, out, stream);
+    // cuBLAS while a handle exists; without one, fall through to the kernels below.
+    if (T >= cublas_min_tokens() && bf16_cublas_gemm(x, weight, out, stream)) { return; }
+    if (K % 8 == 0 && aligned16(x.data) && aligned16(weight.qdata)) {
+        for (std::int32_t first = 0; first < T; first += kGemvMaxTokens) {
+            const std::int32_t tokens = std::min(kGemvMaxTokens, T - first);
+            const Tensor inputs(static_cast<__nv_bfloat16*>(x.data) + std::size_t(first) * K,
+                                DType::BF16, {K, tokens});
+            Tensor outputs(static_cast<Out*>(out.data) + std::size_t(first) * N, out.dtype,
+                           {N, tokens});
+            launch_gemv_width<Out>(tokens, inputs, weight, outputs, stream);
+        }
+        return;
     }
     const dim3 grid(static_cast<unsigned>((N + kTileN - 1) / kTileN),
                     static_cast<unsigned>((T + kTileT - 1) / kTileT));
@@ -156,13 +138,12 @@ void bf16_general_gemm(const Tensor& x, const Weight& weight, Tensor& out, cudaS
 
 bool bf16_general_vector(const Tensor& x, const Weight& weight) {
     const std::int32_t T = x.ne[1];
-    return T < kCublasMinTokens && T <= kGemvMaxTokens && weight.k % 8 == 0 &&
-           aligned16(x.data) && aligned16(weight.qdata);
+    return T <= kGemvMaxTokens && weight.k % 8 == 0 && aligned16(x.data) &&
+           aligned16(weight.qdata);
 }
 
 bool bf16_general_vector_columns(const Weight& weight, std::int32_t columns) {
-    return columns < kCublasMinTokens && columns <= kGemvMaxTokens && weight.k % 8 == 0 &&
-           aligned16(weight.qdata);
+    return columns <= kGemvMaxTokens && weight.k % 8 == 0 && aligned16(weight.qdata);
 }
 
 void bf16_general_vector_together(const Tensor& x, std::span<const Bf16VectorProduct> products,

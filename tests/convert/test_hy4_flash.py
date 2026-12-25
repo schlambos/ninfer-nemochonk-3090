@@ -349,3 +349,29 @@ def test_hy4_flash_convert_and_reference(tmp_path: Path):
         res = hy4_ref.forward(gguf, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10])
     assert res["logits"].shape == (10, VOCAB)
     assert np.all(np.isfinite(res["logits"]))
+
+
+def test_hy4_flash_reuse_engram_ninfer_artifact(tmp_path: Path):
+    hf, shard1, shard2 = _build_synthetic_release(tmp_path)
+    root = Path(__file__).resolve().parents[2]
+    out_eng = tmp_path / "hy4-engram.ninfer"
+    subprocess.run([
+        sys.executable, "-m", "tools.convert",
+        "--model", str(hf), "--recipe", "hy4_flash_gguf",
+        "--source", f"gguf={shard1}", "--components", "engram",
+        "--out", str(out_eng), "--device", "cpu",
+    ], cwd=root, check=True)
+    # Remove shard 2 so only shard 1 + the converted .ninfer Engram table exist
+    shard2.unlink()
+    out_text = tmp_path / "hy4-text-reused.ninfer"
+    subprocess.run([
+        sys.executable, "-m", "tools.convert",
+        "--model", str(hf), "--recipe", "hy4_flash_gguf",
+        "--source", f"gguf={shard1}", "--source", f"engram={out_eng}",
+        "--components", "text", "--out", str(out_text), "--device", "cpu",
+    ], cwd=root, check=True)
+    with Artifact(out_text) as rt, Artifact(out_eng) as re:
+        assert "engram/table" not in rt.directory.bindings
+        assert (rt.directory.components["engram"]["config"]["table_sha256"]
+                == re.directory.components["engram"]["config"]["table_sha256"])
+        assert rt.directory.components["engram"]["config"]["format"] == "gguf_q4_0"

@@ -1,19 +1,18 @@
 #include "models/hy4_flash/kernels.h"
 
 #include "core/device_launch.h"
+#include "ops/common/cublas_call.h"
 #include "ops/common/fixed_point.cuh"
 #include "ops/common/rope_angle.cuh"
+#include "ops/common/route_order.cuh"
+#include "ops/common/silu.h"
 #include "ops/linear/gguf/matrix_activation.cuh"
-
-#include <cublas_v2.h>
 
 #include <algorithm>
 #include <cmath>
 #include <limits>
-#include <mutex>
 #include <stdexcept>
 #include <string>
-#include <unordered_map>
 
 namespace ninfer::models::hy4_flash::kernels {
 namespace {
@@ -25,30 +24,6 @@ void check_cuda(cudaError_t err, const char* what) {
 }
 
 #define NINFER_CUDA_CHECK(call) check_cuda((call), #call)
-
-cublasHandle_t cublas_handle(cudaStream_t stream) {
-    static std::mutex mu;
-    static std::unordered_map<int, cublasHandle_t> handles;
-    int device = 0;
-    NINFER_CUDA_CHECK(cudaGetDevice(&device));
-    cublasHandle_t handle = nullptr;
-    {
-        std::lock_guard lock(mu);
-        auto it = handles.find(device);
-        if (it == handles.end()) {
-            if (cublasCreate(&handle) != CUBLAS_STATUS_SUCCESS) {
-                throw std::runtime_error("hy4_flash: cublasCreate failed");
-            }
-            handles.emplace(device, handle);
-        } else {
-            handle = it->second;
-        }
-    }
-    if (cublasSetStream(handle, stream) != CUBLAS_STATUS_SUCCESS) {
-        throw std::runtime_error("hy4_flash: cublasSetStream failed");
-    }
-    return handle;
-}
 
 constexpr int kGemvRows  = 8;
 constexpr int kIhcSplitK = 4;
@@ -893,21 +868,21 @@ __global__ void route_sigmoid_bias_kernel(const float* __restrict__ logits,
         const float sc = sigmoid_f(lg[e]);
         const float b  = sc + (bias != nullptr ? bias[e] : 0.0F) + expert_route_bonus(held, e);
         s_scores[e] = sc;
-        s_biased[e] = b;
+        s_biased[e] = ops::route_order(b);
     }
     __syncthreads();
     if (threadIdx.x == 0) {
         float sum = 0.0F;
         for (int k = 0; k < top_k; ++k) {
             int best    = -1;
-            float bestv = -1e30F;
+            float bestv = -INFINITY;
             for (int e = 0; e < experts; ++e) {
                 if (s_biased[e] > bestv) {
                     bestv = s_biased[e];
                     best  = e;
                 }
             }
-            s_biased[best]               = -1e30F;
+            s_biased[best]               = -INFINITY;
             ids[t * top_k + k]           = best;
             const float w                = s_scores[best];
             weights[t * top_k + k]       = w;
@@ -935,7 +910,9 @@ __global__ void clamped_swiglu_kernel(const float* __restrict__ x, std::int64_t 
     const float* p = x + std::int64_t(r) * x_stride;
     const float g  = fminf(p[i] * sc, limit);
     const float u  = fminf(fmaxf(p[width + i] * sc, -limit), limit);
-    out[std::int64_t(r) * out_stride + i] = __float2bfloat16(silu_f(g) * u);
+    // silu.h's SiLU, which the CPU's share of the decode misses computes bit for bit
+    // (gguf_cpu_clamped_swiglu_bf16 without BF16 inputs).
+    out[std::int64_t(r) * out_stride + i] = __float2bfloat16(ops::portable_silu(g) * u);
 }
 
 __global__ void moe_combine_replace_kernel(float* __restrict__ y, int tokens, int width,
@@ -1036,9 +1013,10 @@ void gemm_f32(int m, int n, int k, const float* w, const float* x, float* out,
         NINFER_CUDA_CHECK(cudaGetLastError());
         return;
     }
+    const ops::detail::CublasCall blas(stream);
     const float alpha = 1.0F, beta = 0.0F;
-    if (cublasSgemm(cublas_handle(stream), CUBLAS_OP_T, CUBLAS_OP_N, m, n, k, &alpha, w, k, x, k,
-                    &beta, out, m) != CUBLAS_STATUS_SUCCESS) {
+    if (cublasSgemm(blas.handle(), CUBLAS_OP_T, CUBLAS_OP_N, m, n, k, &alpha, w, k, x, k, &beta, out,
+                    m) != CUBLAS_STATUS_SUCCESS) {
         throw std::runtime_error("hy4_flash: cublasSgemm failed");
     }
 }
@@ -1046,8 +1024,9 @@ void gemm_f32(int m, int n, int k, const float* w, const float* x, float* out,
 void gemm_bf16_f32(int m, int n, int k, const __nv_bfloat16* w, const __nv_bfloat16* x, float* out,
                    cudaStream_t stream) {
     if (m <= 0 || n <= 0 || k <= 0) { return; }
+    const ops::detail::CublasCall blas(stream);
     const float alpha = 1.0F, beta = 0.0F;
-    if (cublasGemmEx(cublas_handle(stream), CUBLAS_OP_T, CUBLAS_OP_N, m, n, k, &alpha, w,
+    if (cublasGemmEx(blas.handle(), CUBLAS_OP_T, CUBLAS_OP_N, m, n, k, &alpha, w,
                      CUDA_R_16BF, k, x, CUDA_R_16BF, k, &beta, out, CUDA_R_32F, m,
                      CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS) {
         throw std::runtime_error("hy4_flash: cublasGemmEx (bf16->f32) failed");
@@ -1057,8 +1036,9 @@ void gemm_bf16_f32(int m, int n, int k, const __nv_bfloat16* w, const __nv_bfloa
 void gemm_bf16_bf16(int m, int n, int k, const __nv_bfloat16* w, const __nv_bfloat16* x,
                     __nv_bfloat16* out, cudaStream_t stream) {
     if (m <= 0 || n <= 0 || k <= 0) { return; }
+    const ops::detail::CublasCall blas(stream);
     const float alpha = 1.0F, beta = 0.0F;
-    if (cublasGemmEx(cublas_handle(stream), CUBLAS_OP_T, CUBLAS_OP_N, m, n, k, &alpha, w,
+    if (cublasGemmEx(blas.handle(), CUBLAS_OP_T, CUBLAS_OP_N, m, n, k, &alpha, w,
                      CUDA_R_16BF, k, x, CUDA_R_16BF, k, &beta, out, CUDA_R_16BF, m,
                      CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS) {
         throw std::runtime_error("hy4_flash: cublasGemmEx (bf16->bf16) failed");
@@ -1073,10 +1053,11 @@ void batched_head_gemm_bf16_f32(int tokens, int heads, int n, int k, const __nv_
     // Column-major view: B_h is [k, n] (stored row-major [n, k] => OP_T, lda=k),
     // A_h is [k, tokens] (lda=a_token_stride, strideA=a_head_stride),
     // C_h is [n, tokens] (ldc=out_token_stride, strideC=out_head_stride).
+    const ops::detail::CublasCall blas(stream);
     const float alpha = 1.0F, beta = 0.0F;
     if (cublasGemmStridedBatchedEx(
-            cublas_handle(stream), CUBLAS_OP_T, CUBLAS_OP_N, n, tokens, k, &alpha, b, CUDA_R_16BF,
-            k, std::int64_t(n) * k, a, CUDA_R_16BF, a_token_stride, a_head_stride, &beta, out,
+            blas.handle(), CUBLAS_OP_T, CUBLAS_OP_N, n, tokens, k, &alpha, b, CUDA_R_16BF, k,
+            std::int64_t(n) * k, a, CUDA_R_16BF, a_token_stride, a_head_stride, &beta, out,
             CUDA_R_32F, out_token_stride, out_head_stride, heads, CUBLAS_COMPUTE_32F,
             CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS) {
         throw std::runtime_error("hy4_flash: cublasGemmStridedBatchedEx failed");
@@ -1291,7 +1272,7 @@ struct ClampedMiddle {
         const auto one   = [this, sc](float a, float b) {
             const float g = fminf(a * sc, limit);
             const float u = fminf(fmaxf(b * sc, -limit), limit);
-            return __bfloat162float(__float2bfloat16(silu_f(g) * u));
+            return __bfloat162float(__float2bfloat16(ops::portable_silu(g) * u));
         };
         return make_float4(one(g4.x, u4.x), one(g4.y, u4.y), one(g4.z, u4.z), one(g4.w, u4.w));
     }

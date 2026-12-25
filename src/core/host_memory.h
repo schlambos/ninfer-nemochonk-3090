@@ -53,4 +53,13 @@ struct LocalVideoMemory {
 [[nodiscard]] std::optional<std::uint64_t>
 cgroup_limit_bytes(const std::filesystem::path& cgroup_root, std::string_view proc_self_cgroup);
 
+// The bytes of ZFS's cache that the kernel gives back to a program that needs them: its size past
+// its floor (c_min), from the text of /proc/spl/kstat/zfs/arcstats. MemAvailable counts them as used.
+[[nodiscard]] std::uint64_t zfs_cache_reclaimable_bytes(std::string_view arcstats);
+
+// Whether `path` is a file of the kernel's own procfs. A container manager can mount another file
+// over one: lxcfs shows the container's memory in /proc/meminfo, while ZFS's statistics stay the
+// host's.
+[[nodiscard]] bool on_procfs(const char* path) noexcept;
+
 } // namespace ninfer

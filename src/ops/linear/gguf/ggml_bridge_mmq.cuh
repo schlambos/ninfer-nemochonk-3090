@@ -8,9 +8,11 @@
 #include "../../../core/device_shared_memory.h"
 #include "../../common/device_route_lookup.h"
 
+#include <algorithm>
 #include <climits>
 #include <cstdint>
 #include <cstdio>
+#include <limits>
 #include <type_traits>
 
 namespace ninfer::ops::gguf::detail {
@@ -162,16 +164,35 @@ MatrixLaunch select_matrix_launch(int rows, int columns,
     return best;
 }
 
+// The columns a dense product computes in whole 128-column tiles before a second launch computes the
+// rest in a narrower tile, 0 for one launch. A tile costs its full width however few columns it
+// holds. On an RTX 3090 products of 129 to 192 columns took 0.68 to 0.92 of one launch's time at 81M
+// weights and more, up to 160 columns 0.88 to 1.02 at 27M; on an RTX 4090 a second launch gains in
+// few formats and loses up to 34 % in Q8_0.
+inline int matrix_split_columns(int rows, int k, int columns) {
+    constexpr int kTile = 128;
+    const int rest      = columns % kTile;
+    if (device_facts().cc != GGML_CUDA_CC_AMPERE + 60 || columns < kTile || rest == 0 || rest > 64) {
+        return 0;
+    }
+    const std::int64_t weights = std::int64_t(rows) * k;
+    return weights >= (rest <= 32 ? 24'000'000 : 80'000'000) ? columns - rest : 0;
+}
+
 template <ggml_type type>
 std::size_t matrix_fixup_bytes_impl(int rows, int columns, int k) {
-    const MatrixLaunch launch = select_matrix_launch<type>(rows, columns,
-                                                            ggml_cuda_mmq_async_word(type), k);
-    return launch.fixup ? std::size_t(launch.blocks) * launch.J * launch.I * sizeof(float) : 0;
+    const auto bytes = [&](int part) {
+        const MatrixLaunch launch =
+            select_matrix_launch<type>(rows, part, ggml_cuda_mmq_async_word(type), k);
+        return launch.fixup ? std::size_t(launch.blocks) * launch.J * launch.I * sizeof(float) : 0;
+    };
+    const int split = matrix_split_columns(rows, k, columns);
+    return split ? std::max(bytes(split), bytes(columns - split)) : bytes(columns);
 }
 
 template <ggml_type type, int J, typename Dst, bool accumulate, int async = 0>
 void launch_matrix(const MatrixLaunch& launch, const char* weight, int stride_row_blocks, int rows,
-                   int k, const int* activation, int columns, Dst* out,
+                   int k, const int* activation, int activation_columns, int columns, Dst* out,
                    std::int64_t out_column_stride, float* fixup, cudaStream_t stream, float* partial) {
     constexpr int qk = ggml_cuda_type_traits<type>::qk;
     const std::int64_t work = matrix_work_blocks(launch.row_tiles, launch.column_tiles, k / qk);
@@ -192,8 +213,8 @@ void launch_matrix(const MatrixLaunch& launch, const char* weight, int stride_ro
         mul_mat_q<type, J, false, GGML_PREC_Q8, Dst, accumulate, async>
             <<<dim3(launch.row_tiles, launch.column_tiles, 1), block_dims, launch.shared, stream>>>(
                 weight, activation, nullptr, nullptr, out, nullptr, nullptr, blocks_fd, rows,
-                columns, stride_row_blocks, columns, stride, one_fd, one_fd, 0, 0, 0, one_fd,
-                one_fd, 0, 0, 0, ntx_fd, partial, rows);
+                columns, stride_row_blocks, activation_columns, stride, one_fd, one_fd, 0, 0, 0,
+                one_fd, one_fd, 0, 0, 0, ntx_fd, partial, rows);
         check(cudaGetLastError(), "matrix product launch");
         return;
     }
@@ -210,14 +231,14 @@ void launch_matrix(const MatrixLaunch& launch, const char* weight, int stride_ro
         mul_mat_q<type, J, false, GGML_PREC_Q8, float, false, async>
             <<<dim3(launch.blocks, 1, 1), block_dims, launch.shared, stream>>>(
             weight, activation, nullptr, nullptr, partial, fixup, nullptr,
-            blocks_fd, rows, columns, stride_row_blocks, columns, rows, one_fd, one_fd, 0, 0, 0,
-            one_fd, one_fd, 0, 0, 0, ntx_fd);
+            blocks_fd, rows, columns, stride_row_blocks, activation_columns, rows, one_fd, one_fd,
+            0, 0, 0, one_fd, one_fd, 0, 0, 0, ntx_fd);
     } else {
         mul_mat_q<type, J, false, GGML_PREC_Q8, Dst, accumulate, async>
             <<<dim3(launch.blocks, 1, 1), block_dims, launch.shared, stream>>>(
             weight, activation, nullptr, nullptr, out, launch.fixup ? fixup : nullptr, nullptr,
-            blocks_fd, rows, columns, stride_row_blocks, columns, stride, one_fd, one_fd, 0, 0, 0,
-            one_fd, one_fd, 0, 0, 0, ntx_fd, partial, rows);
+            blocks_fd, rows, columns, stride_row_blocks, activation_columns, stride, one_fd, one_fd,
+            0, 0, 0, one_fd, one_fd, 0, 0, 0, ntx_fd, partial, rows);
     }
     check(cudaGetLastError(), "matrix product launch");
     if (!launch.fixup) { return; }
@@ -235,7 +256,8 @@ void matrix_product_impl(const void* weight, std::int64_t row_bytes, int rows, i
                          const void* activation, int columns, Dst* out,
                          std::int64_t out_column_stride, void* fixup, cudaStream_t stream,
                          bool tail, float* partial) {
-    constexpr int qk = ggml_cuda_type_traits<type>::qk;
+    constexpr int kBlockWords = sizeof(block_q8_1_mmq) / sizeof(int);
+    constexpr int qk          = ggml_cuda_type_traits<type>::qk;
     constexpr int block_bytes = ggml_cuda_type_traits<type>::bs;
     // A row that is not a whole number of 256-value steps is read past its end (into the next row,
     // and past the last one into the caller's zeros); its activation is zero there.
@@ -245,42 +267,58 @@ void matrix_product_impl(const void* weight, std::int64_t row_bytes, int rows, i
         throw std::invalid_argument("gguf matrix product: unsupported geometry");
     }
     // The asynchronous loop copies whole words (4, 8 or 16 bytes) of each row's 256-value steps.
-    const MatrixLaunch launch = select_matrix_launch<type>(
-        rows, columns, async_copy_width<type>(row_bytes, reinterpret_cast<std::uintptr_t>(weight)), k);
+    const int copy = async_copy_width<type>(row_bytes, reinterpret_cast<std::uintptr_t>(weight));
     const auto* x             = static_cast<const char*>(weight);
-    const auto* y             = static_cast<const int*>(activation);
     auto* f                   = static_cast<float*>(fixup);
     const int stride_row      = static_cast<int>(row_bytes / block_bytes);
-    const auto run = [&](auto tile) {
-        constexpr int J = decltype(tile)::value;
+    const auto run = [&](auto tile, const MatrixLaunch& launch, int first, int count) {
+        const int* y     = static_cast<const int*>(activation) + std::int64_t(first) * kBlockWords;
+        Dst* part        = out + first * out_column_stride;
+        float* part_fp32 = partial != nullptr ? partial + std::int64_t(first) * rows : nullptr;
+        constexpr int J  = decltype(tile)::value;
         if constexpr (async_matrix_built<type>()) {
             constexpr int word = ggml_cuda_mmq_async_word(type);
             if (launch.async == word) {
                 launch_matrix<type, J, Dst, accumulate, word>(launch, x, stride_row, rows, k, y,
-                                                              columns, out, out_column_stride, f,
-                                                              stream, partial);
+                                                              columns, count, part,
+                                                              out_column_stride, f, stream,
+                                                              part_fp32);
                 return;
             }
             if (launch.async == 4) {
                 launch_matrix<type, J, Dst, accumulate, 4>(launch, x, stride_row, rows, k, y,
-                                                           columns, out, out_column_stride, f,
-                                                           stream, partial);
+                                                           columns, count, part, out_column_stride,
+                                                           f, stream, part_fp32);
                 return;
             }
         }
-        launch_matrix<type, J, Dst, accumulate>(launch, x, stride_row, rows, k, y, columns, out,
-                                                out_column_stride, f, stream, partial);
+        launch_matrix<type, J, Dst, accumulate>(launch, x, stride_row, rows, k, y, columns, count,
+                                                part, out_column_stride, f, stream, part_fp32);
     };
-    switch (launch.J) {
-    case 16: return run(std::integral_constant<int, 16>{});
-    case 32: return run(std::integral_constant<int, 32>{});
-    case 64: return run(std::integral_constant<int, 64>{});
-    case 128: return run(std::integral_constant<int, 128>{});
-    default:
-        break;
-    }
-    throw std::invalid_argument("gguf matrix product: unexpected column tile");
+    const auto product = [&](int first, int count) {
+        const MatrixLaunch launch = select_matrix_launch<type>(rows, count, copy, k);
+        switch (launch.J) {
+        case 16: return run(std::integral_constant<int, 16>{}, launch, first, count);
+        case 32: return run(std::integral_constant<int, 32>{}, launch, first, count);
+        case 64: return run(std::integral_constant<int, 64>{}, launch, first, count);
+        case 128: return run(std::integral_constant<int, 128>{}, launch, first, count);
+        default:
+            break;
+        }
+        throw std::invalid_argument("gguf matrix product: unexpected column tile");
+    };
+    const int split = matrix_split_columns(rows, k, columns);
+    if (split != 0) { product(0, split); }
+    product(split, columns - split);
 }
+
+// Whether a tile's products stop at its last column. With 16 columns the test costs these types as
+// much as it saves or more (up to 15 % slower on an RTX 4090, Q6_K up to 21 % on a GTX 1070 Ti);
+// wider tiles gain in every type on average.
+template <ggml_type type, int J>
+inline constexpr bool kMoePartialTiles =
+    J > 16 || (type != GGML_TYPE_IQ1_M && type != GGML_TYPE_IQ3_S && type != GGML_TYPE_IQ3_XXS &&
+               type != GGML_TYPE_Q6_K);
 
 // ggml's tile loop over the experts a router selected: one CTA per row tile and listed (expert,
 // column tile), the expert's rows reached through a table of base pointers (a bank, a cache slot
@@ -328,11 +366,14 @@ __launch_bounds__(ggml_cuda_mmq_get_nthreads(type, J, false, prec),
             if (j0 + nwarps * warp_size > J && j >= J) { break; }
             ids_dst_shared[j] = jt * J + j < col_diff ? sorted[col_low + jt * J + j] : 0;
         }
+        ggml_cuda_mmq_fill_grid<type, J, false, true>(
+            ids_dst_shared + J + GGML_PAD(J * MMQ_TILE_Y_K, nwarps * warp_size));
         __syncthreads();
         const int offset_y     = (col_low + jt * J) * int(sizeof(block_q8_1_mmq) / sizeof(int));
         const int tile_x_max_i = rows - it * I - 1;
         const int tile_y_max_j = col_diff - jt * J - 1;
-        mul_mat_q_process_tile<type, J, false, false, prec, float, false, async>(
+        mul_mat_q_process_tile<type, J, false, false, prec, float, false, async,
+                               kMoePartialTiles<type, J>, true>(
             static_cast<const char*>(experts[expert]), it * I * stride_row_x, y + offset_y,
             ids_dst_shared, dst + it * I, nullptr,
             prec == GGML_PREC_Q4 ? y_scale + col_low + jt * J : nullptr, stride_row_x, ncols_y,
@@ -340,11 +381,17 @@ __launch_bounds__(ggml_cuda_mmq_get_nthreads(type, J, false, prec),
     }
 }
 
-// The column tile for products whose experts take `columns` pairs on average: the narrowest tile
-// that holds them, or the widest available. Zero when no tile of this type fits the geometry (the
-// rows a whole number of row tiles; k a whole number of the kernel's K steps, or of blocks over a
-// 256-value step when zeros follow the bank, or over the FP4 kernel's 512-value step, which reads
-// up to 252 bytes past a row) or the device.
+// The column tile for products whose experts take `columns` pairs on average, or zero when no tile
+// of this type fits the geometry (the rows a whole number of row tiles; k a whole number of the
+// kernel's K steps, or of blocks over a 256-value step when zeros follow the bank, or over the FP4
+// kernel's 512-value step, which reads up to 252 bytes past a row) or the device. The products skip
+// a tile's empty columns, so the call takes the narrowest tile that holds one and a half times the
+// average: more experts then need one tile. The exceptions are the FP4 kernel and, on Ampere and Ada
+// cards, the synchronous loop of every type but Q2_K: 64 columns run no faster than two tiles of 32
+// there, so they take 32 columns up to an average of 64 and 128 above it (measured on a GTX 1070 Ti,
+// an RTX 2080 Ti, an RTX 3090, an RTX 4090 and an RTX 5090). A tile whose staging buffers do not fit
+// the device's shared memory (Q8_0's of 128) leaves the asynchronous loop its widest tile that does,
+// which the profile's band for that width chose.
 template <ggml_type type, ggml_prec prec = GGML_PREC_Q8>
 MatrixLaunch select_moe_launch(int rows, int k, int columns, bool tail, int copy = 0,
                                int active_experts = 0) {
@@ -358,9 +405,29 @@ MatrixLaunch select_moe_launch(int rows, int k, int columns, bool tail, int copy
         const bool steps =
             k % config.K_vram == 0 || (tail && tail_step && k % qk == 0 && k % 32 == 0);
         return rows % config.I == 0 && steps &&
-               mmq_get_nbytes_shared(config, device.cc) <= device.shared_per_block_optin;
+               mmq_get_nbytes_shared(config, device.cc, false, true) <= device.shared_per_block_optin;
     };
     MatrixLaunch best;
+    const auto async_bytes = [&](int J) -> std::size_t {
+        const auto config = ggml_cuda_mmq_get_config(type, J, false, device.cc, prec);
+        return ggml_cuda_mmq_async_tiles_supported(type, J, false) && fits(config)
+                   ? mmq_get_nbytes_shared(config, device.cc, true, true)
+                   : std::numeric_limits<std::size_t>::max();
+    };
+    bool async = false;
+    if constexpr (async_matrix_built<type>() && prec == GGML_PREC_Q8) {
+        int widest = 0;
+        for (const int J : kMatrixColumnTiles) {
+            if (async_bytes(J) <= device.shared_per_block_optin) { widest = J; }
+        }
+        async = copy != 0 && widest != 0 && ggml_cuda_mmq_async_tiles_available(device.cc) &&
+                device_route_schedule(async_moe_matrix_key<type>(),
+                                      widest < kMatrixColumnTiles[3] ? std::min(columns, widest)
+                                                                     : columns) == "async";
+    }
+    const bool even = async || type == GGML_TYPE_Q2_K ||
+                      (device.cc / 100 != 8 && prec != GGML_PREC_Q4);
+    const int held  = even ? columns + columns / 2 : columns > 16 && columns <= 64 ? 32 : columns;
     int forced_tile = 0;
     if (active_experts > 0) {
         forced_tile = profile_column_tile<type>(rows, k, columns, active_experts, prec == GGML_PREC_Q4);
@@ -374,23 +441,22 @@ MatrixLaunch select_moe_launch(int rows, int k, int columns, bool tail, int copy
         const ggml_cuda_mmq_config config =
             ggml_cuda_mmq_get_config(type, J, false, device.cc, prec);
         if (!fits(config)) { continue; }
-        const std::size_t shared = mmq_get_nbytes_shared(config, device.cc);
+        const std::size_t shared = mmq_get_nbytes_shared(config, device.cc, false, true);
+        if (async && !forced_tile && async_bytes(J) > device.shared_per_block_optin) { continue; }
+        if (!even && !forced_tile && J == 64 &&
+            fits(ggml_cuda_mmq_get_config(type, 128, false, device.cc, prec))) {
+            continue;
+        }
         best.J       = J;
         best.I       = config.I;
         best.threads = config.nthreads;
         best.shared  = shared;
-        if (J >= columns) { break; }
+        if (J >= held) { break; }
     }
     if constexpr (async_matrix_built<type>() && prec == GGML_PREC_Q8) {
-        if (ggml_cuda_mmq_async_tiles_supported(type, best.J, false) && copy != 0 &&
-            ggml_cuda_mmq_async_tiles_available(device.cc) &&
-            device_route_schedule(async_moe_matrix_key<type>(), columns) == "async") {
-            const std::size_t async_shared = mmq_get_nbytes_shared(
-                ggml_cuda_mmq_get_config(type, best.J, false, device.cc), device.cc, true);
-            if (async_shared <= device.shared_per_block_optin) {
-                best.async  = copy;
-                best.shared = async_shared;
-            }
+        if (async && best.J != 0 && async_bytes(best.J) <= device.shared_per_block_optin) {
+            best.async  = copy;
+            best.shared = async_bytes(best.J);
         }
     }
     return best;

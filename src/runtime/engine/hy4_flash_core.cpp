@@ -6,6 +6,7 @@
 #include "core/arena.h"
 #include "core/device_buffer.h"
 #include "core/device_wait.h"
+#include "core/host_copy.h"
 #include "core/pinned_memory.h"
 #include "core/startup.h"
 #include "core/tensor_parallel.h"
@@ -1189,11 +1190,18 @@ struct Hy4FlashCore::Impl {
         const auto position = at != nullptr ? at->position : executor.position(s);
         if (position != tokens.size()) { return; } // the state holds other tokens
         store.trim(lineages[s], executor.take_image_floor(s));
-        const auto bytes = store.put(
-            tokens, std::vector<ContextMediaMark>{}, path, position, lineages[s],
-            [&](std::span<std::byte* const> pages, std::size_t page_bytes, std::size_t first) {
-                return executor.save_image(s, at, pages, page_bytes, first);
-            });
+        std::optional<std::size_t> bytes;
+        try {
+            bytes = store.put(
+                tokens, std::vector<ContextMediaMark>{}, path, position, lineages[s],
+                [&](std::span<std::byte* const> pages, std::size_t page_bytes, std::size_t first) {
+                    return executor.save_image(s, at, pages, page_bytes, first);
+                });
+        } catch (const HostCopyRefused&) {
+            publish_diagnostic(diagnostics, DiagnosticLevel::Warning,
+                               "Hy4-Flash: prefix save refused by driver; continuing without saving");
+            return;
+        }
         if (!bytes) { return; }
         std::lock_guard lock(stats_mutex);
         stats.state_d2h_count += 1;
@@ -1219,10 +1227,17 @@ struct Hy4FlashCore::Impl {
     // it.
     bool restore_stored(std::uint32_t s, const std::vector<TokenId>& tokens) {
         auto& executor   = *instance.executor;
-        const auto bytes = store.load(
-            tokens, std::span<const ContextMediaMark>{}, lineages[s],
-            [&](const models::hy4_flash::SequenceImage& header, std::span<std::byte* const> pages,
-                std::size_t page_bytes) { executor.load_image(s, header, pages, page_bytes); });
+        std::optional<std::size_t> bytes;
+        try {
+            bytes = store.load(
+                tokens, std::span<const ContextMediaMark>{}, lineages[s],
+                [&](const models::hy4_flash::SequenceImage& header, std::span<std::byte* const> pages,
+                    std::size_t page_bytes) { executor.load_image(s, header, pages, page_bytes); });
+        } catch (const HostCopyRefused&) {
+            publish_diagnostic(diagnostics, DiagnosticLevel::Warning,
+                               "Hy4-Flash: prefix restore refused by driver; recomputing prompt");
+            return false;
+        }
         if (!bytes) { return false; }
         std::lock_guard lock(stats_mutex);
         stats.state_h2d_count += 1;
@@ -1341,8 +1356,10 @@ struct Hy4FlashCore::Impl {
             } else if (from_store > std::max(live, anchored)) {
                 std::vector<TokenId> tokens = store.images()[image].tokens;
                 const PrefixReusePath path  = store.images()[image].path;
+                // What the sequence held is saved only where the chosen image stays; the save may
+                // move it: restore_stored finds it again.
+                const auto guard = store.protect(image);
                 retire(s);
-                // Retiring may have dropped or moved the image: restore_stored finds it again.
                 if (restore_stored(s, tokens)) {
                     slot.fed = std::move(tokens);
                     slot.anchor.clear();

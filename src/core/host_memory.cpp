@@ -20,7 +20,9 @@
 
 #if defined(__linux__)
 #include <fcntl.h>
+#include <linux/magic.h>
 #include <sys/ioctl.h>
+#include <sys/vfs.h>
 #include <unistd.h>
 
 #include <array>
@@ -139,12 +141,15 @@ std::optional<std::uint64_t> meminfo_bytes(std::string_view wanted) {
     return std::nullopt;
 }
 
-std::string proc_self_cgroup() {
-    std::ifstream self("/proc/self/cgroup");
+// Empty for a file that does not exist.
+std::string file_text(const char* path) {
+    std::ifstream file(path);
     std::ostringstream text;
-    text << self.rdbuf();
+    text << file.rdbuf();
     return text.str();
 }
+
+std::string proc_self_cgroup() { return file_text("/proc/self/cgroup"); }
 
 // WSL2's /dev/dxg answers the D3DKMT calls DXGI makes on Windows. The layouts and request codes
 // are those of include/uapi/misc/d3dkmthk.h in Microsoft's WSL2-Linux-Kernel, unchanged from 5.10
@@ -295,6 +300,31 @@ std::optional<std::uint64_t> cgroup_limit_bytes(const std::filesystem::path& cgr
     return cgroup_tightest(cgroup_root, proc_self_cgroup, CgroupMeasure::Limit);
 }
 
+std::uint64_t zfs_cache_reclaimable_bytes(std::string_view arcstats) {
+    // Two header lines, then `name type value` a line.
+    std::istringstream lines{std::string(arcstats)};
+    std::string line;
+    std::uint64_t size = 0, floor = 0;
+    while (std::getline(lines, line)) {
+        std::istringstream fields(line);
+        std::string name;
+        std::uint64_t type = 0, value = 0;
+        if (!(fields >> name >> type >> value)) { continue; }
+        if (name == "size") { size = value; }
+        if (name == "c_min") { floor = value; }
+    }
+    return size > floor ? size - floor : 0;
+}
+
+bool on_procfs([[maybe_unused]] const char* path) noexcept {
+#if defined(__linux__)
+    struct statfs file{};
+    return ::statfs(path, &file) == 0 && file.f_type == PROC_SUPER_MAGIC;
+#else
+    return false;
+#endif
+}
+
 std::optional<std::uint64_t> available_host_memory_bytes() noexcept {
     try {
 #if defined(_WIN32)
@@ -303,7 +333,10 @@ std::optional<std::uint64_t> available_host_memory_bytes() noexcept {
         if (!GlobalMemoryStatusEx(&status)) { return std::nullopt; }
         return static_cast<std::uint64_t>(status.ullAvailPhys);
 #elif defined(__linux__)
-        const std::optional<std::uint64_t> system = meminfo_bytes("MemAvailable:");
+        std::optional<std::uint64_t> system = meminfo_bytes("MemAvailable:");
+        if (system && on_procfs("/proc/meminfo")) {
+            *system += zfs_cache_reclaimable_bytes(file_text("/proc/spl/kstat/zfs/arcstats"));
+        }
         const std::optional<std::uint64_t> cgroup =
             cgroup_remaining_bytes("/sys/fs/cgroup", proc_self_cgroup());
         if (system && cgroup) { return std::min(*system, *cgroup); }
