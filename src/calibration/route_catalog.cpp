@@ -24,6 +24,8 @@ constexpr std::array<std::string_view, 20> kMoeColumnsFormats = {
     "q8_0",    "q4_0",   "q5_0",  "q2_0",    "q2_k",  "q3_k",  "q4_k",   "q5_k",   "q6_k",  "iq2_xxs",
     "iq2_xs",  "iq2_s",  "iq3_xxs", "iq3_s", "iq1_s", "iq1_m", "iq4_nl", "iq4_xs", "mxfp4", "nvfp4"};
 
+constexpr std::array<std::string_view, 3> kMoeProducts = {"up", "fused", "down"};
+
 std::vector<RouteCatalogEntry> build_catalog(ops::DeviceTier tier) {
     std::vector<RouteCatalogEntry> catalog;
     const bool pascal        = tier == ops::DeviceTier::Pascal;
@@ -46,8 +48,10 @@ std::vector<RouteCatalogEntry> build_catalog(ops::DeviceTier tier) {
     if (!pre_turing && !turing_shapes) { add("gguf_vector/ptq1_0", {"staged"}); }
     add("gguf_vector/q4_k", {"scalar", "cooperative"});
     add("gguf_vector/q6_k", {"scalar", "cooperative"});
-    add("gguf_moe_vector/q4_k", {"scalar", "cooperative"});
-    add("gguf_moe_vector/q6_k", {"scalar", "cooperative"});
+    for (const std::string_view product : kMoeProducts) {
+        add("gguf_moe_vector/q4_k/" + std::string(product), {"scalar", "cooperative"});
+        add("gguf_moe_vector/q6_k/" + std::string(product), {"scalar", "cooperative"});
+    }
     add("gguf_moe_up/q4_k", {"scalar", "cooperative"});
     add("gguf_moe_up/q6_k", {"scalar", "cooperative"});
     add(ops::gguf::kGroupedQ5Key, {"four", "eight"});
@@ -55,8 +59,11 @@ std::vector<RouteCatalogEntry> build_catalog(ops::DeviceTier tier) {
     // requested chunk. Q2_K and IQ2_XS rows have no spread form.
     for (const std::string_view format : kMoeColumnsFormats) {
         const std::string base = "gguf_moe_columns/" + std::string(format);
-        if (format != "q2_k" && format != "iq2_xs") { add(base + "/spread", {"one"}); }
-        add(base + "/whole", {"one"});
+        for (const std::string_view product : kMoeProducts) {
+            const std::string name = "/" + std::string(product);
+            if (format != "q2_k" && format != "iq2_xs") { add(base + "/spread" + name, {"one"}); }
+            add(base + "/whole" + name, {"one"});
+        }
     }
     if (!pre_turing && !turing_shapes) {
         // The asynchronous MMQ tile loop per format (ggml_cuda_mmq_async_row_bytes); IQ1_M has

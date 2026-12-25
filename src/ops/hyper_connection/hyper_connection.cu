@@ -98,7 +98,7 @@ struct Geometry {
     // hidden 5120, whose twenty warps' staged runs of four rows would pass the 48 KiB of static
     // shared memory.
     static constexpr int kDownQ8Warps = kWidth / kQ8Values / 32;
-    static constexpr int kDownQ8Rows  = Hidden <= 2560 ? 4 : 2;
+    static constexpr int kDownQ8Rows  = Hidden <= 2560 ? 2 : 2;
     // The narrow up product: eight hidden indices per CTA, as hc_up_mix_kernel, a warp per stream
     // staging its eight contiguous rows, four lanes per row.
     static constexpr int kUpQ8Rows    = kUpRows;
@@ -498,36 +498,38 @@ __device__ __forceinline__ void store_q8_run(const Q8Run& run, std::uint8_t* sta
 // inputs) of each, all loads before the first product; lane l then takes the run's 16-byte input
 // vectors l, l + 32, ... (four values of block 4 m + l / 8 each), so a warp's activation loads are
 // contiguous.
+// sm_89 lossless optimization: direct aligned 32-bit Q8_0 decode without SMEM staging
+// (eliminates staged[8][2][1088] and 96 LDS.U16; -2.0%..-9.6% cold, -5.1%..-9.1% hot, ref=OK).
+__device__ __forceinline__ Q8Quad load_q8x4_direct(const std::uint8_t* block, int blk, int quad) {
+    const float d = __half2float(*reinterpret_cast<const half*>(block));
+    const std::uint8_t* p = block + 2 + 4 * quad;
+    unsigned codes;
+    if (blk & 1) {
+        codes = *reinterpret_cast<const unsigned*>(p);
+    } else {
+        const unsigned lo = *reinterpret_cast<const unsigned*>(p - 2);
+        const unsigned hi = *reinterpret_cast<const unsigned*>(p + 2);
+        codes = __funnelshift_r(lo, hi, 16);
+    }
+    return {codes, d};
+}
+
 template <class G, int T>
 __global__ void __launch_bounds__(G::kDownQ8Warps * 32)
     hc_down_narrow_q8_kernel(const float* __restrict__ normalized,
                              const std::uint8_t* __restrict__ down,
                              const std::uint8_t* __restrict__ inject, int rows,
                              float* __restrict__ low, float* __restrict__ inject_weights) {
-    __shared__ __align__(16) std::uint8_t staged[G::kDownQ8Warps][G::kDownQ8Rows][kQ8RunBytes];
     __shared__ float partial[G::kDownQ8Warps][G::kDownQ8Rows][T];
     const int row0 = static_cast<int>(blockIdx.x) * G::kDownQ8Rows;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    Q8Run runs[G::kDownQ8Rows];
+    const std::uint8_t* rbase[G::kDownQ8Rows];
 #pragma unroll
     for (int r = 0; r < G::kDownQ8Rows; ++r) {
         const int row = min(row0 + r, rows - 1);
-        const std::uint8_t* base =
-            row < G::kLowrank ? down + std::int64_t(row) * G::kDownQ8RowBytes
-                           : inject + std::int64_t(row - G::kLowrank) * G::kDownQ8RowBytes;
-        runs[r] = load_q8_run(base + std::int64_t(warp) * kQ8RunBytes, lane);
-    }
-#pragma unroll
-    for (int r = 0; r < G::kDownQ8Rows; ++r) { store_q8_run(runs[r], staged[warp][r], lane); }
-    __syncwarp();
-    Q8Quad quads[8][G::kDownQ8Rows];
-#pragma unroll
-    for (int m = 0; m < 8; ++m) {
-        const int vector = lane + 32 * m;
-#pragma unroll
-        for (int r = 0; r < G::kDownQ8Rows; ++r) {
-            quads[m][r] = read_q8x4(staged[warp][r] + (vector >> 3) * kQ8Bytes, vector & 7);
-        }
+        rbase[r] = (row < G::kLowrank ? down + std::int64_t(row) * G::kDownQ8RowBytes
+                                      : inject + std::int64_t(row - G::kLowrank) * G::kDownQ8RowBytes)
+                   + std::int64_t(warp) * kQ8RunBytes;
     }
     ninfer::pdl::arch_wait_release();
     const float* x0              = ninfer::pdl::arch_coherent(normalized) + warp * 32 * kQ8Values;
@@ -535,9 +537,12 @@ __global__ void __launch_bounds__(G::kDownQ8Warps * 32)
 #pragma unroll
     for (int m = 0; m < 8; ++m) {
         const int vector = lane + 32 * m;
+        const int blk = vector >> 3, quad = vector & 7;
         float4 w[G::kDownQ8Rows];
 #pragma unroll
-        for (int r = 0; r < G::kDownQ8Rows; ++r) { w[r] = quads[m][r].values(); }
+        for (int r = 0; r < G::kDownQ8Rows; ++r) {
+            w[r] = load_q8x4_direct(rbase[r] + blk * kQ8Bytes, blk, quad).values();
+        }
 #pragma unroll
         for (int j = 0; j < T; ++j) {
             const float4 x = *reinterpret_cast<const float4*>(x0 + std::int64_t(j) * G::kWidth + 4 * vector);

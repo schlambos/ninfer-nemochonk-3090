@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstdlib>
 #include <mutex>
 #include <stdexcept>
 
@@ -272,6 +273,9 @@ void weight_read_ahead(const WeightSpan* spans, int count, cudaStream_t stream, 
 }
 
 std::int64_t weight_read_ahead_budget(int device) {
+    if (const char* env = std::getenv("NINFER_WEIGHT_READ_AHEAD"); env && env[0] == '0' && env[1] == '\0') {
+        return 0;
+    }
     const std::int64_t l2 = facts(device).l2_bytes;
     return l2 < kWeightReadAheadMinCache ? 0 : l2;
 }

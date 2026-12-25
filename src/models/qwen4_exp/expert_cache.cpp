@@ -1191,9 +1191,10 @@ void ExpertCache::place(Layer& layer, std::size_t index, std::int32_t expert, st
     ++layer.slot_generation[std::size_t(slot)];
     layer.slot_from_bg[std::size_t(slot)] = 0;
     layer.slot_bg_hit[std::size_t(slot)]  = 0;
+    // PR #1344 dirty-flag bugfix: caller patches device tables; preserve owed mirror upload flag.
+    const bool owed = layer.dirty;
     layer.point_slot(expert, slot);
-    // The caller patches the device tables itself; the mirror only keeps them for later uploads.
-    layer.dirty                        = false;
+    layer.dirty                        = owed;
     layer.slot_of[std::size_t(expert)] = slot;
     layer.expert_of[std::size_t(slot)] = expert;
     layer.fresh[std::size_t(expert)]   = 1;

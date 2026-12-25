@@ -175,7 +175,7 @@ void test_compiled_table_names_catalog_schedules() {
         const auto& dense =
             ninfer::calibration::calibration_candidates("gguf_grouped_columns/q5_k", tier);
         const auto& sparse =
-            ninfer::calibration::calibration_candidates("gguf_moe_columns/q5_k/whole", tier);
+            ninfer::calibration::calibration_candidates("gguf_moe_columns/q5_k/whole/up", tier);
         expect(dense == std::vector<std::string>{"four", "eight"} &&
                    sparse == std::vector<std::string>{"one"},
                "dense Q5_K tiles and sparse MoE columns have separate schedules");

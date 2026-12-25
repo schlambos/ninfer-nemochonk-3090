@@ -344,12 +344,13 @@ struct Family {
     std::function<void()> reset;
     bool exact_f32 = false;
     bool exact_bf16 = false;
+    bool exact_i64  = false;
 };
 
 std::vector<float> checked_output(const Family& family, std::int32_t width) {
     const auto output = family.output(width);
-    if (family.exact_f32) {
-        std::vector<float> values(output.second);
+    if (family.exact_f32 || family.exact_i64) {
+        std::vector<float> values(output.second * (family.exact_i64 ? 2 : 1));
         CUDA_CHECK(ninfer::copy_and_wait(values.data(), output.first, values.size() * sizeof(float),
                                          cudaMemcpyDeviceToHost));
         return values;
@@ -416,13 +417,13 @@ std::vector<ops::DeviceRouteBand> sweep(const Family& family, Timer& timer,
                     continue;
                 }
                 const auto result = checked_output(family, width);
-                if ((family.exact_f32 || family.exact_bf16) &&
+                if ((family.exact_f32 || family.exact_bf16 || family.exact_i64) &&
                     std::memcmp(reference.data(), result.data(), reference.size() * sizeof(float)) != 0) {
                     report(options, family.key + " " + candidate + " rejected on " +
                                         (family.exact_f32 ? "FP32" : "BF16") + " mismatch");
                     continue;
                 }
-                const double difference = relative_difference(reference, result);
+                const double difference = family.exact_i64 ? 0.0 : relative_difference(reference, result);
                 if (!(difference <= 0.05)) {
                     char line[256];
                     std::snprintf(line, sizeof(line), "%s w=%d %s rejected: output differs by %.3g",
@@ -1544,6 +1545,139 @@ constexpr MoeColumnsFormat kMoeColumnsFormats[] = {
     {QType::GGUF_MXFP4, "mxfp4", ops::gguf::GgmlType::MXFP4},
     {QType::GGUF_NVFP4, "nvfp4", ops::gguf::GgmlType::NVFP4},
 };
+
+struct MoeShape {
+    std::int32_t hidden, width, up_rows, down_rows, down_k;
+};
+
+void calibrate_gguf_moe_products(ops::DeviceRouteProfile& profile, Timer& timer,
+                                 const CalibrationOptions& options, const std::string& base,
+                                 const MoeColumnsFormat& format, const MoeShape& shape,
+                                 const std::vector<std::int32_t>& widths) {
+    namespace gguf        = ops::gguf;
+    constexpr int experts = 48, per_token = 8, sample_tokens = 6;
+    const std::string keys[] = {base + "/up", base + "/fused", base + "/down"};
+    if (std::none_of(std::begin(keys), std::end(keys),
+                     [&](const std::string& key) { return options.only.empty() || key.rfind(options.only, 0) == 0; })) {
+        return;
+    }
+    const GgufBlockShape block = gguf_block_shape(format.qtype);
+    const auto row_bytes       = [&](std::int32_t k) {
+        return static_cast<std::int64_t>(k / block.elements) * block.bytes;
+    };
+    std::vector<SyntheticWeight> weights;
+    std::vector<const void*> pointers(3 * experts);
+    for (int expert = 0; expert < experts; ++expert) {
+        const auto seed = static_cast<std::uint32_t>(expert);
+        weights.push_back(
+            gguf_vector_weight(format.qtype, 2 * shape.width, shape.hidden, 0x6a09e667U + seed));
+        const auto* gate           = static_cast<const std::uint8_t*>(weights.back().storage.p);
+        pointers[expert]           = gate;
+        pointers[experts + expert] = gate + shape.width * row_bytes(shape.hidden);
+        weights.push_back(
+            gguf_vector_weight(format.qtype, shape.down_rows, shape.down_k, 0xbb67ae85U + seed));
+        pointers[2 * experts + expert] = weights.back().storage.p;
+    }
+    DeviceBuffer tables(pointers.size() * sizeof(const void*));
+    tables.copy_from_host(pointers.data(), tables.bytes);
+    const auto table = [&](int first, std::int32_t rows, std::int32_t k) {
+        return gguf::MoeTable{static_cast<const void* const*>(tables.p) + first * experts,
+                              row_bytes(k), rows, k};
+    };
+    struct Sample {
+        std::vector<DeviceBuffer> workspaces;
+        std::vector<gguf::MoeRouting> calls;
+        DeviceBuffer x, middle;
+    };
+    std::map<std::int32_t, Sample> samples;
+    const std::int32_t max_tokens = std::max(sample_tokens, widths.back());
+    const std::int32_t max_pairs  = max_tokens * per_token;
+    const DeviceBuffer x      = bf16_buffer(static_cast<std::size_t>(shape.hidden) * max_tokens);
+    const DeviceBuffer middle = bf16_buffer(static_cast<std::size_t>(shape.down_k) * max_pairs);
+    DeviceBuffer ids_device(static_cast<std::size_t>(max_pairs) * sizeof(std::int32_t));
+    for (const std::int32_t tokens : widths) {
+        const std::int32_t pairs = tokens * per_token;
+        Sample& sample           = samples[tokens];
+        sample.x      = DeviceBuffer(gguf::vector_activation_bytes(shape.hidden, tokens));
+        sample.middle = DeviceBuffer(gguf::vector_activation_bytes(shape.down_k, pairs));
+        gguf::quantize_vector_activation(static_cast<const __nv_bfloat16*>(x.p), shape.hidden,
+                                         tokens, nullptr, sample.x.p, nullptr);
+        gguf::quantize_vector_activation(static_cast<const __nv_bfloat16*>(middle.p), shape.down_k,
+                                         pairs, nullptr, sample.middle.p, nullptr);
+        for (int call = 0; call < std::max(1, sample_tokens / tokens); ++call) {
+            std::vector<std::int32_t> ids(pairs);
+            for (std::int32_t p = 0; p < pairs; ++p) {
+                ids[p] = (6 * (p % per_token) + 5 * (call * tokens + p / per_token)) % experts;
+            }
+            ids_device.copy_from_host(ids.data(), ids.size() * sizeof(std::int32_t));
+            sample.workspaces.emplace_back(gguf::moe_routing_bytes(experts, pairs));
+            sample.calls.push_back(
+                gguf::moe_sort_routes(static_cast<const std::int32_t*>(ids_device.p), pairs,
+                                      experts, sample.workspaces.back().p, nullptr));
+            CUDA_CHECK(ninfer::wait_for_device());
+        }
+    }
+    const auto measure = [&](const std::string& key, bool Family::* exact, DeviceBuffer& out,
+                             std::size_t values, const auto& launch) {
+        Family family{key, widths,
+                      [&](std::int32_t tokens, cudaStream_t stream) {
+                          const Sample& sample = samples.at(tokens);
+                          for (std::size_t call = 0; call < sample.calls.size(); ++call) {
+                              launch(sample, sample.calls[call], tokens, call * tokens * values,
+                                     stream);
+                          }
+                      },
+                      [&](std::int32_t tokens) {
+                          return std::pair<const void*, std::size_t>{
+                              out.p, samples.at(tokens).calls.size() * tokens * values};
+                      },
+                      [&] { out.fill(0); }};
+        family.*exact = true;
+        auto bands    = sweep(family, timer, options);
+        if (bands.empty()) { return; }
+        profile.routes[key] = std::move(bands);
+        ops::install_device_route_profile(std::make_shared<const ops::DeviceRouteProfile>(profile));
+    };
+    const gguf::MoeTable rows = table(0, shape.up_rows, shape.hidden);
+    DeviceBuffer up_out(static_cast<std::size_t>(rows.rows) * max_pairs * sizeof(float));
+    measure(keys[0], &Family::exact_f32, up_out, static_cast<std::size_t>(rows.rows) * per_token,
+            [&](const Sample& sample, const gguf::MoeRouting& routes, std::int32_t tokens,
+                std::size_t first, cudaStream_t stream) {
+                gguf::MoeOutput out;
+                out.f32 = static_cast<float*>(up_out.p) + first;
+                gguf::moe_vector_product(format.ggml, rows, routes, tokens * per_token, per_token,
+                                         per_token, sample.x.p, tokens, out, tokens, stream);
+            });
+    const gguf::MoeTable gate = table(0, shape.width, shape.hidden);
+    const gguf::MoeTable up   = table(1, shape.width, shape.hidden);
+    DeviceBuffer fused_out(static_cast<std::size_t>(shape.width) * max_pairs *
+                           sizeof(__nv_bfloat16));
+    measure(keys[1], &Family::exact_bf16, fused_out,
+            static_cast<std::size_t>(shape.width) * per_token,
+            [&](const Sample& sample, const gguf::MoeRouting& routes, std::int32_t tokens,
+                std::size_t first, cudaStream_t stream) {
+                gguf::moe_vector_swiglu(
+                    format.ggml, gate, up, routes, tokens * per_token, per_token, sample.x.p,
+                    tokens, static_cast<__nv_bfloat16*>(fused_out.p) + first, tokens, stream);
+            });
+    const gguf::MoeTable down = table(2, shape.down_rows, shape.down_k);
+    std::vector<float> factors(max_pairs);
+    for (std::int32_t p = 0; p < max_pairs; ++p) { factors[p] = 1.0f / static_cast<float>(p + 3); }
+    DeviceBuffer pair_weights(factors.size() * sizeof(float));
+    pair_weights.copy_from_host(factors.data(), pair_weights.bytes);
+    DeviceBuffer down_out(static_cast<std::size_t>(shape.down_rows) * max_tokens *
+                          sizeof(unsigned long long));
+    measure(keys[2], &Family::exact_i64, down_out, static_cast<std::size_t>(shape.down_rows),
+            [&](const Sample& sample, const gguf::MoeRouting& routes, std::int32_t tokens,
+                std::size_t first, cudaStream_t stream) {
+                gguf::MoeOutput out;
+                out.weighted = static_cast<unsigned long long*>(down_out.p) + first;
+                out.weights  = static_cast<const float*>(pair_weights.p);
+                gguf::moe_vector_product(format.ggml, down, routes, tokens * per_token, 1,
+                                         per_token, sample.middle.p, tokens * per_token, out,
+                                         tokens, stream);
+            });
+}
 
 // One column a pass against the requested chunk of the MoE vector products, which compute the same
 // bits either way, at a decode or verification call of 2, 4 or 8 tokens, for each row form: Inkling
@@ -2896,13 +3030,21 @@ ops::DeviceRouteProfile calibrate_device_routes(const CalibrationOptions& option
             calibrate_q8_vector_fused(profile, timer, options);
         }
         calibrate_gguf_vector(profile, timer, options);
-        calibrate_gguf_moe_vector(profile, timer, options);
+        for (const MoeColumnsFormat& format : kMoeColumnsFormats) {
+            if (format.qtype != QType::GGUF_Q4_K && format.qtype != QType::GGUF_Q6_K) { continue; }
+            calibrate_gguf_moe_products(profile, timer, options,
+                                        std::string("gguf_moe_vector/") + format.name, format,
+                                        {2560, 640, 640, 1536, 1536}, {1, 2, 4, 8});
+        }
         calibrate_gguf_moe_up(profile, timer, options);
         for (const MoeColumnsFormat& format : kMoeColumnsFormats) {
+            const std::string base = std::string("gguf_moe_columns/") + format.name;
             if (format.qtype != QType::GGUF_Q2_K && format.qtype != QType::GGUF_IQ2_XS) {
-                calibrate_gguf_moe_columns(profile, timer, options, format, "spread", 2304, 1280);
+                calibrate_gguf_moe_products(profile, timer, options, base + "/spread", format,
+                                            {2304, 1280, 2560, 2304, 1280}, {2, 4, 8});
             }
-            calibrate_gguf_moe_columns(profile, timer, options, format, "whole", 2048, 1024);
+            calibrate_gguf_moe_products(profile, timer, options, base + "/whole", format,
+                                        {2048, 1024, 2048, 2048, 1024}, {2, 4, 8});
         }
         calibrate_grouped_q5(profile, timer, options);
         if (projections && !ops::turing_shapes_here()) {

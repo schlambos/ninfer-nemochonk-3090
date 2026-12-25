@@ -291,6 +291,12 @@ void moe_decode_prep(GgmlType type, const MoeDecodePrepArgs& args, cudaStream_t 
 
 void moe_decode_up(GgmlType type, const MoeDecodeUpArgs& args, int chunk, cudaStream_t stream);
 void moe_decode_down(GgmlType type, const MoeDecodeDownArgs& args, int chunk, cudaStream_t stream);
+// Ported from iamwavecut/ninfer-all PR #1341 (22be78ba04).
+[[nodiscard]] constexpr int moe_columns(int tokens) {
+    if (tokens > kMaxVectorColumns && tokens <= 64) { return 2; }
+    return tokens <= 1 ? 1 : tokens <= 2 ? 2 : tokens <= 4 ? 4 : 8;
+}
+
 
 // The decode kernels over a call of 2 to 8 tokens that a MoeRouting groups by expert, or over the
 // stage of it the routing's active experts are (Gemma 4 26B, Flint): moe_grouped_up writes the
