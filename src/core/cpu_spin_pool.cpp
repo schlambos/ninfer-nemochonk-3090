@@ -7,6 +7,9 @@
 #include <set>
 #include <string>
 #include <utility>
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#    include <x86intrin.h>
+#endif
 
 #ifdef _WIN32
 #    ifndef NOMINMAX
@@ -355,6 +358,26 @@ void CpuSpinPool::work(int cpu) {
             continue;
         }
         if (wake_line_.spinning.load(std::memory_order_relaxed)) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+            static const bool use_umwait = [] {
+                const char* env = std::getenv("NINFER_SPIN_UMWAIT");
+                if (env && std::atoi(env) == 0) { return false; }
+                return __builtin_cpu_supports("waitpkg") != 0;
+            }();
+            if (use_umwait) {
+                static const auto umwait_wake_line = [](const void* addr,
+                                                        const std::atomic<std::uint64_t>& posted,
+                                                        std::uint64_t expected) __attribute__((target("waitpkg"))) {
+                    _umonitor(const_cast<void*>(addr));
+                    if (posted.load(std::memory_order_acquire) == expected) {
+                        // C0.2 low-power wait (~60 us max nap); wakes in <1 us on cacheline write.
+                        _umwait(0, __rdtsc() + 200000ULL);
+                    }
+                };
+                umwait_wake_line(&wake_line_, wake_line_.posted, seen);
+                continue;
+            }
+#endif
             spin_hint();
             continue;
         }

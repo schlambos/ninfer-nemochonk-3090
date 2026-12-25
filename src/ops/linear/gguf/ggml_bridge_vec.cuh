@@ -3331,6 +3331,182 @@ __launch_bounds__(kVecWarps * 32) __global__ void moe_decode_down_kernel(MoeDeco
 inline constexpr int kDownWarps = 16;
 inline constexpr int kDownSlots = kDecodeTokens * 10;
 
+// sm_89 high-occupancy MoE decode down_rows kernel: parameterized DownWarps (4 or 8) +
+// optional direct __ldg middles (zero-middles SMEM -> 3-8 blocks/SM, 50-67% occupancy vs 31%),
+// uint2 codebook copy, and dynamic records sized to p.slots. Fixed-point unsigned long long totals
+// preserve exact bit equality (memcmp == 0).
+template <ggml_type type, int T, int W, int DownWarps, bool SmemMiddles>
+__launch_bounds__(DownWarps * 32) __global__ void moe_decode_down_rows_sm89_kernel(MoeDecodeDownArgs p) {
+    ninfer::pdl::arch_enter();
+    const bool scaled       = kMoeDecodeScaled<type> && p.scales != nullptr;
+    using D                 = FastDecoder<type>;
+    constexpr int kTable    = D::kTableWords > 0 ? D::kTableWords : 4;
+    constexpr int kPerBlock = D::kBlockElems / 32;
+    constexpr int slices    = W / 32;
+    constexpr int kHalves   = kDownHalves<slices>;
+    constexpr int kLanes    = 32 / kHalves;
+    constexpr int kOwn      = 2;
+    constexpr int kRows     = kOwn * kHalves;
+    __shared__ const std::uint8_t* bases[kDownSlots];
+    __shared__ float weights[kDownSlots];
+    __shared__ unsigned char listed[kDownSlots + 32];
+    __shared__ int count;
+    __shared__ unsigned long long totals[DownWarps][kRows][T];
+    __shared__ __align__(16) std::uint32_t table[kTable];
+    extern __shared__ __align__(16) std::uint8_t dyn_smem[];
+    auto* records = reinterpret_cast<MoeDecodeRecord*>(dyn_smem);
+    const std::size_t rec_bytes = ((std::size_t(p.slots) * sizeof(MoeDecodeRecord) + 15) / 16) * 16;
+    auto* middles = reinterpret_cast<std::int8_t*>(dyn_smem + rec_bytes);
+    auto* ds      = reinterpret_cast<half2*>(middles + p.slots * W);
+    auto* qsum    = reinterpret_cast<int*>(ds + p.slots * slices);
+    for (int i = threadIdx.x; i < p.slots * int(sizeof(MoeDecodeRecord) / 4); i += blockDim.x) {
+        reinterpret_cast<int*>(records)[i] = reinterpret_cast<const int*>(p.records)[i];
+    }
+    for (int i = threadIdx.x; i < p.slots; i += blockDim.x) { weights[i] = p.weights[i]; }
+    if constexpr (SmemMiddles) {
+        for (int i = threadIdx.x; i < p.slots * W / 16; i += blockDim.x) {
+            reinterpret_cast<int4*>(middles)[i] = reinterpret_cast<const int4*>(p.qs)[i];
+        }
+        for (int i = threadIdx.x; i < p.slots * slices; i += blockDim.x) {
+            ds[i] = p.ds[i];
+            if constexpr (transposed<D>::value) { qsum[i] = p.qsum[i]; }
+        }
+    }
+    for (int i = threadIdx.x; i < DownWarps * kRows * T; i += blockDim.x) { totals[0][0][i] = 0; }
+    if constexpr (D::kTableWords > 0) {
+        const std::uint32_t* src_t = D::table();
+        if constexpr (D::kTableWords % 2 == 0) {
+            auto* dst2       = reinterpret_cast<uint2*>(table);
+            const auto* src2 = reinterpret_cast<const uint2*>(src_t);
+            for (int i = threadIdx.x; i < D::kTableWords / 2; i += blockDim.x) { dst2[i] = src2[i]; }
+        } else {
+            for (int i = threadIdx.x; i < D::kTableWords; i += blockDim.x) { table[i] = src_t[i]; }
+        }
+    }
+    __syncthreads();
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    if (warp == 0) {
+        int found = 0;
+        for (int y0 = 0; y0 < p.slots; y0 += 32) {
+            const bool mine     = y0 + lane < p.slots && records[y0 + lane].n > 0;
+            const unsigned mask = __ballot_sync(0xFFFFFFFFu, mine);
+            if (mine) {
+                listed[found + __popc(mask & ((1u << lane) - 1u))] = static_cast<unsigned char>(y0 + lane);
+            }
+            found += __popc(mask);
+        }
+        if (lane == 0) { count = found; }
+    }
+    __syncthreads();
+    const int experts = count;
+    if (experts == 0) { return; }
+    for (int i = threadIdx.x; i < experts; i += blockDim.x) {
+        const MoeDecodeRecord& record = records[listed[i]];
+        bases[i] = (record.source == 0 ? p.table_a : p.table_b)[record.expert];
+    }
+    __syncthreads();
+    const int half = lane / kLanes, part = lane % kLanes;
+    const bool live = part < slices;
+    const int s     = min(part, slices - 1);
+    const int units   = experts * ((p.rows + kRows - 1) / kRows);
+    const int workers = gridDim.x * DownWarps, worker = blockIdx.x * DownWarps + warp;
+    const int begin   = int(std::int64_t(units) * worker / workers);
+    const int end     = int(std::int64_t(units) * (worker + 1) / workers);
+    if (begin == end) { return; }
+    Slice next[kOwn];
+    const auto load = [&](int unit) {
+        const std::uint8_t* base = bases[unit % experts];
+        const int row0           = unit / experts * kRows;
+#pragma unroll
+        for (int r = 0; r < kOwn; ++r) {
+            const int row = min(row0 + half + kHalves * r, p.rows - 1);
+            decode_slice<D>(base + std::int64_t(row) * p.row_bytes +
+                                std::int64_t(s / kPerBlock) * D::kBlockBytes,
+                            s % kPerBlock, table, next[r]);
+        }
+    };
+    const auto add = [&](int group) {
+        __syncwarp();
+#pragma unroll
+        for (int c = lane; c < kRows * T; c += 32) {
+            const int row = group * kRows + c / T, t = c % T;
+            if (t < p.tokens && row < p.rows) {
+                atomicAdd(p.fixed + std::int64_t(t) * p.rows + row, totals[warp][c / T][t]);
+            }
+            totals[warp][c / T][t] = 0;
+        }
+        __syncwarp();
+    };
+    load(begin);
+#pragma unroll 1
+    for (int unit = begin; unit < end; ++unit) {
+        Slice now[kOwn];
+#pragma unroll
+        for (int r = 0; r < kOwn; ++r) { now[r] = next[r]; }
+        load(min(unit + 1, end - 1));
+        const int i = unit % experts;
+        if (i == 0 && unit > begin) { add(unit / experts - 1); }
+        const MoeDecodeRecord& record = records[listed[i]];
+        const int n                   = record.n;
+        const auto run = [&]<int C>() {
+            int4 v0[C], v1[C];
+            half2 d[C];
+            int qs_sum[C];
+#pragma unroll
+            for (int j = 0; j < C; ++j) {
+                const int pair = record.pairs[min(j, n - 1)];
+                if constexpr (SmemMiddles) {
+                    const auto* q = reinterpret_cast<const int4*>(middles + pair * W + 32 * s);
+                    v0[j]     = q[0];
+                    v1[j]     = q[1];
+                    d[j]      = ds[pair * slices + s];
+                    qs_sum[j] = transposed<D>::value ? qsum[pair * slices + s] : 0;
+                } else {
+                    const auto* q = reinterpret_cast<const int4*>(p.qs + pair * W + 32 * s);
+                    v0[j]     = __ldg(q);
+                    v1[j]     = __ldg(q + 1);
+                    d[j]      = __ldg(p.ds + pair * slices + s);
+                    qs_sum[j] = transposed<D>::value ? __ldg(p.qsum + pair * slices + s) : 0;
+                }
+            }
+            float v[kOwn * C];
+#pragma unroll
+            for (int j = 0; j < C; ++j) {
+                const float2 dv = __half22float2(d[j]);
+                int a[8] = {v0[j].x, v0[j].y, v0[j].z, v0[j].w, v1[j].x, v1[j].y, v1[j].z, v1[j].w};
+                order_inputs<D>(a);
+#pragma unroll
+                for (int r = 0; r < kOwn; ++r) {
+                    const float f = dot_slice<D>(now[r], a, dv.x, dv.y, qs_sum[j]);
+                    v[r * C + j]  = live ? f : 0.0f;
+                }
+            }
+            const float total   = butterfly<kLanes, kOwn * C>(v, part);
+            constexpr int kEach = kLanes / (kOwn * C);
+            const int own = part / kEach, j = own % C;
+            __syncwarp();
+            if (part % kEach == 0 && j < n) {
+                const int pair    = record.pairs[j];
+                const float value = scaled ? total * p.scales[3 * record.expert + 2] : total;
+                totals[warp][half + kHalves * (own / C)][pair / p.per_token] +=
+                    static_cast<unsigned long long>(fixed_product(value, weights[pair]));
+            }
+        };
+        if constexpr (T > 1) {
+            if (n == 1) { run.template operator()<1>(); continue; }
+        }
+        if constexpr (T > 2) {
+            if (n == 2) { run.template operator()<2>(); continue; }
+        }
+        if constexpr (T > 4) {
+            if (n <= 4) { run.template operator()<4>(); continue; }
+        }
+        run.template operator()<T>();
+    }
+    add((end - 1) / experts);
+}
+
+
 template <ggml_type type, int T, int W>
 __launch_bounds__(kDownWarps * 32) __global__ void moe_decode_down_rows_kernel(MoeDecodeDownArgs p) {
     ninfer::pdl::arch_enter();
@@ -3708,6 +3884,127 @@ __launch_bounds__(GWarps * 32)
     }
 }
 
+
+// sm_89 lossless single-pass Q8_0 shared-expert up kernel: 4 warps/block (128 blocks for 512 rows,
+// zero empty Y blocks), AlignedQ8 loads, single weight pass over all 1..8 tokens (eliminates double
+// DRAM read at T=5..8), and eliminates __threadfence()/atomicAdd()/__ldcg bounce. Bit-exact
+// (memcmp == 0) via identical butterfly<32> reduction order.
+template <int C, int K>
+__launch_bounds__(128) __global__ void moe_decode_up_shared_q8_kernel(MoeDecodeUpArgs p) {
+    ninfer::pdl::arch_enter();
+    constexpr int kWarps      = 4;
+    constexpr int slices      = K / 32;
+    constexpr int kSliceIters = (slices + 31) / 32;
+    constexpr int kPad        = C <= 2 ? C : (C <= 4 ? 4 : 8);
+    constexpr int kEach       = 32 / kPad;
+
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row  = int(blockIdx.x) * kWarps + warp;
+    const int r_clamped = min(row, p.rows - 1);
+
+    const std::uint8_t* first  = p.gate[0];
+    const std::uint8_t* second = p.up[0];
+    const bool aligned = ((reinterpret_cast<std::uintptr_t>(first) |
+                           reinterpret_cast<std::uintptr_t>(second) |
+                           std::uintptr_t(p.row_bytes)) & 1u) == 0;
+
+    float acc_g[C] = {};
+    float acc_u[C] = {};
+#pragma unroll
+    for (int it = 0; it < kSliceIters; ++it) {
+        const bool live = lane + 32 * it < slices;
+        const int s     = min(lane + 32 * it, slices - 1);
+        const std::int64_t at = std::int64_t(r_clamped) * p.row_bytes + std::int64_t(s) * 34;
+        Slice gs, us;
+        if (aligned) {
+            AlignedQ8::decode(first + at, 0, nullptr, gs);
+            AlignedQ8::decode(second + at, 0, nullptr, us);
+        } else {
+            Decoder<GGML_TYPE_Q8_0>::decode(first + at, 0, nullptr, gs);
+            Decoder<GGML_TYPE_Q8_0>::decode(second + at, 0, nullptr, us);
+        }
+#pragma unroll
+        for (int j = 0; j < C; ++j) {
+            const float2 dv = __half22float2(p.ds[j * slices + s]);
+            const auto* q   = reinterpret_cast<const int4*>(p.qs + std::int64_t(j) * K + 32 * s);
+            const int4 v0 = q[0], v1 = q[1];
+            const int a[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
+            const float g = Decoder<GGML_TYPE_Q8_0>::dot(gs, a, dv.x, dv.y);
+            const float u = Decoder<GGML_TYPE_Q8_0>::dot(us, a, dv.x, dv.y);
+            if (live) {
+                acc_g[j] += g;
+                acc_u[j] += u;
+            }
+        }
+    }
+    float sg[kPad], su[kPad];
+#pragma unroll
+    for (int j = 0; j < kPad; ++j) {
+        sg[j] = acc_g[min(j, C - 1)];
+        su[j] = acc_u[min(j, C - 1)];
+    }
+    const float gate_sum = butterfly<32>(sg, lane);
+    const float up_sum   = butterfly<32>(su, lane);
+    const int j          = lane / kEach;
+    if (lane % kEach != 0 || j >= C || row >= p.rows) { return; }
+    p.middle[std::int64_t(j) * p.rows + row] =
+        __float2bfloat16(vec_gate(gate_sum, kDecodeActivation<K>) * up_sum);
+}
+
+// Follow-up L2-hot QK8_1 quantization of shared-expert middles (1 warp per 32-row group x token).
+template <int = 0>
+__launch_bounds__(32) __global__ void moe_decode_quantize_shared_middle_kernel(MoeDecodeUpArgs p) {
+    ninfer::pdl::arch_enter();
+    const int g    = int(blockIdx.x);
+    const int pair = int(blockIdx.y);
+    const int lane = threadIdx.x & 31;
+    const float v  = __bfloat162float(p.middle[std::int64_t(pair) * p.rows + QK8_1 * g + lane]);
+    float amax     = fabsf(v);
+    float total    = v;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, o));
+        total += __shfl_xor_sync(0xFFFFFFFFu, total, o);
+    }
+    const float d = amax / 127.0f;
+    const int q   = amax == 0.0f ? 0 : int(static_cast<std::int8_t>(roundf(v / d)));
+    int qtotal    = q;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) { qtotal += __shfl_xor_sync(0xFFFFFFFFu, qtotal, o); }
+    const int width  = p.rows;
+    const int groups = width / QK8_1;
+    const int at     = p.middle_transposed
+                           ? (lane >> 4) * 16 + (lane & 3) * 4 + ((lane >> 2) & 3)
+                           : lane;
+    p.middle_qs[std::int64_t(pair) * width + 32 * g + at] = static_cast<std::int8_t>(q);
+    if (lane == 0) {
+        p.middle_ds[pair * groups + g] = make_half2(d, total);
+        if (p.middle_qsum != nullptr) { p.middle_qsum[pair * groups + g] = qtotal; }
+    }
+}
+
+template <int K>
+inline void launch_moe_decode_up_shared_q8(const MoeDecodeUpArgs& args, cudaStream_t stream) {
+    const int blocks = (args.rows + 3) / 4;
+    switch (args.slots) {
+    case 1: ninfer::pdl::launch_arch(blocks, 128, 0, stream, moe_decode_up_shared_q8_kernel<1, K>, args); break;
+    case 2: ninfer::pdl::launch_arch(blocks, 128, 0, stream, moe_decode_up_shared_q8_kernel<2, K>, args); break;
+    case 3: ninfer::pdl::launch_arch(blocks, 128, 0, stream, moe_decode_up_shared_q8_kernel<3, K>, args); break;
+    case 4: ninfer::pdl::launch_arch(blocks, 128, 0, stream, moe_decode_up_shared_q8_kernel<4, K>, args); break;
+    case 5: ninfer::pdl::launch_arch(blocks, 128, 0, stream, moe_decode_up_shared_q8_kernel<5, K>, args); break;
+    case 6: ninfer::pdl::launch_arch(blocks, 128, 0, stream, moe_decode_up_shared_q8_kernel<6, K>, args); break;
+    case 7: ninfer::pdl::launch_arch(blocks, 128, 0, stream, moe_decode_up_shared_q8_kernel<7, K>, args); break;
+    default: ninfer::pdl::launch_arch(blocks, 128, 0, stream, moe_decode_up_shared_q8_kernel<8, K>, args); break;
+    }
+    check(cudaGetLastError(), "moe decode up shared q8 launch");
+    if (args.middle_qs != nullptr) {
+        ninfer::pdl::launch_arch(dim3(args.rows / QK8_1, args.slots, 1), 32, 0, stream,
+                                 moe_decode_quantize_shared_middle_kernel<0>, args);
+        check(cudaGetLastError(), "moe decode quantize shared middle launch");
+    }
+}
+
 template <ggml_type type, int T, bool Cooperative, int K>
 void moe_decode_up_chunk(const MoeDecodeUpArgs& args, cudaStream_t stream) {
     if (args.middle_qs != nullptr && (args.rows % QK8_1 != 0 || args.group_done == nullptr)) {
@@ -3719,8 +4016,15 @@ void moe_decode_up_chunk(const MoeDecodeUpArgs& args, cudaStream_t stream) {
                            : std::size_t(columns) * K +
                                  std::size_t(columns) * (K / QK8_1) * (sizeof(half2) + sizeof(int));
     if constexpr (type == GGML_TYPE_Q8_0) {
+        if (args.per_token == 1 && args.ids == nullptr && args.records == nullptr &&
+            args.routed.active == nullptr && args.write_records == nullptr &&
+            args.zero == nullptr && args.scales == nullptr && args.qs != nullptr &&
+            args.slots >= 1 && args.slots <= 8 &&
+            (args.middle_qs == nullptr || args.rows % QK8_1 == 0)) {
+            launch_moe_decode_up_shared_q8<K>(args, stream);
+            return;
+        }
         if (args.per_token == 1) {
-            // Shared expert (1 active expert): 2 warps x 1 pass = 256 blocks for 512 rows (7.1 blocks/SM)!
             constexpr int kW = 2, kP = 1, kR = kW * kP;
             const int groups = (args.rows + kR - 1) / kR;
             ninfer::pdl::launch_arch(dim3(groups, args.slots, 1), kW * 32, shared_bytes, stream,
@@ -3769,7 +4073,26 @@ void moe_decode_down_chunk(const MoeDecodeDownArgs& args, cudaStream_t stream) {
     }
     if (args.records != nullptr && args.qs != nullptr && args.y == nullptr &&
         args.slots <= kDownSlots) {
-        // A pair's quantized middle, its slices' scales and sums.
+        const auto& facts = device_facts();
+        if (facts.cc == 890) {
+            const std::size_t rec_bytes =
+                ((std::size_t(args.slots) * sizeof(MoeDecodeRecord) + 15) / 16) * 16;
+            const auto k = moe_decode_down_rows_sm89_kernel<type, T, W, 8, false>;
+            static const int per_sm = [&] {
+                int blocks = 0;
+                const cudaError_t err = cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+                    &blocks, k, 8 * 32, int(sizeof(MoeDecodeRecord) * kDownSlots));
+                return err == cudaSuccess && blocks > 0 ? blocks : 2;
+            }();
+            constexpr bool kAllow3Waves =
+                (T <= 4 && (type == GGML_TYPE_IQ2_S || type == GGML_TYPE_IQ2_XXS ||
+                            type == GGML_TYPE_IQ2_XS)) ||
+                (T == 1 && (type == GGML_TYPE_IQ3_S || type == GGML_TYPE_IQ3_XXS));
+            const int waves = (kAllow3Waves && args.per_token > 1 && per_sm >= 3) ? 3 : 2;
+            ninfer::pdl::launch_arch(waves * facts.sm_count, 8 * 32, rec_bytes, stream, k, args);
+            check(cudaGetLastError(), "moe decode down sm89 launch");
+            return;
+        }
         constexpr std::size_t kPlanes =
             W + W / 32 * (sizeof(half2) + (transposed<Decoder<type>>::value ? sizeof(int) : 0));
         const std::size_t middles = args.slots * kPlanes;
@@ -3777,7 +4100,7 @@ void moe_decode_down_chunk(const MoeDecodeDownArgs& args, cudaStream_t stream) {
         const auto kernel = moe_decode_down_rows_kernel<type, T, W>;
         if (middles <= room.of(reinterpret_cast<const void*>(kernel))) {
             ninfer::raise_dynamic_shared_memory(reinterpret_cast<const void*>(kernel), int(middles));
-            ninfer::pdl::launch_arch(device_facts().sm_count, kDownWarps * 32, middles, stream,
+            ninfer::pdl::launch_arch(facts.sm_count, kDownWarps * 32, middles, stream,
                                      kernel, args);
             check(cudaGetLastError(), "moe decode down launch");
             return;

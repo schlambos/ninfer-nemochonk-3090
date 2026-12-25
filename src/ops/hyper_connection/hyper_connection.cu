@@ -578,6 +578,56 @@ __global__ void __launch_bounds__(G::kDownQ8Warps * 32)
 // hc_up_mix_kernel over Q8_0 rows: warp c stages the eight rows c * hidden + d0.. of the CTA, the
 // low-rank input staged in shared memory; lane part p of row r takes the row's 16-byte input
 // vectors p, p + 4, ..., so the four lanes of a row read consecutive low-rank vectors.
+// sm_89 HC up mix for T >= 2: zero staged_rows SMEM, direct aligned 32-bit Q8 decode inside m loop
+// Mode 2: zero staged_rows SMEM, direct aligned 32-bit load_q8x4_direct inside m loop
+template <class G, int T>
+__global__ void __launch_bounds__(kStreams * 32)
+    hc_up_mix_q8_direct_kernel(const float* __restrict__ normalized, const float* __restrict__ low,
+                               const std::uint8_t* __restrict__ up, __nv_bfloat16* __restrict__ mixed) {
+    __shared__ __align__(16) float staged[T][G::kLowrank];
+    __shared__ float gated[kStreams][G::kUpQ8Rows][T];
+    const int c    = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int r = lane / kUpLanes, part = lane % kUpLanes;
+    const int d0 = blockIdx.x * G::kUpQ8Rows;
+    const std::uint8_t* row = up + std::int64_t(c * G::kHidden + d0 + r) * G::kUpQ8RowBytes;
+    ninfer::pdl::arch_wait_release();
+    normalized = ninfer::pdl::arch_coherent(normalized);
+    low        = ninfer::pdl::arch_coherent(low);
+    for (int i = threadIdx.x; i < T * G::kLowrank / 4; i += kStreams * 32) {
+        reinterpret_cast<float4*>(&staged[0][0])[i] = reinterpret_cast<const float4*>(low)[i];
+    }
+    __syncthreads();
+    constexpr int kQuads = G::kLowrank / 4 / kUpLanes;
+    float acc[T] = {};
+#pragma unroll
+    for (int m = 0; m < kQuads; ++m) {
+        const int vector = part + kUpLanes * m;
+        const int blk = vector >> 3, quad = vector & 7;
+        const float4 w = load_q8x4_direct(row + blk * kQ8Bytes, blk, quad).values();
+#pragma unroll
+        for (int j = 0; j < T; ++j) {
+            acc[j] = dot4(w, *reinterpret_cast<const float4*>(&staged[j][4 * vector]), acc[j]);
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < T; ++j) {
+        acc[j] += __shfl_xor_sync(0xffffffffu, acc[j], 1);
+        acc[j] += __shfl_xor_sync(0xffffffffu, acc[j], 2);
+        if (part == 0) {
+            gated[c][r][j] = sigmoid_f(acc[j]) *
+                             normalized[static_cast<std::int64_t>(j) * G::kWidth + c * G::kHidden + d0 + r];
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x >= G::kUpQ8Rows * T) { return; }
+    const int rr = threadIdx.x / T, j = threadIdx.x % T;
+    float sum = 0.0f;
+#pragma unroll
+    for (int s = 0; s < kStreams; ++s) { sum += gated[s][rr][j]; }
+    mixed[static_cast<std::int64_t>(j) * G::kHidden + d0 + rr] = __float2bfloat16_rn(sum / kStreams);
+}
+
 template <class G, int T>
 __global__ void __launch_bounds__(kStreams * 32)
     hc_up_mix_q8_kernel(const float* __restrict__ normalized, const float* __restrict__ low,
@@ -755,9 +805,15 @@ void narrow_products(const NarrowRead& a, cudaStream_t stream) {
     if (a.up_format == NarrowRead::Format::BF16_C12) {
         detail::launch_coded_up(G::kHidden, T, a.normalized, a.low, a.up, a.mixed, stream);
     } else if (a.up_format == NarrowRead::Format::Q8_0) {
-        ninfer::pdl::launch_arch(dim3(G::kHidden / G::kUpQ8Rows), dim3(kStreams * 32), 0, stream,
-                                 hc_up_mix_q8_kernel<G, T>, a.normalized, a.low,
-                                 static_cast<const std::uint8_t*>(a.up), a.mixed);
+        if constexpr (T >= 2) {
+            ninfer::pdl::launch_arch(dim3(G::kHidden / G::kUpQ8Rows), dim3(kStreams * 32), 0, stream,
+                                     hc_up_mix_q8_direct_kernel<G, T>, a.normalized, a.low,
+                                     static_cast<const std::uint8_t*>(a.up), a.mixed);
+        } else {
+            ninfer::pdl::launch_arch(dim3(G::kHidden / G::kUpQ8Rows), dim3(kStreams * 32), 0, stream,
+                                     hc_up_mix_q8_kernel<G, T>, a.normalized, a.low,
+                                     static_cast<const std::uint8_t*>(a.up), a.mixed);
+        }
     } else {
         ninfer::pdl::launch_arch(dim3(G::kHidden / kUpRows), dim3(kStreams * 32), 0, stream,
                                  hc_up_mix_kernel<G, T>, a.normalized, a.low,

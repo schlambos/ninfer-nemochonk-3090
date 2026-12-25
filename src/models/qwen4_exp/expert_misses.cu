@@ -50,7 +50,7 @@ constexpr std::size_t kReadThreads = 8;
 constexpr int kRanges          = int(std::tuple_size_v<ExpertCache::Ranges>);
 
 constexpr std::int64_t kKeepAliveNs = std::chrono::nanoseconds(kMissKeepAlive).count();
-constexpr std::int64_t kCpuSpinNs   = std::chrono::nanoseconds(std::chrono::milliseconds(500)).count();
+constexpr std::int64_t kCpuSpinNs   = std::chrono::nanoseconds(std::chrono::milliseconds(50)).count();
 // How often a sleeping service looks for a request: a replayed layer posts one from the device,
 // and no host call wakes the service for it.
 constexpr std::chrono::milliseconds kAsleepPoll{10};

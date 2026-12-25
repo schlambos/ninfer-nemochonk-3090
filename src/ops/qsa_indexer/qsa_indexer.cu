@@ -153,7 +153,7 @@ constexpr int kSampleStride = 96;
 constexpr int kMostSamples  = 4096;
 // Each query's keys take four bytes a block, and queries are selected independently, so a call past
 // the caller's budget runs span after span of a multiple of this many queries in it.
-constexpr int kSelectSpan = 256;
+constexpr int kSelectSpan = 64;
 
 // A scalar scoring CTA's queries and passes of kPassBlocks blocks.
 struct ScalarPlan {

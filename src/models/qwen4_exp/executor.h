@@ -488,7 +488,7 @@ public:
     // their weights once for the whole batch; each sequence's mixers run on its own state. With
     // `widths`, the count of `tokens` each sequence takes, and a logits column per token.
     void decode(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> tokens,
-                std::span<const std::uint32_t> widths = {});
+                std::span<const std::uint32_t> widths = {}, std::int32_t proxy_rescore_k = 0);
     // The most columns of a pass of one sequence or several in which every column keeps the bits a
     // decode step of its own gives it.
     [[nodiscard]] std::uint32_t exact_columns() const noexcept;
@@ -592,7 +592,8 @@ public:
     // sequences. With `exact`, a verification of several sequences of up to exact_columns()
     // columns keeps a decode step's bits in each, as one sequence's does.
     void verify(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> tokens,
-                std::span<const std::uint32_t> widths = {}, bool exact = false);
+                std::span<const std::uint32_t> widths = {}, bool exact = false,
+                std::int32_t proxy_rescore_k = 0);
     // Chains the next round's drafts to the last verify(), of `sequence` alone, on the device: from
     // the run of tokens its acceptance licenses (`licensed`, device I32 [its width], of which the
     // first `count`, device I32 [1]; both written by work already queued on head_stream()) the MTP

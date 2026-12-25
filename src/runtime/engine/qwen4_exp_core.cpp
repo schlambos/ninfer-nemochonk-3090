@@ -470,7 +470,10 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
     load.expert_host_bytes = options.hybrid_experts.host_bytes;
     load.expert_locked_bytes = options.hybrid_experts.locked_bytes;
     load.expert_pinning    = models::expert_pinning(options);
-    load.host_embedding    = options.embedding_residency == EmbeddingResidency::Host;
+    load.host_embedding =
+        options.embedding_residency == EmbeddingResidency::Host ||
+        (options.embedding_residency == EmbeddingResidency::Auto &&
+         load.experts == ExpertResidency::Host && device.size() == 1 && !dmtp && !text.dense());
     load.vision            = options.enable_vision;
     load.vision_overlay    = options.enable_vision &&
                              options.vision_residency == VisionResidency::Overlay;
@@ -804,6 +807,22 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
         // still do not fit stops here by name. On an RTX 5090, A3B's UD-IQ4_XS at 64 sequences of
         // 2,048 positions had run out of memory in them (124 MiB a sequence) without saying why.
         std::uint64_t all_ranks = 0;
+        if (load.experts == ExpertResidency::Host && device.size() == 1 &&
+            !instance->executor->options().host_snapshots) {
+            const std::vector<std::uint64_t> snap_sz = instance->executor->snapshot_bytes();
+            const std::uint64_t need = snap_sz.empty() ? 0 : kept * executor.sequences * snap_sz[0];
+            std::optional<std::uint64_t> host = available_host_memory_bytes();
+            if (const auto pinnable = pinnable_host_memory_bytes(device)) {
+                host = host ? std::min(*host, *pinnable) : *pinnable;
+            }
+            if (need > 0 && (!host || *host >= need + kGrowthMargin)) {
+                instance->executor->keep_snapshots_in_host();
+                publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+                                   "%s: keeping sequence snapshots in pinned host memory (%llu MiB) "
+                                   "to expand GPU expert cache",
+                                   family.c_str(), static_cast<unsigned long long>(need >> 20U));
+            }
+        }
         for (;;) {
             const std::vector<std::uint64_t> snapshot = instance->executor->snapshot_bytes();
             const std::vector<std::uint64_t> room     = rank_free_bytes(device);
@@ -869,7 +888,10 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
             instance->holds.resize(executor.sequences);
             for (auto& hold : instance->holds) { instance->executor->size_snapshot(hold); }
         }
-        instance->executor->grow_expert_cache(kGrowthMargin);
+        const std::uint64_t cache_margin =
+            (load.experts == ExpertResidency::Host && device.size() == 1) ? (128ULL << 20)
+                                                                          : kGrowthMargin;
+        instance->executor->grow_expert_cache(cache_margin);
         instance->executor->add_history_span(kHistorySpanMargin);
         warm.complete();
     }
@@ -2975,6 +2997,41 @@ struct Qwen4ExpCore::Impl {
                                          : nullptr};
     }
 
+    // Exact-safe Q6_K proxy rescore depth for a decode/verify batch: 128 for pure greedy,
+    // 256 for narrow top_k (<=32), and 0 (exact full Q6_K) whenever logprobs, grammar masks,
+    // penalties, prompt scoring, readouts, or wide/unbounded sampling apply.
+    [[nodiscard]] std::int32_t batch_proxy_rescore_k(
+        std::span<const std::shared_ptr<Request>> batch) {
+        std::int32_t k = 128;
+        const auto check_sampling = [&](const ResolvedSamplingParameters& sp, bool exempt_penalties) -> bool {
+            if (!exempt_penalties && (sp.presence_penalty != 0.0F || sp.frequency_penalty != 0.0F)) {
+                return false;
+            }
+            if (sp.temperature > 0.0F) {
+                if (sp.top_k > 0 && sp.top_k <= 32) {
+                    k = std::max<std::int32_t>(k, 256);
+                } else {
+                    return false;
+                }
+            }
+            return true;
+        };
+        for (const auto& request : batch) {
+            const auto& exec    = request->options.execution;
+            const SampleRow row = sample_row(*request);
+            if (request->constrained || exec.logprobs || request->scores_prompt ||
+                row.readout != nullptr || row.mask != nullptr) {
+                return 0;
+            }
+            if (!check_sampling(*row.params, row.exempt_penalties)) { return 0; }
+            if (exec.post_thinking_sampling &&
+                !check_sampling(*exec.post_thinking_sampling, row.exempt_penalties)) {
+                return 0;
+            }
+        }
+        return k;
+    }
+
     // Frees the request's sequence (keeping its state for the context cache) and completes it.
     void finish(const std::shared_ptr<Request>& request, FinishReason reason) {
         instance.executor->save_expert_profile();
@@ -4371,7 +4428,8 @@ struct Qwen4ExpCore::Impl {
             last.front() = 0;
         } else {
             executor.decode(sequences, tokens,
-                            single ? std::span<const std::uint32_t>{} : std::span(widths));
+                            single ? std::span<const std::uint32_t>{} : std::span(widths),
+                            batch_proxy_rescore_k(batch));
             NINFER_CUDA_STAGE("decode");
         }
         const Tensor logits = executor.logits(static_cast<std::uint32_t>(last.back() + 1));
@@ -4617,7 +4675,7 @@ struct Qwen4ExpCore::Impl {
                                      proposed.begin() + std::ptrdiff_t(j * k + own)));
         }
         // A planned width's graphs were timed on the route several sequences' columns take.
-        executor.verify(sequences, tokens, widths, !plans);
+        executor.verify(sequences, tokens, widths, !plans, batch_proxy_rescore_k(batch));
         NINFER_CUDA_STAGE("verify.target");
 
         RankBinding bind(device, executor.head_rank());
