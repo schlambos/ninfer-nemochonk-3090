@@ -494,7 +494,17 @@ struct ExpertMisses::Impl {
         }
         {
             int mem_ops = 0;
-            if (cuDeviceGetAttribute(&mem_ops, CU_DEVICE_ATTRIBUTE_CAN_USE_STREAM_MEM_OPS_V1,
+#if defined(CUDA_VERSION) && CUDA_VERSION >= 12000
+            // These attributes are enum constants, not preprocessor macros. Probe the current
+            // 64-bit attribute first, then the deprecated V1 attribute on older drivers.
+            if (cuDeviceGetAttribute(&mem_ops, CU_DEVICE_ATTRIBUTE_CAN_USE_64_BIT_STREAM_MEM_OPS,
+                                     device.rank(0).device) == CUDA_SUCCESS &&
+                mem_ops != 0) {
+                stream_wait = true;
+            }
+#endif
+            if (!stream_wait &&
+                cuDeviceGetAttribute(&mem_ops, CU_DEVICE_ATTRIBUTE_CAN_USE_STREAM_MEM_OPS_V1,
                                      device.rank(0).device) == CUDA_SUCCESS &&
                 mem_ops != 0) {
                 stream_wait = true;
@@ -731,6 +741,8 @@ struct ExpertMisses::Impl {
             } else {
                 place.threads = pool_cpu_count(devices);
             }
+            // core's keep_on() warms CUDA's host-callback thread before CpuSpinPool pins CPUs
+            // (d24a3410), so this pool needs no second initialization here.
             pool        = std::make_unique<CpuSpinPool>(place.threads, !any_stq_cpu);
             backend     = ops::gguf_cpu_backend_selected(ops::GgufCpuBackend::Automatic);
             cpu_threads = pool->threads();
@@ -1741,6 +1753,24 @@ struct ExpertMisses::Impl {
                 const std::int32_t e   = order[i].second;
                 on_gpu[std::size_t(e)] = true;
                 std::array<const void*, 3> res_entry{};
+                if (cache) {
+                    bool resident = true;
+                    for (int k = 0; k < 3; ++k) {
+                        res_entry[std::size_t(k)] = cache->cached(layer_index, k, e);
+                        resident = resident && res_entry[std::size_t(k)] != nullptr;
+                    }
+                    if (resident) {
+                        // Already admitted and queued on rank.copies by pre-attention prefetch.
+                        // Recording this call's copied event behind those copies makes the slot
+                        // ready before the layer reads it; no duplicate stage or admission is needed.
+                        for (int k = 0; k < 3; ++k) {
+                            tables[std::size_t(k) * kMaxExperts + std::size_t(e)] =
+                                res_entry[std::size_t(k)];
+                        }
+                        copies = true;
+                        continue;
+                    }
+                }
                 if (stream && stream->resident_ptrs(layer_index, e, res_entry)) {
                     // Already admitted & queued on rank.copies by pre-attention prefetch!
                     for (int k = 0; k < 3; ++k) {
@@ -1920,7 +1950,7 @@ struct ExpertMisses::Impl {
 
     void serve_prefetch(Rank& rank, std::uint32_t pf_seq) {
         rank.pf_served = pf_seq;
-        if (!stream) { return; }
+        if (!stream && !cache) { return; }
         if (Atomic(rank.box->requested).load(cuda::memory_order_acquire) != rank.served) {
             return;
         }
@@ -1951,6 +1981,55 @@ struct ExpertMisses::Impl {
         };
         RankBinding bind(device, layer.rank);
         std::size_t prefetched = 0;
+        if (cache) {
+            // ExpertCache::admit names a slot but, unlike ExpertStream::admit, does not copy it.
+            // Reuse the miss path's admission, pinned/file copies and table patches so the hint
+            // does real pre-attention H2D work without changing residency policy. Protecting every
+            // expert restricts this speculative path to free slots, just as on the stream branch.
+            std::array<const void*, 3 * kMaxExperts> tables{};
+            std::vector<std::int32_t> admitted;
+            std::uint64_t file_used = 0, bytes = 0;
+            auto* const file_staging =
+                disk ? static_cast<std::byte*>(rank.file_staging->data()) : nullptr;
+            forget_files();
+            try {
+                for (std::size_t i = 0; i < order.size() && prefetched < kMaxPrefetch; ++i) {
+                    const std::int32_t e = order[i].second;
+                    bool resident = true;
+                    for (int k = 0; k < 3; ++k) {
+                        resident = resident && cache->cached(layer_index, k, e) != nullptr;
+                    }
+                    if (resident) {
+                        ++prefetched;
+                        continue;
+                    }
+                    if (!admit_expert(layer, layer_index, rank, false, e, protect_all,
+                                      tables.data(), patches, patch_count, file_staging, file_used,
+                                      0, bytes)) {
+                        continue;
+                    }
+                    admitted.push_back(e);
+                    ++prefetched;
+                }
+                read_files(layer_index, rank);
+                copy_files(rank, false);
+                if (patch_count > 0) {
+                    flush_copy_batch(rank);
+                    patch_kernel<<<1, 128, 0, rank.copies>>>(patches, patch_count);
+                    CUDA_CHECK(cudaGetLastError());
+                }
+                flush_copy_batch(rank);
+            } catch (...) {
+                (void)ninfer::wait_for_stream(rank.copies);
+                if (!admitted.empty()) { cache->revoke(layer_index, admitted); }
+                forget_files();
+                rank.batch_dsts.clear();
+                rank.batch_srcs.clear();
+                rank.batch_lens.clear();
+                throw;
+            }
+            return;
+        }
         for (std::size_t i = 0; i < order.size() && prefetched < kMaxPrefetch; ++i) {
             const std::int32_t e = order[i].second;
             ExpertStream::Admitted admitted;
@@ -2395,7 +2474,10 @@ struct ExpertMisses::Impl {
         // Without CPU products the service publishes the copies once everything else is written:
         // the copy kernel's wait is the call's.
         if (rank.kernel_call && !rank.cpu_input) { return; }
-        if (stream_wait) {
+        if (stream_wait && rank.kernel_call) {
+            // The front-end wait is safe only when the copy kernel publishes on the call's stream.
+            // A copy-engine call first waits for rank.copied on the host before setting ready;
+            // parking the front end here can starve that copy stream and deadlock both waits.
             const CUresult r = cuStreamWaitValue32(stream, rank.device_ready, 1,
                                                    CU_STREAM_WAIT_VALUE_EQ);
             if (r != CUDA_SUCCESS) {
@@ -2467,8 +2549,8 @@ ExpertMisses::Call ExpertMisses::begin(std::size_t layer, const Tensor& ids, con
 }
 void ExpertMisses::prefetch(std::size_t layer, const Tensor& hint_ids, std::int32_t tokens,
                             cudaStream_t stream) {
-    if (!impl_ || !impl_->stream || layer >= impl_->layers.size() || tokens <= 0 ||
-        std::uint32_t(tokens) > impl_->narrow_tokens) {
+    if (!impl_ || (!impl_->stream && !impl_->cache) || layer >= impl_->layers.size() ||
+        tokens <= 0 || std::uint32_t(tokens) > impl_->narrow_tokens) {
         return;
     }
     const auto& l = impl_->layers[layer];

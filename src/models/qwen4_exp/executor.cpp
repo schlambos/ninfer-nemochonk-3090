@@ -2102,6 +2102,24 @@ struct Executor::Impl {
     void* span_mixed_p = nullptr;
     void* span_rows_p  = nullptr;
     void* span_y_p     = nullptr;
+    // Fixed-VA prefill head aliasing, adapted from muse_glimmer and Strata 3a78c82f1 pf_alias.hpp
+    // (MIT, Copyright (c) 2026 Niko1221 and the Strata contributors). Only disposable mixed, row
+    // and group-output planes borrow the head; final stacks stay in their own buffer for logits,
+    // score() and MTP catch-up. Short spans use the small ordinary auxiliary allocation.
+    static constexpr std::uint32_t kHeadAliasMinTokens = 512;
+    void* head_alias_ptr                             = nullptr;
+    std::size_t head_alias_weight_bytes              = 0;
+    std::size_t head_alias_aux_bytes                 = 0;
+    std::unique_ptr<PinnedHostBuffer> head_alias_backup;
+    bool head_alias_armed                            = false;
+    bool head_alias_active                           = false;
+    bool head_alias_dirty                            = false;
+    void* head_alias_mixed_p                         = nullptr;
+    void* head_alias_rows_p                          = nullptr;
+    void* head_alias_y_p                             = nullptr;
+    void* span_short_mixed_p                         = nullptr;
+    void* span_short_rows_p                          = nullptr;
+    void* span_short_y_p                             = nullptr;
     DeviceBuffer span_inject;
     // A looping loop adapter's pass states of the span's tokens (LoopPlanes, column = token).
     DeviceBuffer span_loop_backing;
@@ -2504,6 +2522,7 @@ struct Executor::Impl {
         allocate_vision();
         allocate_sequences();
         if (verify_width > 0) { allocate_speculation(); }
+        plan_head_alias();
         allocate_span();
         if (dflash2_operands || (verify_width > 0 && (options.dspine || model.dmtp()))) {
             allocate_drafter();
@@ -10025,8 +10044,8 @@ struct Executor::Impl {
                 pending = false;
             }
             bool pf_active = false;
-            if (misses && stream && rank.pf_stream && rank.pf_ws && !kv_only && !plan.dense &&
-                t <= kVectorTokens && served_by_misses(t) && !stream_prefetched(i) &&
+            if (misses && (stream || cache) && rank.pf_stream && rank.pf_ws && !kv_only &&
+                !plan.dense && t <= kVectorTokens && served_by_misses(t) && !stream_prefetched(i) &&
                 !plan.update(LoopLoraRole::Router)) {
                 pf_active = true;
                 CUDA_CHECK(cudaEventRecord(rank.pf_fork, rank.stream));
@@ -11656,6 +11675,101 @@ struct Executor::Impl {
         return bytes + loop_plane_bytes(t);
     }
 
+    struct SpanAuxLayout {
+        std::uint64_t stack = 0, mixed = 0, rows = 0, y = 0, total = 0;
+    };
+
+    SpanAuxLayout span_aux_layout(std::uint32_t tokens, std::uint32_t group) const {
+        const std::uint64_t width = std::size_t(config.hc_count) * config.hidden_size;
+        const std::uint64_t row_bytes =
+            table ? std::size_t(config.ngram_heads()) * options.ngram->layout.staged_row_bytes()
+                  : 0;
+        SpanAuxLayout out;
+        out.stack = round_up(std::uint64_t(tokens) * width * 4);
+        out.mixed = round_up(std::uint64_t(tokens) * config.hidden_size * 2);
+        out.rows  = round_up(std::uint64_t(tokens) * row_bytes);
+        out.y     = group > 0 ? round_up(std::uint64_t(group) * config.hidden_size * 4) : 0;
+        out.total = out.stack + out.mixed + out.rows + out.y;
+        return out;
+    }
+
+    void plan_head_alias() {
+        if (const char* v = std::getenv("NINFER_PREFILL_HEAD_ALIAS"); v && v[0] == '0') { return; }
+        if (head.pieces.size() != 1 || tensor() || options.sequences != 1 || span_kept != 0 ||
+            model.options().experts != ExpertResidency::Host) {
+            return;
+        }
+        const std::uint32_t tokens = planned_span_tokens();
+        if (tokens <= kHeadAliasMinTokens) { return; }
+        const std::uint32_t chunks = planned_group_chunks();
+        const SpanAuxLayout layout =
+            span_aux_layout(tokens, chunks > 1 ? group_tokens(chunks) : 0);
+        const std::uint64_t auxiliary = layout.total - layout.stack;
+        const Weight& weight = head.pieces.front().weight.weight;
+        if (auxiliary == 0 || weight.payload == nullptr || weight.qdata == nullptr ||
+            weight.payload_bytes < (std::size_t(64) << 20) || auxiliary > weight.payload_bytes) {
+            return;
+        }
+        RankBinding bind(device, model.head_rank());
+        cudaPointerAttributes attributes{};
+        if (cudaPointerGetAttributes(&attributes, weight.payload) != cudaSuccess ||
+            attributes.type != cudaMemoryTypeDevice) {
+            (void)cudaGetLastError();
+            return;
+        }
+        head_alias_backup = std::make_unique<PinnedHostBuffer>(weight.payload_bytes);
+        CUDA_CHECK(cudaMemcpyAsync(head_alias_backup->data(), weight.payload, weight.payload_bytes,
+                                   cudaMemcpyDeviceToHost, ranks[model.head_rank()].stream));
+        CUDA_CHECK(ninfer::wait_for_stream(ranks[model.head_rank()].stream));
+        head_alias_ptr         = const_cast<void*>(weight.payload);
+        head_alias_weight_bytes = weight.payload_bytes;
+        head_alias_aux_bytes    = auxiliary;
+        head_alias_armed        = true;
+        std::fprintf(stderr,
+                     "qwen4_exp: prefill head alias %.1f MiB armed for %.1f MiB disposable span "
+                     "planes (fixed-VA backup, gated > %u tokens)\n",
+                     double(head_alias_weight_bytes) / 1048576.0,
+                     double(head_alias_aux_bytes) / 1048576.0, kHeadAliasMinTokens);
+    }
+
+    void select_span_auxiliary(std::uint32_t tokens) {
+        if (head_alias_active && tokens > kHeadAliasMinTokens) {
+            span_mixed_p = head_alias_mixed_p;
+            span_rows_p  = head_alias_rows_p;
+            span_y_p     = head_alias_y_p;
+            head_alias_dirty = true;
+            return;
+        }
+        span_mixed_p = span_short_mixed_p;
+        span_rows_p  = span_short_rows_p;
+        span_y_p     = span_short_y_p;
+    }
+
+    void restore_head_alias(cudaStream_t stream, bool synchronous = false) {
+        if (!head_alias_dirty) { return; }
+        if (synchronous) {
+            CUDA_CHECK(cudaMemcpyAsync(head_alias_ptr, head_alias_backup->data(),
+                                       head_alias_weight_bytes, cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(ninfer::wait_for_stream(stream));
+            head_alias_dirty = false;
+            return;
+        }
+        CUDA_CHECK(cudaMemcpyAsync(head_alias_ptr, head_alias_backup->data(),
+                                   head_alias_weight_bytes, cudaMemcpyHostToDevice, stream));
+        head_alias_dirty = false;
+    }
+
+    struct HeadAliasGuard {
+        Impl& self;
+        cudaStream_t stream;
+        ~HeadAliasGuard() {
+            try {
+                self.restore_head_alias(stream, true);
+            } catch (...) {
+            }
+        }
+    };
+
     // A span of `tokens`: its stacks, staged positions and n-gram rows, and with `group` > 0 the
     // routes and output of an expert group of that many tokens.
     void allocate_span_planes(std::uint32_t tokens, std::uint32_t group) {
@@ -11680,17 +11794,40 @@ struct Executor::Impl {
             span_row_bytes =
                 std::size_t(config.ngram_heads()) * options.ngram->layout.staged_row_bytes();
         }
+        head_alias_active = false;
         if (coalesce_host_span) {
-            const std::uint64_t b_stack = round_up(std::uint64_t(tokens) * width * 4);
-            const std::uint64_t b_mixed = round_up(std::uint64_t(tokens) * config.hidden_size * 2);
-            const std::uint64_t b_rows  = table ? round_up(std::uint64_t(tokens) * span_row_bytes) : 0;
-            const std::uint64_t b_y     = group > 0 ? round_up(std::uint64_t(group) * config.hidden_size * 4) : 0;
-            span_loan_backing = DeviceBuffer(b_stack + b_mixed + b_rows + b_y);
+            const SpanAuxLayout full = span_aux_layout(tokens, group);
+            const std::uint64_t auxiliary = full.total - full.stack;
+            const bool alias = head_alias_armed && auxiliary <= head_alias_aux_bytes &&
+                               auxiliary <= head_alias_weight_bytes;
+            const std::uint32_t short_tokens =
+                alias ? std::min(tokens, kHeadAliasMinTokens) : tokens;
+            const std::uint32_t short_group = alias ? std::min(group, short_tokens) : group;
+            const SpanAuxLayout short_layout = span_aux_layout(short_tokens, short_group);
+            const std::uint64_t short_auxiliary = short_layout.total - short_layout.stack;
+            // The full final-stack plane stays here for logits, score() and MTP catch-up. Only the
+            // short auxiliary fallback shares its allocation; long-span auxiliary planes use the
+            // backed-up head at a fixed VA and never overlap that final-stack plane.
+            span_loan_backing = DeviceBuffer(full.stack + short_auxiliary);
             auto* base = static_cast<std::byte*>(span_loan_backing.p);
-            span_stack_p = base;
-            span_mixed_p = base + b_stack;
-            span_rows_p  = table ? (base + b_stack + b_mixed) : nullptr;
-            span_y_p     = group > 0 ? (base + b_stack + b_mixed + b_rows) : nullptr;
+            span_stack_p      = base;
+            span_short_mixed_p = base + full.stack;
+            span_short_rows_p = table
+                                    ? base + full.stack + short_layout.mixed
+                                    : nullptr;
+            span_short_y_p    = short_layout.y != 0
+                                    ? base + full.stack + short_layout.mixed + short_layout.rows
+                                    : nullptr;
+            span_mixed_p = span_short_mixed_p;
+            span_rows_p  = span_short_rows_p;
+            span_y_p     = span_short_y_p;
+            head_alias_active = alias;
+            if (alias) {
+                auto* const borrowed = static_cast<std::byte*>(head_alias_ptr);
+                head_alias_mixed_p = borrowed;
+                head_alias_rows_p  = table ? borrowed + full.mixed : nullptr;
+                head_alias_y_p     = full.y != 0 ? borrowed + full.mixed + full.rows : nullptr;
+            }
             bytes += span_loan_backing.bytes;
             if (table) {
                 span_host_rows = std::make_unique<PinnedHostBuffer>(std::size_t(tokens) * span_row_bytes);
@@ -11725,6 +11862,9 @@ struct Executor::Impl {
                 bytes += span_ids.bytes + span_weights.bytes + span_shared.bytes + span_y.bytes;
                 if (stream_groups()) { span_host_ids = std::make_unique<PinnedHostBuffer>(pairs * 4); }
             }
+            span_short_mixed_p = span_mixed_p;
+            span_short_rows_p  = span_rows_p;
+            span_short_y_p     = span_y_p;
         }
         if (loops()) {
             span_loop_backing = DeviceBuffer(loop_plane_bytes(tokens));
@@ -12064,6 +12204,8 @@ struct Executor::Impl {
         RankBinding bind(device, 0);
         RankState& rank      = ranks[0];
         const cudaStream_t st = rank.stream;
+        select_span_auxiliary(static_cast<std::uint32_t>(n));
+        HeadAliasGuard head_alias_guard{*this, st};
         const auto h         = static_cast<std::int32_t>(config.hidden_size);
         const auto hc        = static_cast<std::int32_t>(config.hc_count);
         const std::size_t width = std::size_t(hc) * std::size_t(h);
@@ -12509,6 +12651,9 @@ struct Executor::Impl {
                                                     host + i * top * options.prefill_chunk, routed));
                 }
             }
+            // All disposable aliased planes have been consumed. Restore the head on this stream
+            // before any text/MTP head projection; final stacks never lived in the aliased planes.
+            restore_head_alias(st);
             // The head reads the last rows of each named chunk, chunk after chunk, so that each
             // gets the logits forward() leaves for it.
             const auto rows      = static_cast<std::int32_t>(logit_rows);
@@ -12579,9 +12724,11 @@ struct Executor::Impl {
             pooled_end  = ~std::size_t{0};
             // No later call may take this span's layers as resident.
             span_prefetch = false;
+            select_span_auxiliary(0);
             throw;
         }
         rank.stack = own_stack;
+        select_span_auxiliary(0);
     }
 
     // Tokens one prompt call may take: a span with spans on, else a chunk.

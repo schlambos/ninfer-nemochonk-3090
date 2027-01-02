@@ -74,9 +74,9 @@ stq_cpu_detail::Sums sums_of(int width, [[maybe_unused]] GgufCpuBackend backend,
                              [[maybe_unused]] int tokens) {
 #if defined(NINFER_CPU_EXPERT_X86)
 #if defined(NINFER_GGUF_CPU_AVX_VNNI_BUILT)
-    if (tokens >= 4 &&
-        (backend == GgufCpuBackend::AvxVnni || backend == GgufCpuBackend::Avx512Vnni) &&
+    if ((backend == GgufCpuBackend::AvxVnni || backend == GgufCpuBackend::Avx512Vnni) &&
         (width == 3 || width == 4 || width == 5)) {
+        // run_vnni already tail-dispatches 4, 2 and 1 tokens with the same integer sums as AVX2.
         return stq_cpu_detail::sums_avx_vnni(width);
     }
 #endif
@@ -187,40 +187,31 @@ void StqCpuActivation::fit(int tokens, int k) {
     tokens_ = tokens;
     k_      = k;
     codes_.resize(std::size_t(tokens) * 2 * std::size_t(k));
-    if (tokens >= 4) {
-        codes_i8_.resize(std::size_t(tokens) * 2 * std::size_t(k));
-        bias_lo_.resize(std::size_t(tokens));
-        bias_hi_.resize(std::size_t(tokens));
-    }
+    // AVX-VNNI reads the byte codes and bias terms at every width, including one to three tokens.
+    codes_i8_.resize(std::size_t(tokens) * 2 * std::size_t(k));
+    bias_lo_.resize(std::size_t(tokens));
+    bias_hi_.resize(std::size_t(tokens));
     scales_.resize(std::size_t(tokens));
 }
 
 void StqCpuActivation::set(int token, const std::int8_t* codes, float scale) {
     std::int16_t* out = codes_.data() + std::size_t(token) * 2 * std::size_t(k_);
-    if (tokens_ >= 4) {
-        std::int8_t* out_i8 = codes_i8_.data() + std::size_t(token) * 2 * std::size_t(k_);
-        std::int32_t sum_lo = 0, sum_hi = 0;
-        for (int first = 0; first < k_; first += kTile) {
-            for (int slot = 0; slot < 2 * kTile; ++slot) {
-                const std::int8_t v = codes[first + orbit::slot_input(slot)];
-                *out++              = v;
-                *out_i8++           = v;
-                if ((slot & 4) == 0) {
-                    sum_lo += v;
-                } else {
-                    sum_hi += v;
-                }
-            }
-        }
-        bias_lo_[std::size_t(token)] = sum_lo * 128;
-        bias_hi_[std::size_t(token)] = sum_hi * 128;
-    } else {
-        for (int first = 0; first < k_; first += kTile) {
-            for (int slot = 0; slot < 2 * kTile; ++slot) {
-                *out++ = codes[first + orbit::slot_input(slot)];
+    std::int8_t* out_i8 = codes_i8_.data() + std::size_t(token) * 2 * std::size_t(k_);
+    std::int32_t sum_lo = 0, sum_hi = 0;
+    for (int first = 0; first < k_; first += kTile) {
+        for (int slot = 0; slot < 2 * kTile; ++slot) {
+            const std::int8_t v = codes[first + orbit::slot_input(slot)];
+            *out++    = v;
+            *out_i8++ = v;
+            if ((slot & 4) == 0) {
+                sum_lo += v;
+            } else {
+                sum_hi += v;
             }
         }
     }
+    bias_lo_[std::size_t(token)] = sum_lo * 128;
+    bias_hi_[std::size_t(token)] = sum_hi * 128;
     scales_[std::size_t(token)] = scale;
 }
 

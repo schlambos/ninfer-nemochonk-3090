@@ -67,6 +67,14 @@ template <int T, class Output>
 void verify_or_simt_t(const Tensor& x, const Weight& w, Output output, cudaStream_t stream) {
     using Schedule = q8_instances::SimtR4T4W2G16S2;
     const auto a = q8_linear_operands(x, w);
+    const int capability = current_device_compute_capability();
+    if (T >= 5 && a.k == 512 && (capability == 86 || capability == 89)) {
+        // The shared-expert down projection kept the incumbent's sliced route before the T<=8
+        // verify specialization. Restore that route only for this shape; the k=2560/k=6144
+        // verify kernels and their reduction order stay unchanged.
+        return launch_q8_a16_sliced_k_mma<q8_instances::SlicedR16T16W4S2>(
+            a, output, LinearIdentityEpilogue{}, stream);
+    }
     if (a.rows % Schedule::kBlockRows != 0 ||
         (a.k != 2560 && !(a.k == 6144 && a.rows == 2560))) {
         return launch_q8_a16_simt<Schedule>(a, output, LinearIdentityEpilogue{}, stream);
