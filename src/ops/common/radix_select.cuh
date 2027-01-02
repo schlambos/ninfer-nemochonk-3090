@@ -122,7 +122,7 @@ __device__ __forceinline__ void radix_select_threshold(KeyAt key_at, int n, int 
 template <int Threads, typename KeyAt, typename Emit>
 __device__ __forceinline__ int radix_select_compact(KeyAt key_at, int n, unsigned threshold,
                                                     int keep_equal, RadixSelectStorage& s,
-                                                    Emit emit, int top_k = 0) {
+                                                    Emit emit) {
     constexpr int kWarps = Threads / 32;
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const unsigned lower = (1u << lane) - 1u;
@@ -144,13 +144,6 @@ __device__ __forceinline__ int radix_select_compact(KeyAt key_at, int n, unsigne
         s.warp_counts[warp][1] = equal;
     }
     __syncthreads();
-    if (top_k > 0 && keep_equal < 0) {
-        // A live selector already found the exact threshold. Preserve every key above it, then
-        // fill only the remaining slots with equal keys at the lower indices.
-        int above = 0;
-        for (int w = 0; w < kWarps; ++w) { above += s.warp_counts[w][0]; }
-        keep_equal = max(0, top_k - above);
-    }
     // This warp's first slot and equal keys before its segment, and the row's total.
     int slot = 0, equal_seen = 0, equal_all = 0, total = 0;
     for (int w = 0; w < kWarps; ++w) {
